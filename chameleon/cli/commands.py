@@ -10,7 +10,6 @@ Provides the main CLI interface for:
 import argparse
 import json
 import os
-import re
 import sys
 from pathlib import Path
 from typing import Optional, List, Tuple
@@ -48,7 +47,10 @@ from chameleon.cli.onboarding import (
     cmd_init_noninteractive,
     cmd_ui,
     cmd_validate,
+    direct_target_settings,
     distortion_preset,
+    generator_target_settings,
+    project_api_key,
     project_command,
     write_user_config,
 )
@@ -128,8 +130,8 @@ def cmd_init(args):
     if getattr(args, "data", None):
         print("Use --data with --name, --model, and --yes. See chameleon init --help.", file=sys.stderr)
         return 1
-    if getattr(args, "base_url", None) is not None or getattr(args, "evaluation_mode", None) is not None:
-        print("Use --base-url and --evaluation-mode with --yes. See chameleon init --help.", file=sys.stderr)
+    if any(getattr(args, option, None) is not None for option in ("base_url", "evaluation_mode", "provider", "api_key_env")):
+        print("Use --base-url, --provider, --api-key-env, and --evaluation-mode with --yes. See chameleon init --help.", file=sys.stderr)
         return 1
 
     print_banner()
@@ -1149,7 +1151,11 @@ def cmd_status(args):
         if config_yaml_path.exists():
             import yaml
             with open(config_yaml_path, 'r', encoding='utf-8') as f:
-                proj_config = yaml.safe_load(f)
+                proj_config = yaml.safe_load(f) or {}
+
+            target = proj_config.get("target_model", {})
+            if target.get("provider"):
+                print(f"   Provider: {target['provider']}")
             
             distortion = proj_config.get("distortion", {})
             if distortion:
@@ -1213,6 +1219,67 @@ def cmd_analyze(args):
         return 1
 
 
+def _run_project_distortions(args, project_path):
+    import yaml
+    from chameleon.distortion.constants import API_DEFAULTS
+
+    config_path = project_path / Project.USER_CONFIG_FILE
+    try:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as error:
+        raise ValueError(f"Check {config_path} for YAML syntax errors.") from error
+    distortion = config.get("distortion", {}) if isinstance(config, dict) else None
+    engine = distortion.get("engine", {}) if isinstance(distortion, dict) else None
+    if not isinstance(engine, dict):
+        raise ValueError(f"The distortion.engine section in {config_path} must contain a YAML mapping.")
+    provider_override = getattr(args, "provider", None)
+    endpoint_override = getattr(args, "base_url", None)
+    variable_override = getattr(args, "api_key_env", None)
+    model_override = getattr(args, "model", None)
+    provider, base_url, key_name = generator_target_settings(
+        engine, provider=provider_override, base_url=endpoint_override, api_key_env=variable_override,
+    )
+    if provider == "mistral" and key_name == "MISTRAL_API_KEY" and all(
+        option is None for option in (provider_override, endpoint_override, variable_override, model_override)
+    ):
+        from chameleon.distortion.runner import run_distortions
+
+        return run_distortions(project_path.name, str(project_path.parent))
+
+    mistral_default = API_DEFAULTS["mistral"]["default_model"]
+    model_name = model_override
+    if model_name is None:
+        configured_provider, _, _ = generator_target_settings(engine)
+        if provider == configured_provider:
+            model_name = engine.get("model_name")
+        if model_name is None and provider == "mistral":
+            model_name = mistral_default
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise ValidationError("Supply --model with the exact model ID to use for paraphrasing.")
+    model_name = model_name.strip()
+    api_key = project_api_key(project_path, key_name)
+
+    from chameleon.kernel import BenchmarkKernel
+
+    def report_progress(done, total):
+        if done == total or done % 50 == 0:
+            print(f"Processed {done:,} of {total:,} paraphrases", flush=True)
+
+    kernel = BenchmarkKernel(project_path.parent)
+    project = kernel.load_project(project_path.name)
+    print(f"Generating paraphrases with {model_name} through {provider}", flush=True)
+    result = kernel.generate_variants(
+        project, model=model_name, api_key=api_key, provider=provider, base_url=base_url,
+        progress_callback=report_progress,
+    )
+    engine_config = project.config.distortion_config.engine
+    if engine_config.api_key_env_var != key_name:
+        project.update_user_config({"distortion": {"engine": {"api_key_env_var": key_name}}})
+        engine_config.api_key_env_var = key_name
+        project._save_config()
+    return result
+
+
 def cmd_distort(args):
     """Generate distortions for project data using the unified runner."""
     print_banner()
@@ -1246,10 +1313,7 @@ def cmd_distort(args):
                 print("   Cancelled.")
                 return 0
         
-        # Use the unified runner
-        from chameleon.distortion.runner import run_distortions
-        
-        result = run_distortions(project_name, str(projects_dir))
+        result = _run_project_distortions(args, project_path)
         if result.get("status") != "complete" or result.get("incomplete", 0):
             print("Distortion generation is incomplete. Review the saved progress and rerun the command.", file=sys.stderr)
             print(f"   {project_command('distort', project_name, projects_dir)}", file=sys.stderr)
@@ -1261,7 +1325,7 @@ def cmd_distort(args):
         
         return 0
         
-    except (OSError, ValueError) as e:
+    except (ImportError, NotImplementedError, OSError, ValueError, ValidationError) as e:
         print(f"Could not generate distortions. {e}", file=sys.stderr)
         print(f"   {project_command('doctor', project_name, projects_dir)}", file=sys.stderr)
         return 1
@@ -1273,9 +1337,7 @@ def cmd_distort(args):
 
 
 def _cmd_evaluate_direct(args, project_path, target):
-    """Evaluate an OpenAI-compatible endpoint directly and report the score."""
-    from dotenv import dotenv_values
-
+    """Evaluate a model directly and report the score."""
     if not (project_path / "distorted_data" / "distortions_complete.csv").is_file():
         print("Generate and review the paraphrases before direct evaluation.", file=sys.stderr)
         print(f"   {project_command('distort', project_path.name, project_path.parent)}", file=sys.stderr)
@@ -1285,41 +1347,32 @@ def _cmd_evaluate_direct(args, project_path, target):
         if done == total or done % 50 == 0:
             print(f"Processed {done:,} of {total:,} responses", flush=True)
 
+    provider = "openai"
     try:
-        from chameleon.evaluation.direct import run_direct_project, validate_endpoint
+        from chameleon.evaluation.direct import run_direct_project
+        from chameleon.models.providers import PROVIDER_SPECS
 
         model_override = getattr(args, "model", None)
         model_name = model_override if model_override is not None else target.get("name", "")
         if not isinstance(model_name, str):
             raise ValidationError("Set the name of the model with --model or target_model.name in config.yaml.")
-        model = validate_model_name(model_name.strip())
-        endpoint_flag = getattr(args, "base_url", None)
-        endpoint_override = endpoint_flag if endpoint_flag is not None else target.get("base_url")
-        base_url = validate_endpoint(endpoint_override)
-        key_name = getattr(args, "api_key_env", None)
-        if key_name is None and endpoint_flag is None:
-            key_name = target.get("api_key_env")
-        if not key_name and base_url is None:
-            key_name = "OPENAI_API_KEY"
+        model = validate_model_name(model_name)
+        provider, base_url, key_name = direct_target_settings(
+            target, provider=getattr(args, "provider", None), base_url=getattr(args, "base_url", None),
+            api_key_env=getattr(args, "api_key_env", None),
+        )
 
-        api_key = None
-        if key_name:
-            if not isinstance(key_name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_name):
-                raise ValidationError("Use an environment variable name for --api-key-env.")
-            env_path = project_path / Project.ENV_FILE
-            api_key = (os.getenv(key_name) or "").strip()
-            if not api_key and env_path.is_file():
-                api_key = (dotenv_values(env_path).get(key_name) or "").strip()
-            if not api_key:
-                raise ValidationError(f"Set {key_name} in your environment or in {env_path}.")
+        api_key = project_api_key(project_path, key_name)
 
-        print(f"Evaluating {model} in direct mode", flush=True)
+        print(f"Evaluating {model} with {PROVIDER_SPECS[provider]['label']}", flush=True)
         paths = run_direct_project(
-            project_path, model, base_url=base_url, api_key=api_key, progress_callback=report_progress
+            project_path, model, base_url=base_url, api_key=api_key, progress_callback=report_progress,
+            provider=provider,
         )
         summary = json.loads(paths["score"].read_text(encoding="utf-8"))
     except ImportError:
-        print("Install chameleon-eval[openai] for direct model evaluation.", file=sys.stderr)
+        extra = "openai" if provider in ("openai", "openai-compatible") else "providers"
+        print(f"Install chameleon-eval[{extra}] to use the selected provider.", file=sys.stderr)
         return 1
     except (OSError, ValueError, ValidationError) as error:
         print(f"Could not run direct evaluation. {error}", file=sys.stderr)
@@ -1367,7 +1420,10 @@ def cmd_evaluate(args):
 
     target = config.get("target_model", {})
     base_url = getattr(args, "base_url", None)
-    mode = getattr(args, "mode", None) or ("direct" if base_url is not None else target.get("mode", "batch"))
+    provider_override = getattr(args, "provider", None)
+    mode = getattr(args, "mode", None) or (
+        "direct" if base_url is not None or provider_override is not None else target.get("mode", "batch")
+    )
     if mode == "direct":
         return _cmd_evaluate_direct(args, project_path, target)
     if mode != "batch":
@@ -1375,6 +1431,9 @@ def cmd_evaluate(args):
         return 1
     if base_url is not None or getattr(args, "api_key_env", None) or getattr(args, "model", None):
         print("Use --mode direct with --base-url, --api-key-env, or --model.", file=sys.stderr)
+        return 1
+    if (provider_override or target.get("provider") or target.get("vendor", "openai")) != "openai":
+        print("OpenAI Batch requires --provider openai. Select --mode direct for other providers.", file=sys.stderr)
         return 1
     if not any((project_path / "distorted_data" / filename).is_file() for filename in (
         "distortions_complete.csv", "distortions_in_progress.csv"
@@ -1765,6 +1824,13 @@ def cmd_help(args):
 
 def main(argv: Optional[List[str]] = None):
     """Main CLI entry point."""
+    from chameleon.models.providers import PROVIDER_SPECS, provider_name
+
+    providers = [name for name in PROVIDER_SPECS if name != "python"]
+
+    def distortion_provider_id(value):
+        return "mistral" if value.strip().lower() == "mistral" else provider_name(value)
+
     parser = argparse.ArgumentParser(
         prog="chameleon",
         description="Measure how model accuracy changes when questions are paraphrased.",
@@ -1801,8 +1867,10 @@ def main(argv: Optional[List[str]] = None):
     init_parser.add_argument("--name", "-n", help="Project name")
     init_parser.add_argument("--modality", "-m", choices=[m.value for m in Modality], help="Input modality")
     init_parser.add_argument("--model", help="Model name")
+    init_parser.add_argument("--provider", choices=providers, type=provider_name, help="Target provider for direct evaluation (default: openai, grok aliases xai)")
     init_parser.add_argument("--evaluation-mode", choices=("direct", "batch"), help="Evaluation mode for --yes (default: direct)")
     init_parser.add_argument("--base-url", help="OpenAI-compatible API URL for direct evaluation with --yes")
+    init_parser.add_argument("--api-key-env", metavar="ENV_NAME", help="Save the name of the target key variable for direct evaluation")
     init_parser.add_argument("--backend", "-b", choices=[b.value for b in BackendType], help="Backend type")
     init_parser.add_argument("--description", "-d", help="Project description")
     init_parser.add_argument("--miu", help="Miu values (e.g., '0.0-1.0:0.1' or '0.1,0.3,0.5')")
@@ -1846,16 +1914,21 @@ def main(argv: Optional[List[str]] = None):
     analyze_parser.set_defaults(func=cmd_analyze)
     
     # distort command
-    distort_parser = add_command("distort", "Generate paraphrases with Mistral")
+    distort_parser = add_command("distort", "Generate paraphrases with Mistral or a selected model")
     distort_parser.add_argument("--project", "-p", required=True, help="Project name")
     distort_parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation")
+    distort_parser.add_argument("--provider", choices=["mistral", *providers], type=distortion_provider_id, help="Paraphrase provider (defaults to project settings)")
+    distort_parser.add_argument("--model", help="Paraphrase model ID")
+    distort_parser.add_argument("--base-url", help="API base URL for an OpenAI-compatible paraphrase model")
+    distort_parser.add_argument("--api-key-env", metavar="ENV_NAME", help="Credential environment variable for the paraphrase provider")
     distort_parser.set_defaults(func=cmd_distort)
     
     # evaluate command
-    evaluate_parser = add_command("evaluate", "Evaluate a model with OpenAI Batch or a direct API endpoint")
+    evaluate_parser = add_command("evaluate", "Evaluate a model through a hosted provider or local endpoint")
     evaluate_parser.add_argument("--project", "-p", required=True, help="Project name")
     evaluate_parser.add_argument("--mode", choices=("batch", "direct"), help="Evaluation mode (defaults to project settings)")
     evaluate_parser.add_argument("--model", help="Override the target model in direct mode")
+    evaluate_parser.add_argument("--provider", choices=providers, type=provider_name, help="Select a provider in direct mode (grok aliases xai)")
     evaluate_parser.add_argument("--base-url", help="OpenAI-compatible API URL for direct mode")
     evaluate_parser.add_argument("--api-key-env", metavar="ENV_NAME", help="Key variable for direct mode (explicit for custom endpoints)")
     evaluate_parser.set_defaults(func=cmd_evaluate)

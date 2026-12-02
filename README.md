@@ -4,13 +4,24 @@ Chameleon measures how a language model’s multiple-choice accuracy changes whe
 
 The experiment is inspired by the Chameleon Benchmark Overfit Detector (C-BOD). In the paper, μ controls the rephrasing model’s sampling temperature. In this package, μ selects a rewrite instruction on a normalized 0–1 scale, and the generator sets temperature separately as a function of μ. The weighting and Chameleon Score are specific to this package. [C-BOD methodology, §3.1](https://arxiv.org/html/2502.07445v2#S3.SS1)
 
-## Install and try the offline demo
+## Start with Docker or Python
 
-From a terminal with Git and Python 3.11, run the following commands. On Windows PowerShell, activate the environment with `.\.venv\Scripts\Activate.ps1`.
+Clone the repository once.
 
 ```bash
 git clone https://github.com/stevesolun/Chameleon.git
 cd Chameleon
+```
+
+**Browser dashboard with Docker Compose.** Start the service, open [localhost:8501](http://localhost:8501), and choose the offline demo or upload a question set. The dashboard saves projects and reports to the checkout’s `Projects/` directory. You can stop it with Ctrl+C and resume with `docker compose up`.
+
+```bash
+docker compose up --build
+```
+
+**Python CLI.** From the same checkout, create a virtual environment using Python 3.11 and run the offline demo. On Windows PowerShell, activate the environment with `.\.venv\Scripts\Activate.ps1`.
+
+```bash
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[all]'
@@ -53,14 +64,14 @@ Repeat `--data` to import several files. The importer also accepts TSV, JSON, JS
 
 ### 3. Check credentials and run each stage
 
-With the example settings, live generation sends questions to Mistral and live evaluation sends each rewritten question and its answer options to OpenAI. Set `MISTRAL_API_KEY` and `OPENAI_API_KEY` in your shell environment or in `Projects/first-run/.env` before running it. Both providers can charge for usage.
+This example uses OpenAI for both roles, so it needs only `OPENAI_API_KEY` in your environment or `Projects/first-run/.env`. The generator receives original stems. The target receives each presented stem and its answer choices. Hosted providers can charge for both stages.
 
 ```bash
 chameleon doctor -p first-run
-chameleon distort -p first-run
+chameleon distort -p first-run --provider openai --model gpt-4o-mini
 ```
 
-`doctor` checks the local environment and reports credential presence. Account access and quotas are checked when a live stage contacts the provider. Before submitting evaluation, compare some entries in `Projects/first-run/distorted_data/distortions_complete.csv` with their originals. Check whether any quantities, qualifiers, or negations changed and whether the same choices still answer the question.
+`doctor` reports the configured generator and target separately, including credential presence. Before the first override it shows the default Mistral generator. Running `chameleon distort -p first-run` with the default configuration uses that generator and requires `MISTRAL_API_KEY`. The explicit OpenAI command above uses the OpenAI credential. Account access and quotas are checked when a live stage contacts the provider. Before submitting evaluation, compare some entries in `Projects/first-run/distorted_data/distortions_complete.csv` with their originals. Check whether any quantities, qualifiers, or negations changed and whether the same choices still answer the question.
 
 ```bash
 chameleon evaluate -p first-run
@@ -70,48 +81,69 @@ Open the printed **`REPORT.md`** in the run directory under `Projects/first-run/
 
 For the OpenAI Batch workflow, initialize the project with `--evaluation-mode batch` or select `--mode batch` at evaluation. Once that job finishes, `chameleon analyze -p first-run` reads `results/results.csv` locally and writes the charts, tables and executive report under `results/analysis/`. For project status, run `chameleon status -p first-run`. Projects are relative to the working directory by default. Pass the same `--projects-dir` to each command to use another location.
 
-## Use a hosted or local model
+## Choose a target model
 
-For a running server that supports the OpenAI-compatible chat completions interface, use its base URL and the exact model ID it serves. The example below reads the completed variants from the same project and sends each question and its choices to the target. Run the local server separately.
+The generator and target can use the same model or different models. The provider names below work for both `distort` and direct `evaluate`. For native Claude, Gemini, Grok and OpenRouter access from a Python installation, install the provider adapters with `python -m pip install -e '.[providers]'`. The Docker image includes these adapters. Use the exact model ID available in your account or on your server.
+
+| Target | CLI `--provider` | Default key variable | Model ID |
+| --- | --- | --- | --- |
+| OpenAI | `openai` | `OPENAI_API_KEY` | An OpenAI model ID |
+| Anthropic Claude | `anthropic` | `ANTHROPIC_API_KEY` | An Anthropic Claude model ID |
+| Google Gemini | `gemini` | `GEMINI_API_KEY` | A Gemini API model ID |
+| xAI Grok | `xai` (alias `grok`) | `XAI_API_KEY` | An xAI Grok model ID |
+| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | The model slug from OpenRouter, including its publisher |
+| Local or hosted OpenAI-compatible chat server | `openai-compatible` | Use `--api-key-env NAME` if the endpoint requires a key | The model ID exposed by that server |
+
+To compare targets, evaluate the **same saved variants** for each run. Here `CLAUDE_MODEL` and `GEMINI_MODEL` are shell variables you set to provider model IDs. Chameleon saves a separate report for each direct run. Compare its dataset fingerprint, score version, μ grid and review coverage with the other run before interpreting score differences.
 
 ```bash
-chameleon evaluate -p first-run --mode direct --base-url http://localhost:11434/v1 --model MY_LOCAL_MODEL
+chameleon evaluate -p first-run --provider anthropic --model "$CLAUDE_MODEL"
+chameleon evaluate -p first-run --provider gemini --model "$GEMINI_MODEL"
 ```
 
-For a hosted endpoint, use its HTTPS base URL and pass `--api-key-env` with the name of the environment variable containing its credential. For repeated runs, supply `--base-url` during `init` to save the endpoint in the project. Direct evaluation writes its own report under `results/direct/`. The Mistral generation step and the target endpoint are separate. To use your own prepared variants, import them in the review interface.
+For a fully local run, start a server exposing OpenAI-compatible chat completions, set `LOCAL_MODEL` to its served model ID and create a fresh project. The following example uses port 1234. Generate the rewrites, review them in the dashboard, then evaluate the target. A server without authentication needs no API key.
+
+```bash
+chameleon init --name local-run --data questions.csv --yes --model "$LOCAL_MODEL" \
+  --provider openai-compatible --base-url http://localhost:1234/v1
+chameleon distort -p local-run --provider openai-compatible --model "$LOCAL_MODEL" \
+  --base-url http://localhost:1234/v1
+# After reviewing the rewrites
+chameleon evaluate -p local-run
+```
+
+To save a provider choice, supply `--provider` and `--model` during scripted `init`. A compatible endpoint also needs `--base-url`. `--api-key-env` takes the **name** of an environment variable. Use the same flags with `distort` to select the generator. Project configuration stores provider settings and credential variable names. You can also import externally prepared rewrites in the review interface. From the Docker dashboard, a model on the host at port 1234 is reached via `http://host.docker.internal:1234/v1`. The host server must listen on an interface reachable from the container.
 
 ### Use a Python model adapter
 
 If your target uses another protocol, supply a Python function that accepts a question and a dictionary of choices and returns one option letter. The function receives the rewritten stem and choices only. This runnable example scores a first-choice baseline against the offline demo questions. Replace `first_choice` with your inference function to evaluate your model.
 
 ```python
-from pathlib import Path
-
-import pandas as pd
-
-from chameleon.benchmark import write_benchmark_report
-from chameleon.evaluation.direct import evaluate_dataframe
-
-project = Path("Projects/demo")
-variants = pd.read_csv(project / "distorted_data/distortions_complete.csv",
-                       dtype={"question_id": str}, keep_default_na=False)
+from chameleon.kernel import BenchmarkKernel
 
 def first_choice(question, choices):
     return next(iter(choices))
 
-scored = evaluate_dataframe(variants, model="first-choice", answer_fn=first_choice)
-outputs = write_benchmark_report(scored, project / "results/first-choice")
+kernel = BenchmarkKernel(projects_dir="Projects")
+project = kernel.load_project("demo")
+outputs = kernel.evaluate(
+    project,
+    model="first-choice",
+    provider="python",
+    answer_fn=first_choice,
+    require_review=False,  # The bundled example has no recorded human review.
+)
 print(outputs["report"])
 ```
 
 ## Review questions in the browser
 
 ```bash
-python -m pip install -e '.[all,ui]'
+python -m pip install -e '.[all,ui,providers]'
 chameleon ui --projects-dir Projects --port 8501
 ```
 
-Open the local URL printed by the command. Upload your questions and select a grid, then generate or import rewrites. In the review table, compare each rewrite with the original, verify the fixed choices and key, and edit or approve the text. Select your target endpoint to evaluate the reviewed questions. The results view includes the score, accuracy by μ, coverage and downloadable reports.
+Open the local URL printed by the command. Upload your questions and select a grid, then choose a generator or import rewrites. The generator and target selectors each accept hosted providers or a local compatible endpoint. Keys entered in the dashboard apply to the browser session. In the review table, compare each rewrite with the original, verify the fixed choices and key, and edit or approve the text. Select your target endpoint to evaluate the reviewed questions. The results view includes the score, accuracy by μ, coverage and downloadable reports.
 
 To supply prepared rewrites, use the demo’s `distorted_data/distortions_complete.csv` as a column template. Supply `question_id`, `question_text` (the original), `distorted_question` (the presented version), `options_json`, `answer` and `miu`. Include one exact original at μ = 0 per question and cover the project’s configured levels for every ID. Import the CSV in the review tab, then approve the rewrites there.
 
@@ -141,18 +173,22 @@ Start with **accuracy at μ = 0** and the **accuracy curve**. Here μ (stored as
 
 **Statistical scope of the batch analysis.** The `chameleon analyze` report bootstraps response rows within each model and μ level. Multiple paraphrases of one original can be correlated, which can make these intervals too narrow. This report’s McNemar tests pair each original with the first available variant at each comparison level and report unadjusted p-values. The global test needs at least 10 paired questions and the per-subject test needs at least 5. Use the paired results for exploratory comparisons and account for repeated variants and multiple testing in formal studies.
 
-## Docker
+## Run CLI commands in Docker
 
-From the cloned repository, the Compose service uses the host’s `Projects/` directory for output.
+The `chameleon` Compose service publishes the dashboard on the loopback interface and mounts `./Projects` as `/app/Projects`. To use another host port, set `CHAMELEON_PORT=8502` in the checkout’s Compose `.env` file and open `http://localhost:8502`. From the checkout, you can also run CLI commands against those projects.
 
 ```bash
-docker compose build
-docker compose run --rm chameleon chameleon demo
+docker compose run --rm chameleon chameleon demo --project docker-demo
+docker compose run --rm chameleon chameleon status -p docker-demo
 ```
 
-## Extending beyond text
+For hosted runs, supply the provider’s key through the shell or Compose environment. Use a compatible endpoint to connect a model already running on your host or a remote machine.
 
-The runnable benchmark handles text questions. The [modality design](docs/modalities.md) describes the proposed image, audio, video and sensor modules, including separate strengths for changes to the question and changes to the media. Each module needs a way to verify that the evidence for the original answer survives the transformation.
+## How modules fit together
+
+The kernel selects the benchmark module for each project's modality. The text module runs today. It validates the questions, creates and reviews variants, then sends each question and its fixed choices through the selected target adapter. See the [kernel and text module guide](docs/architecture.md) for the Python extension points.
+
+The [modality design](docs/modalities.md) describes the proposed image, audio, video, time-series and sensor modules, including separate strengths for changes to the question and changes to the media. Each module needs a way to verify that the evidence for the original answer survives the transformation.
 
 ## Citation and license
 

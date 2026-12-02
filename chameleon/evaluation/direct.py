@@ -5,19 +5,18 @@ the prompt. Every request is independent; transport failures remain unscored.
 """
 
 import json
-import os
 import re
 from datetime import datetime, timezone
 from typing import Callable, Dict, Optional
-from urllib.parse import urlsplit
 
 import numpy as np
 import pandas as pd
 
-PROMPT_VERSION = "chameleon-single-choice-v1"
-SYSTEM_PROMPT = (
-    "Answer the multiple-choice question. Select exactly one of the supplied "
-    "option labels. Return only that label, without explanation."
+from chameleon.models.providers import (
+    PROMPT_VERSION,
+    SYSTEM_PROMPT,
+    create_target_adapter,
+    validate_endpoint,
 )
 
 
@@ -51,7 +50,7 @@ def _options(value, location: str) -> Dict[str, str]:
             raise ValueError(f"{location}: option labels must be unique letters A-H.")
         if not isinstance(text, str) or not text.strip():
             raise ValueError(f"{location}: option {label} must contain nonempty text.")
-        normalized[label] = text.strip()
+        normalized[label] = text
     return normalized
 
 
@@ -145,36 +144,19 @@ def run_direct_project(
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    provider: str = "openai",
 ):
-    """Evaluate a project's completed paraphrases and export a direct report."""
+    """Compatibility entry point; orchestration lives in the shared kernel."""
     from pathlib import Path
-    from uuid import uuid4
 
-    from chameleon.benchmark import write_benchmark_report
+    from chameleon.core.project import Project
+    from chameleon.kernel import BenchmarkKernel
 
-    project_dir = Path(project_dir)
-    source = project_dir / "distorted_data" / "distortions_complete.csv"
-    if not source.is_file():
-        raise FileNotFoundError(f"Generate and review paraphrases first. Missing: {source}")
-    data = pd.read_csv(source, dtype={"question_id": str}, keep_default_na=False)
-    results = evaluate_dataframe(
-        data, model=model, base_url=base_url, api_key=api_key,
-        progress_callback=progress_callback,
+    project = Project.load(Path(project_dir))
+    return BenchmarkKernel(project.project_dir.parent).evaluate(
+        project, model=model, provider=provider, base_url=base_url, api_key=api_key,
+        progress_callback=progress_callback, require_review=False,
     )
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]
-    return write_benchmark_report(results, project_dir / "results" / "direct" / run_id)
-
-
-def validate_endpoint(base_url: Optional[str]) -> Optional[str]:
-    if base_url is None:
-        return None
-    base_url = base_url.strip().rstrip("/")
-    parsed = urlsplit(base_url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("base_url must be an http(s) URL, such as http://localhost:11434/v1.")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise ValueError("Do not put credentials, query strings, or fragments in base_url.")
-    return base_url
 
 
 def _model_answer(raw: str, options: Dict[str, str]) -> str:
@@ -192,8 +174,9 @@ def evaluate_dataframe(
     api_key: Optional[str] = None,
     answer_fn: Optional[Callable[[str, Dict[str, str]], str]] = None,
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    provider: str = "openai",
 ) -> pd.DataFrame:
-    """Evaluate each row with an OpenAI-compatible endpoint or Python callable.
+    """Evaluate rows through a provider adapter or Python callable.
 
     `answer_fn(question, options)` is useful for local Python models and tests.
     An HTTP endpoint gets isolated chat requests with no hidden retry or model
@@ -207,21 +190,9 @@ def evaluate_dataframe(
     model = _text(model)
     if not model:
         raise ValueError("Provide the target model name.")
-    base_url = validate_endpoint(base_url)
-    client = None
-    if answer_fn is None:
-        try:
-            from openai import OpenAI
-        except ImportError as exc:
-            raise ImportError("Install the API client with: pip install 'chameleon-eval[openai]'") from exc
-        # A custom server must never receive an unrelated ambient OpenAI secret.
-        key = (api_key or "not-required") if base_url else (api_key or os.getenv("OPENAI_API_KEY"))
-        if not key:
-            raise ValueError("Set OPENAI_API_KEY or supply api_key for the OpenAI endpoint.")
-        kwargs = {"api_key": key, "timeout": 60.0, "max_retries": 0}
-        if base_url:
-            kwargs["base_url"] = base_url
-        client = OpenAI(**kwargs)
+    adapter = create_target_adapter(
+        model=model, provider=provider, base_url=base_url, api_key=api_key, answer_fn=answer_fn,
+    )
 
     records = []
     try:
@@ -236,18 +207,7 @@ def evaluate_dataframe(
                 "evaluation_error": "",
             }
             try:
-                if answer_fn is not None:
-                    raw = answer_fn(row["distorted_question"], dict(options))
-                else:
-                    options_text = "\n".join(f"{key}: {value}" for key, value in options.items())
-                    response = client.chat.completions.create(
-                        model=model,
-                        messages=[
-                            {"role": "system", "content": SYSTEM_PROMPT},
-                            {"role": "user", "content": f"{row['distorted_question']}\n\n{options_text}"},
-                        ],
-                    )
-                    raw = response.choices[0].message.content or ""
+                raw = adapter(row["distorted_question"], options)
                 if not isinstance(raw, str):
                     raise TypeError("Target adapter must return a string")
                 answer = _model_answer(raw, options)
@@ -264,22 +224,16 @@ def evaluate_dataframe(
             if progress_callback is not None:
                 progress_callback(position + 1, len(result))
     finally:
-        if client is not None:
-            client.close()
+        adapter.close()
     for column in records[0]:
         result[column] = [record[column] for record in records]
     result["is_correct"] = pd.array(result["is_correct"], dtype="boolean")
     result["prompt_version"] = PROMPT_VERSION
     result["evaluated_at"] = datetime.now(timezone.utc).isoformat()
     result["response_source"] = "target_evaluation"
-    result["adapter"] = "python-callable" if answer_fn is not None else "openai-compatible"
-    result["generation_settings"] = "provider defaults; independent request for every row"
-    result.attrs["run_metadata"] = {
-        "model": model,
-        "adapter": result["adapter"].iloc[0],
-        "endpoint": base_url or ("python-callable" if answer_fn is not None else "https://api.openai.com/v1"),
-        "prompt_version": PROMPT_VERSION,
-        "max_retries": 0,
-        "generation_settings": result["generation_settings"].iloc[0],
-    }
+    result["adapter"] = adapter.metadata["adapter"]
+    result["target_provider"] = adapter.metadata["provider"]
+    result["routed_model"] = adapter.metadata.get("routed_model", model)
+    result["generation_settings"] = adapter.metadata["generation_settings"]
+    result.attrs["run_metadata"] = dict(adapter.metadata)
     return result

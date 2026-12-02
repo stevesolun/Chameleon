@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             python-version: "3.9"
           - os: ubuntu-latest
             python-version: "3.11"
@@ -39,6 +39,9 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install package and offline test dependencies
         run: python -m pip install -e ".[dev,analysis,ui]"
+      - name: Install native provider adapters for offline SDK integration tests
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        run: python -m pip install -e ".[providers]"
       - name: Check for syntax errors and undefined names
         run: python -m ruff check chameleon tests --select E9,F63,F7,F82
       - name: Run offline regression tests
@@ -88,3 +91,44 @@ jobs:
         with:
           name: chameleon-wheel
           path: dist/*.whl
+
+  docker-dashboard:
+    # This job verifies Linux amd64. Other architectures are not claimed tested.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+      - name: Build dashboard image
+        run: docker build --platform linux/amd64 --tag chameleon:ci .
+      - name: Start dashboard without API keys
+        run: |
+          docker run --detach --name chameleon-ci \
+            --publish 127.0.0.1:8501:8501 \
+            --add-host host.docker.internal:host-gateway \
+            --mount type=bind,source="$PWD/Projects",target=/app/Projects \
+            chameleon:ci
+      - name: Check HTTP health and persistent offline CLI output
+        shell: bash
+        run: |
+          ready=0
+          for attempt in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:8501/_stcore/health; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = 1
+          docker exec chameleon-ci chameleon --help
+          docker exec chameleon-ci python -c "import importlib.util; assert importlib.util.find_spec('litellm') is not None; assert importlib.util.find_spec('streamlit') is not None"
+          docker exec --workdir /tmp chameleon-ci \
+            chameleon demo --project docker-demo --projects-dir /app/Projects
+          test -f Projects/docker-demo/results/analysis/EXECUTIVE_REPORT.md
+      - name: Collect dashboard logs
+        if: always()
+        run: docker logs chameleon-ci
+      - name: Stop test container
+        if: always()
+        run: docker rm --force chameleon-ci

@@ -1,7 +1,7 @@
 # Modality modules
 
 Chameleon currently runs **text multiple-choice benchmarks**. Image, audio, video,
-and sensor modules are planned extensions, not available model integrations. The
+time-series, and sensor modules are planned extensions, not available model integrations. The
 contracts in [`chameleon/modalities.py`](../chameleon/modalities.py) define the
 boundary for those extensions without changing the working text CSV format.
 
@@ -39,6 +39,7 @@ specified and validated. Do not silently average incompatible modality scores.
 | Images, planned | Flip, mild blur, lighting/compression | Counting cats requires both cats to remain distinguishable. A flip can invalidate a left/right answer. A crop may remove the counted object. |
 | Audio, planned | Gain, noise, encoding, controlled speed | Speech remains intelligible; speaker identity/count, order, timing or pitch must be preserved whenever the question depends on them. |
 | Video, planned | Encoding, frame-level appearance changes | Counted events and temporal order remain observable. Frame sampling can hide a dog or duplicate a tracked animal. Define whether the question counts unique animals or appearances. |
+| Time series, planned | Calibrated noise, encoding or representation changes | Preserve timestamp order, sampling interval, units and the queried trend, event, or forecast target. Resampling must not erase peaks or create new events. |
 | Sensors / physical AI, future | Calibrated noise, coordinate transforms, sampling changes | Preserve the task, timestamps, units, reference frame and event observability; respect calibration and physical constraints. |
 
 A transform may be valid for one task and invalid for another. A generator cannot
@@ -65,16 +66,21 @@ The dependency-free records and protocols provide these boundaries:
    validation rationale. A future adapter declares supported input formats and
    capabilities and records preprocessing details for reproducibility.
 
-These are extension interfaces, not an automatic media runner or plugin loader.
-`available_modalities()` returns only text. `require_available_modality` rejects
-planned modules with an explicit error. The working text evaluator continues to
-use its validated tabular schema and a callable or OpenAI-compatible endpoint;
-its `answer_fn(question, options)` is the text-only form of the target boundary.
+These media contracts do not implement a media runner or automatic plugin loader.
+The real [`BenchmarkKernel`](../chameleon/kernel.py) registers the working
+[`TextModule`](../chameleon/modules/text.py) and dispatches project creation,
+generation, review validation and evaluation to it. An extension is explicitly
+registered with `kernel.register_module(instance)` and must implement the same
+lifecycle; `kernel.list_modules()` reflects those executable registered modules.
+The built-in `available_modalities()` helper returns only text, while
+`require_available_modality` rejects planned built-ins with an explicit error.
+The text module uses its validated tabular schema and a provider adapter or Python
+callable; `answer_fn(question, options)` is the text-only target boundary.
 
 ## Rollout and acceptance criteria
 
 Start with image question-only evaluation on fixed assets, then add reviewed image
-transforms and joint experiments. Follow with audio, video, and finally sensors.
+transforms and joint experiments. Follow with audio, video, time series and sensors.
 For each module, ship a small annotated offline fixture, a real target adapter,
 transformation-specific validation, and a review screen before advertising support.
 

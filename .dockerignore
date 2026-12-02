@@ -1,55 +1,17 @@
-# Git
-.git
-.gitignore
+# Include only the package and the files needed to build/install it.
+**
+!Dockerfile
+!pyproject.toml
+!README.md
+!LICENSE
+!cli.py
+!chameleon/
+!chameleon/**
 
-# Python
-__pycache__
-*.py[cod]
-*$py.class
-*.so
-.Python
-.eggs
-*.egg-info
-.pytest_cache
-.mypy_cache
-.tox
-.nox
-htmlcov
-.coverage
-
-# Virtual environments
-venv
-env
-.venv
-.env
-
-# IDE
-.idea
-.vscode
-*.swp
-*.swo
-.cursor
-
-# Project data (mount as volume instead)
-Projects/
-
-# Large/temp files
-*.csv
-*.jsonl
-*.log
-*.tmp
-batch_files/
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Documentation build
-docs/_build
-
-# BMAD and other tools
-.bmad
-.agentvibes
-.claude
-.mcp.json
-
+# Never include generated caches or credentials from inside the source tree.
+**/__pycache__/
+**/*.py[cod]
+**/.env
+**/.env.*
+**/*.key
+**/*.log

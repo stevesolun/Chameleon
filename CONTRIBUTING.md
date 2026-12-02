@@ -7,7 +7,7 @@ Fork the repository, clone your fork and run these commands from its root. Pytho
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[all,dev]'
+python -m pip install -e '.[all,dev,providers,ui]'
 python -m pytest
 chameleon --help
 ```
@@ -22,11 +22,13 @@ chameleon --projects-dir ./scratch-projects demo
 
 | Area | Location |
 | --- | --- |
+| Module registry and text module | [Kernel and text module guide](docs/architecture.md) |
 | Command parsing and project setup | `chameleon/cli/` |
 | Schemas, validation and project files | `chameleon/core/` |
 | Paraphrasing prompts, generation and checks | `chameleon/distortion/` |
 | Batch evaluation and scoring | `chameleon/evaluation/batch_processor.py` |
-| Direct endpoint and Python callable evaluation | `chameleon/evaluation/direct.py` |
+| Target provider adapters and Python callable integration | `chameleon/models/providers.py` |
+| Direct request evaluation and grading | `chameleon/evaluation/direct.py` |
 | Question-balanced score, confidence intervals and reports | `chameleon/benchmark.py` |
 | Local review and evaluation interface | `chameleon/ui.py` |
 | Modality extension design | [Modality modules](docs/modalities.md) |

@@ -110,7 +110,7 @@ class TestModalityContracts(unittest.TestCase):
     def test_only_text_is_advertised_as_executable(self):
         assert available_modalities() == (BenchmarkModality.TEXT,)
         require_available_modality(BenchmarkModality.TEXT)
-        for modality in (BenchmarkModality.IMAGE, BenchmarkModality.AUDIO, BenchmarkModality.VIDEO, BenchmarkModality.SENSOR):
+        for modality in (BenchmarkModality.IMAGE, BenchmarkModality.AUDIO, BenchmarkModality.VIDEO, BenchmarkModality.TIME_SERIES, BenchmarkModality.SENSOR):
             with self.assertRaisesRegex(NotImplementedError, "planned"):
                 require_available_modality(modality)
 

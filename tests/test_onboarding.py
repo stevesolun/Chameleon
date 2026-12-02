@@ -8,6 +8,7 @@ import yaml
 from chameleon.cli.commands import main
 from chameleon.core.project import Project
 from chameleon.evaluation import direct
+from chameleon.kernel import BenchmarkKernel
 
 
 @pytest.fixture(autouse=True)
@@ -146,8 +147,8 @@ def test_direct_evaluation_selects_custom_endpoint_and_routes_credentials(tmp_pa
     monkeypatch.setenv("LOCAL_MODEL_API_KEY", "local-test-secret")
     calls = []
 
-    def fake_run(project_dir, model, base_url, api_key, progress_callback):
-        calls.append((project_dir, model, base_url, api_key))
+    def fake_run(project_dir, model, base_url, api_key, progress_callback, provider):
+        calls.append((project_dir, model, base_url, api_key, provider))
         report = tmp_path / "REPORT.md"
         score = tmp_path / "score.json"
         score.write_text(json.dumps({"chameleon_score": 82.5}), encoding="utf-8")
@@ -158,8 +159,8 @@ def test_direct_evaluation_selects_custom_endpoint_and_routes_credentials(tmp_pa
     assert main(evaluation) == 0
     assert main([*evaluation, "--model", "other-model", "--api-key-env", "LOCAL_MODEL_API_KEY"]) == 0
     assert calls == [
-        (project, "example-model", "http://localhost:11434/v1", None),
-        (project, "other-model", "http://localhost:11434/v1", "local-test-secret"),
+        (project, "example-model", "http://localhost:11434/v1", None, "openai-compatible"),
+        (project, "other-model", "http://localhost:11434/v1", "local-test-secret", "openai-compatible"),
     ]
     output = capsys.readouterr().out
     assert "Chameleon Score 82.50 / 100" in output
@@ -176,3 +177,90 @@ def test_scripted_batch_is_explicit_and_direct_rejects_multi_answer_data(tmp_pat
     config = yaml.safe_load((base / "Pilot" / "config.yaml").read_text(encoding="utf-8"))
     assert config["target_model"]["mode"] == "batch"
     assert config["distortion"]["miu_values"] == [index / 10 for index in range(11)]
+
+
+def test_native_provider_settings_and_credential_isolation(tmp_path, monkeypatch, capsys):
+    source = _questions(tmp_path / "pilot.csv")
+    base = tmp_path / "projects"
+    assert _init(source, base, "--provider", "anthropic", "--api-key-env", "PILOT_TARGET_KEY") == 0
+    project = base / "Pilot"
+    target = yaml.safe_load((project / "config.yaml").read_text(encoding="utf-8"))["target_model"]
+    assert target["provider"] == "anthropic"
+    assert target["api_key_env"] == "PILOT_TARGET_KEY"
+    assert not (project / ".env").exists()
+    (project / "distorted_data" / "distortions_complete.csv").touch()
+
+    monkeypatch.setenv("PILOT_TARGET_KEY", "project-test-secret")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-secret")
+    monkeypatch.setenv("XAI_API_KEY", "grok-test-secret")
+    capsys.readouterr()
+    assert main(["doctor", "-p", "Pilot", "--projects-dir", str(base)]) == 0
+    output = capsys.readouterr().out
+    assert "PILOT_TARGET_KEY set" in output
+    assert "Anthropic" in output
+    assert "OPENAI_API_KEY" not in output
+    assert "project-test-secret" not in output
+
+    calls = []
+
+    def fake_run(project_dir, model, base_url, api_key, progress_callback, provider):
+        calls.append((provider, model, base_url, api_key))
+        report = tmp_path / "REPORT.md"
+        score = tmp_path / "score.json"
+        score.write_text(json.dumps({"chameleon_score": 90}), encoding="utf-8")
+        return {"report": report, "score": score}
+
+    monkeypatch.setattr(direct, "run_direct_project", fake_run)
+    evaluation = ["evaluate", "-p", "Pilot", "--projects-dir", str(base)]
+    assert main(evaluation) == 0
+    assert main([*evaluation, "--provider", "gemini", "--model", "gemini-example"]) == 0
+    assert main([*evaluation, "--provider", "grok", "--model", "grok-example"]) == 0
+    assert main([*evaluation, "--base-url", "http://localhost:11434/v1"]) == 0
+    assert calls == [
+        ("anthropic", "example-model", None, "project-test-secret"),
+        ("gemini", "gemini-example", None, "gemini-test-secret"),
+        ("xai", "grok-example", None, "grok-test-secret"),
+        ("openai-compatible", "example-model", "http://localhost:11434/v1", None),
+    ]
+    assert "test-secret" not in capsys.readouterr().out
+
+
+def test_init_rejects_native_provider_with_custom_endpoint_or_batch(tmp_path, capsys):
+    source = _questions(tmp_path / "pilot.csv")
+    base = tmp_path / "projects"
+    assert _init(source, base, "--provider", "gemini", "--base-url", "https://example.org/v1") == 1
+    assert "openai-compatible" in capsys.readouterr().err
+    assert _init(source, base, "--provider", "openrouter", "--evaluation-mode", "batch") == 1
+    assert "--evaluation-mode direct" in capsys.readouterr().err
+    assert not (base / "Pilot").exists()
+
+
+def test_distort_routes_selected_generation_provider_without_reusing_credentials(tmp_path, monkeypatch, capsys):
+    source = _questions(tmp_path / "pilot.csv")
+    base = tmp_path / "projects"
+    assert _init(source, base, "--provider", "anthropic") == 0
+    project = base / "Pilot"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "native-target-secret")
+    monkeypatch.setenv("MISTRAL_API_KEY", "previous-generator-secret")
+    monkeypatch.setenv("API_FOR_GENERATION", "chosen-generator-secret")
+
+    calls = []
+
+    def fake_generate(self, project, model, api_key, provider, base_url, progress_callback):
+        calls.append((model, api_key, provider, base_url))
+        progress_callback(3, 3)
+        return {"status": "complete"}
+
+    monkeypatch.setattr(BenchmarkKernel, "generate_variants", fake_generate)
+    distort = ["distort", "-p", "Pilot", "--projects-dir", str(base), "--yes"]
+    assert main([*distort, "--provider", "gemini"]) == 1
+    assert "Supply --model" in capsys.readouterr().err
+    assert main([*distort, "--provider", "gemini", "--model", "gemini-rewriter", "--api-key-env", "API_FOR_GENERATION"]) == 0
+    assert main([*distort, "--base-url", "http://localhost:11434/v1", "--model", "local-rewriter"]) == 0
+    assert calls == [
+        ("gemini-rewriter", "chosen-generator-secret", "gemini", None),
+        ("local-rewriter", None, "openai-compatible", "http://localhost:11434/v1"),
+    ]
+    assert "secret" not in capsys.readouterr().out
+    assert "secret" not in (project / "config.yaml").read_text(encoding="utf-8")
+    assert not (project / ".env").exists()

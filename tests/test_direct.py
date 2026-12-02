@@ -222,18 +222,26 @@ def test_report_roundtrip_preserves_failed_requests_and_pairs(tmp_path):
 
 
 def test_repeat_project_runs_preserve_previous_outputs_and_string_ids(tmp_path, monkeypatch):
+    from chameleon.core.project import Project
+    from chameleon.core.schemas import BackendType, Modality
+
     data = benchmark_rows()
     data["question_id"] = data["question_id"].map({"math_1": "001", "math_2": "002"})
-    source_dir = tmp_path / "distorted_data"
-    source_dir.mkdir()
+    project = Project.create("repeat", Modality.TEXT, "mock", BackendType.OPENAI, base_dir=tmp_path,
+                             distortion_levels=[0, 0.5, 1], distortions_per_question=1)
+    originals = data[data["miu"].eq(0)][["question_id", "question_text", "options_json", "answer", "subject"]]
+    originals.rename(columns={"question_text": "question", "options_json": "answer_options", "answer": "correct_answer"}).to_csv(
+        project.original_data_dir / "questions.csv", index=False,
+    )
+    source_dir = project.distorted_data_dir
     data.to_csv(source_dir / "distortions_complete.csv", index=False)
     real_evaluate = evaluate_dataframe
     monkeypatch.setattr(
         "chameleon.evaluation.direct.evaluate_dataframe",
         lambda frame, **kwargs: real_evaluate(frame, "mock", answer_fn=lambda q, o: "B"),
     )
-    first = run_direct_project(tmp_path, "mock")
-    second = run_direct_project(tmp_path, "mock")
+    first = run_direct_project(project.project_dir, "mock")
+    second = run_direct_project(project.project_dir, "mock")
     assert first["report"] != second["report"]
     assert first["report"].is_file() and second["report"].is_file()
     restored = pd.read_csv(first["results"], dtype={"question_id": str})

@@ -1,47 +1,24 @@
-# Chameleon: LLM Robustness Benchmark Framework
-# Docker Compose configuration for easy deployment
-#
-# Usage:
-#   docker-compose build
-#   docker-compose run chameleon python cli.py init
-#   docker-compose run chameleon python cli.py distort -p MyProject
-#   docker-compose run chameleon python cli.py evaluate -p MyProject
-#   docker-compose run chameleon python cli.py analyze -p MyProject
-
-version: '3.8'
-
+# Start the dashboard: docker compose up --build
+# Run the CLI: docker compose run --rm chameleon chameleon --help
 services:
   chameleon:
     build: .
-    image: chameleon:latest
-    container_name: chameleon
-    
-    # Mount projects directory for persistence
+    image: chameleon:local
+    init: true
+    ports:
+      - "127.0.0.1:${CHAMELEON_PORT:-8501}:8501"
     volumes:
       - ./Projects:/app/Projects
-    
-    # API keys from environment or .env file
+    # All keys are optional. They may also be entered for the browser session.
     environment:
-      - MISTRAL_API_KEY=${MISTRAL_API_KEY}
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
-    
-    # Interactive mode
+      MISTRAL_API_KEY: "${MISTRAL_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      XAI_API_KEY: "${XAI_API_KEY:-}"
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+    # Use host.docker.internal instead of localhost for a model on the host.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     stdin_open: true
     tty: true
-    
-    # Default command
-    command: ["python", "cli.py", "--help"]
-
-  # Alternative: Run analysis only (no API keys needed)
-  analyze:
-    build: .
-    image: chameleon:latest
-    volumes:
-      - ./Projects:/app/Projects
-    command: ["python", "cli.py", "analyze", "-p", "${PROJECT:-MyProject}"]
-
-# Networks
-networks:
-  default:
-    name: chameleon-network
-

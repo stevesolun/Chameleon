@@ -4,11 +4,9 @@ import argparse
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import zipfile
-from datetime import datetime, timezone
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -27,63 +25,18 @@ def launch(projects_dir="Projects", port=8501):
     ])
 
 
-def create_benchmark_project(data, name, model, projects_dir, levels, variants):
-    """Create a validated text project without any credential or API operation."""
-    from chameleon.core.datasets import normalize_original_data
-    from chameleon.core.project import Project
-    from chameleon.core.schemas import BackendType, Modality
-
-    data = normalize_original_data(data)
-    if data.correct_answer.str.contains(",", regex=False).any():
-        raise ValueError("The direct benchmark requires exactly one correct answer per question.")
-    if 0.0 not in levels or len(levels) < 2:
-        raise ValueError("Include the original baseline (μ=0) and at least one distorted level.")
-    if not model.strip():
-        raise ValueError("Enter the target model name.")
-    project = Project.create(name, Modality.TEXT, model.strip(), BackendType.OPENAI,
-                             base_dir=projects_dir, distortion_levels=levels,
-                             distortions_per_question=variants)
-    try:
-        data.to_csv(project.original_data_dir / "questions.csv", index=False)
-        project.create_user_config({
-            "project": {"name": name, "modality": "text"},
-            "target_model": {"vendor": "openai", "name": model.strip(), "mode": "direct"},
-            "distortion": {"miu_values": levels, "distortions_per_question": variants,
-                           "engine": {"vendor": "mistral", "model_name": "mistral-small-latest"}},
-        })
-    except Exception:
-        shutil.rmtree(project.project_dir)
-        raise
-    return project
+def create_benchmark_project(data, name, model, projects_dir, levels, variants, provider="openai", base_url=None):
+    """Compatibility helper; lifecycle behavior lives in the shared kernel."""
+    from chameleon.kernel import BenchmarkKernel
+    return BenchmarkKernel(projects_dir).create_project(
+        data, name, model, levels, variants, provider=provider, base_url=base_url,
+    )
 
 
 def validate_reviewed_variants(project, data, question_ids=None):
-    """Anchor imported/edited variants to the original question and answer key."""
-    from chameleon.core.datasets import load_original_files
-    from chameleon.evaluation.direct import validate_benchmark_data
-
-    data = validate_benchmark_data(data)
-    originals = load_original_files(sorted(project.original_data_dir.glob("*.csv")))
-    originals = originals.set_index("question_id")
-    if question_ids is not None:
-        originals = originals.loc[question_ids]
-    if set(data.question_id) != set(originals.index):
-        raise ValueError("Variants must contain every original question, with the same question IDs.")
-    for qid, rows in data.groupby("question_id", sort=False):
-        original = originals.loc[qid]
-        if (rows.question_text != original.question).any():
-            raise ValueError(f"{qid}: the original question was changed. Edit only distorted_question.")
-        if (rows.answer != original.correct_answer).any():
-            raise ValueError(f"{qid}: the correct answer must remain unchanged.")
-        data.loc[data.question_id == qid, "subject"] = original.subject
-        expected = json.loads(original.answer_options)
-        for options in rows.options_json:
-            if (json.loads(options) if isinstance(options, str) else options) != expected:
-                raise ValueError(f"{qid}: answer choices must remain unchanged.")
-    expected_levels = set(project.config.distortion_config.miu_values)
-    if set(data.miu) != expected_levels:
-        raise ValueError("The variant μ levels must match the project's configured grid.")
-    return data
+    """Use the text module's shared source/answer/grid invariants."""
+    from chameleon.kernel import BenchmarkKernel
+    return BenchmarkKernel(project.project_dir.parent).validate_variants(project, data, question_ids)
 
 
 def report_archive(directory):
@@ -101,12 +54,17 @@ def main():
     import pandas as pd
     import streamlit as st
 
-    from chameleon.core.project import Project, list_projects
+    from chameleon.core.project import list_projects
+    from chameleon.kernel import BenchmarkKernel
+    from chameleon.models.providers import PROVIDER_SPECS
+    from dotenv import dotenv_values
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--projects-dir", default="Projects")
     args, _ = parser.parse_known_args()
     projects_dir = Path(args.projects_dir).expanduser().resolve()
+    kernel = BenchmarkKernel(projects_dir)
+    ui_providers = [p for p in PROVIDER_SPECS if p != "python"]
     st.set_page_config(page_title="Chameleon | Robustness benchmark", page_icon="🦎", layout="wide")
     st.title("🦎 Chameleon")
     st.markdown("**Same meaning. Different wording. How well does your model hold up?**")
@@ -114,15 +72,16 @@ def main():
     with st.sidebar:
         st.header("Your workspace")
         st.caption(str(projects_dir))
+        st.caption("Active modules: " + ", ".join(m["title"] for m in kernel.list_modules()))
         projects = [p["name"] for p in list_projects(projects_dir) if not p.get("error")]
         selection = st.selectbox("Project", ["Create a new project", *projects])
         st.divider()
         st.markdown("1. Add your questions\n2. Generate and review variants\n3. Connect a model\n4. Explore failures")
-        st.caption("Images, audio, video, and sensor modules are planned. This release evaluates text.")
+        st.caption("Images, audio, video, time-series, and sensor modules are planned. This release evaluates text.")
     create_tab, review_tab, run_tab, report_tab = st.tabs([
         "1 · Questions", "2 · Distortion & review", "3 · Evaluate", "4 · Results"
     ])
-    project = Project.load(projects_dir / selection) if selection in projects else None
+    project = kernel.load_project(selection) if selection in projects else None
 
     with create_tab:
         st.subheader("Start with a small experiment")
@@ -132,11 +91,12 @@ def main():
         uploaded = st.file_uploader("Questions CSV", type=["csv"])
         if uploaded is not None:
             try:
-                from chameleon.core.datasets import normalize_original_data
-                frame = normalize_original_data(pd.read_csv(uploaded, dtype=str, keep_default_na=False))
+                frame = kernel.validate_input(pd.read_csv(uploaded, dtype=str, keep_default_na=False))
                 st.dataframe(frame, hide_index=True, use_container_width=True)
                 with st.container():
                     name = st.text_input("Project name", "my_benchmark")
+                    create_provider = st.selectbox("Target provider", ui_providers, format_func=lambda p: PROVIDER_SPECS[p]["label"], key="create_provider")
+                    create_url = st.text_input("Target API base URL", "http://localhost:1234/v1") if create_provider == "openai-compatible" else None
                     model = st.text_input("Target model name", help="Use the exact model ID served by your provider or local server.")
                     preset = st.radio("Distortion grid", ["Quick: 0, 0.3, 0.6, 1", "Full: 0 to 1 in steps of 0.1"])
                     variants = st.number_input("Variants per question per nonzero μ", min_value=1, max_value=100, value=1)
@@ -145,7 +105,7 @@ def main():
                     st.caption(f"{len(frame)} questions → {total} target-model requests. Generation is a separate provider operation.")
                     submitted = st.button("Create project", type="primary", key="create_submit")
                 if submitted:
-                    created = create_benchmark_project(frame, name, model, projects_dir, levels, variants)
+                    created = create_benchmark_project(frame, name, model, projects_dir, levels, variants, create_provider, create_url)
                     st.success(f"Created {created.config.project_name}. Select it in the sidebar to continue.")
                     st.rerun()
             except (ValueError, OSError) as exc:
@@ -170,34 +130,37 @@ def main():
             st.write("Inspect each variant against the original and choices. Fix ambiguous rewrites, changed facts, lost negations, or hints to the correct answer before approving.")
             variants_path = project.distorted_data_dir / "distortions_complete.csv"
             user_config = project.get_user_config()
-            with st.expander("Generate variants with Mistral"):
-                generator = st.text_input("Distortion model", user_config.get("distortion", {}).get("engine", {}).get("model_name", "mistral-small-latest"))
-                generation_key = st.text_input("Mistral API key", type="password", help="Held in this browser session; never written to project files.")
-                generation_ok = st.checkbox("Send question text to Mistral and reset review approvals. Provider charges may apply.")
+            with st.expander("Generate variants"):
+                engine = user_config.get("distortion", {}).get("engine", {})
+                generator_providers = ["mistral", *ui_providers]
+                saved_generator = engine.get("vendor", "mistral")
+                if saved_generator not in generator_providers:
+                    saved_generator = "mistral"
+                generator_provider = st.selectbox("Generator provider", generator_providers,
+                    index=generator_providers.index(saved_generator),
+                    format_func=lambda p: "Mistral (batch generator)" if p == "mistral" else PROVIDER_SPECS[p]["label"],
+                    key=f"generator_provider_{selection}")
+                initial_model = engine.get("model_name", "mistral-small-latest") if generator_provider == saved_generator else ""
+                generator = st.text_input("Distortion model", initial_model, key=f"generator_model_{selection}_{generator_provider}")
+                generator_url = st.text_input("Generator API base URL", engine.get("api_base_url") or "http://localhost:1234/v1", key="generator_url") if generator_provider == "openai-compatible" else None
+                generator_env = "MISTRAL_API_KEY" if generator_provider == "mistral" else PROVIDER_SPECS[generator_provider]["api_key_env"]
+                if generator_provider == saved_generator and generator_url == engine.get("api_base_url"):
+                    generator_env = engine.get("api_key_env_var") or generator_env
+                generation_key = st.text_input("Generator API key", type="password", help=f"Use {generator_env} or enter a key here." if generator_env else "Leave blank for an unauthenticated local server.")
+                generation_ok = st.checkbox("Send original question text to this generator. Provider charges may apply; review new wording before evaluation.")
                 if st.button("Generate missing variants", disabled=not generation_ok):
                     try:
-                        from chameleon.distortion.runner import DistortionConfig, DistortionRunner
-                        key = generation_key or os.getenv("MISTRAL_API_KEY", "")
-                        if not key:
-                            raise ValueError("Enter a Mistral API key or set MISTRAL_API_KEY before starting the UI.")
-                        if variants_path.exists():
-                            existing = pd.read_csv(variants_path, keep_default_na=False, dtype={"question_id": str})
-                            existing["semantic_review"] = "unreviewed"
-                            existing.loc[existing.miu == 0, "semantic_review"] = "baseline"
-                            existing.to_csv(variants_path, index=False)
-                        project.update_user_config({"distortion": {"engine": {"vendor": "mistral", "model_name": generator}}})
-                        project.config.distortion_config.engine.model_name = generator
-                        project._save_config()
-                        config = DistortionConfig(project.project_dir,
-                            project.config.distortion_config.miu_values,
-                            project.config.distortion_config.distortions_per_question,
-                            generator, key, max_retries_per_question=3)
+                        env_values = dotenv_values(project.project_dir / ".env")
+                        key = generation_key or ((os.getenv(generator_env) or env_values.get(generator_env)) if generator_env else None)
                         with st.spinner("Generating variants. Large runs may take several minutes..."):
-                            result = DistortionRunner(config).run(display_progress=False)
-                        if result.get("incomplete"):
+                            result = kernel.generate_variants(project, model=generator, api_key=key,
+                                provider=generator_provider, base_url=generator_url)
+                        if result.get("incomplete") or result.get("status") != "complete":
                             st.warning("Some variants are missing. Fill them in below or retry generation.")
                         else:
                             st.success("Variants generated. Review them before evaluation.")
+                    except (ValueError, ImportError, NotImplementedError) as exc:
+                        st.error(str(exc))
                     except Exception:
                         st.error("Generation did not complete. Check the provider, model, and key, then retry. Existing files are retained.")
             imported = st.file_uploader("Or import a complete variants CSV", type=["csv"], key="variants_upload")
@@ -267,33 +230,49 @@ def main():
             st.subheader("Connect your target model")
             target_config = project.get_user_config().get("target_model", {})
             saved_url = target_config.get("base_url")
-            destination = st.radio("Endpoint", ["OpenAI", "Custom / local OpenAI-compatible server"], index=1 if saved_url else 0)
-            base_url = st.text_input("API base URL", saved_url or "http://localhost:8000/v1") if destination.startswith("Custom") else None
-            target = st.text_input("Model ID", project.config.model_name)
-            target_key = st.text_input("Target API key", type="password", help="Leave blank for local servers that do not need a key. A custom endpoint never receives your ambient OpenAI key.")
+            saved_provider = target_config.get("provider", target_config.get("vendor", "openai"))
+            if saved_url:
+                saved_provider = "openai-compatible"
+            if saved_provider not in ui_providers:
+                saved_provider = "openai"
+            provider = st.selectbox("Provider", ui_providers, index=ui_providers.index(saved_provider),
+                                    format_func=lambda p: PROVIDER_SPECS[p]["label"], key=f"provider_{selection}")
+            base_url = st.text_input("API base URL", saved_url or "http://localhost:1234/v1") if provider == "openai-compatible" else None
+            if provider == "openai-compatible":
+                st.caption("LM Studio, llama.cpp, vLLM, or another compatible server. In Docker, use host.docker.internal instead of localhost for a server on the host.")
+            target = st.text_input("Model ID", target_config.get("name", project.config.model_name))
+            env_name = PROVIDER_SPECS[provider]["api_key_env"]
+            if provider == saved_provider and base_url == saved_url:
+                env_name = target_config.get("api_key_env") or env_name
+            key_help = f"Leave blank to use {env_name}." if env_name else "Leave blank for a local server with no authentication. No ambient cloud key is forwarded."
+            target_key = st.text_input("Target API key", type="password", help=key_help)
+            project_env = dotenv_values(project.project_dir / ".env")
+            selected_key = target_key or ((os.getenv(env_name) or project_env.get(env_name)) if env_name else None)
             approved_data = None
             try:
                 path = project.distorted_data_dir / "distortions_complete.csv"
                 approved_data = validate_reviewed_variants(project, pd.read_csv(path, keep_default_na=False, dtype={"question_id": str}))
                 if "semantic_review" not in approved_data or not approved_data.semantic_review.isin(["approved", "baseline"]).all():
                     raise ValueError("Approve every variant in Distortion & review before running this benchmark.")
-                st.info(f"Ready: {len(approved_data)} requests to {base_url or 'https://api.openai.com/v1'}")
+                st.info(f"Ready: {len(approved_data)} requests to {base_url or PROVIDER_SPECS[provider]['label']}")
             except (ValueError, OSError) as exc:
                 st.warning(str(exc))
                 approved_data = None
             run_ok = st.checkbox("Send the reviewed questions and answer choices to this endpoint. Provider charges may apply.")
             if st.button("Run benchmark", type="primary", disabled=not run_ok or approved_data is None):
                 try:
-                    from chameleon.benchmark import write_benchmark_report
-                    from chameleon.evaluation.direct import evaluate_dataframe
                     bar = st.progress(0.0)
                     with st.spinner("Evaluating each original and rewritten question..."):
-                        results = evaluate_dataframe(approved_data, target, base_url=base_url,
-                            api_key=target_key or (os.getenv("OPENAI_API_KEY") if base_url is None else None),
+                        outputs = kernel.evaluate(project, data=approved_data, model=target, provider=provider,
+                            base_url=base_url, api_key=selected_key,
                             progress_callback=lambda done, total: bar.progress(done / total))
-                        run_dir = project.results_dir / "direct" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-                        write_benchmark_report(results, run_dir)
-                    st.success("Run saved. Open Results for the score, coverage, and failures.")
+                    saved_summary = json.loads(Path(outputs["score"]).read_text(encoding="utf-8"))
+                    if saved_summary.get("chameleon_score") is None:
+                        st.warning("Run saved with incomplete or rejected data. The score is withheld; Results lists the failures.")
+                    else:
+                        st.success("Run saved. Open Results for the score, coverage, and failures.")
+                except (ValueError, ImportError, NotImplementedError) as exc:
+                    st.error(str(exc))
                 except Exception:
                     st.error("The run could not finish. Check the endpoint/model configuration and review input validation. No score is claimed for a failed run.")
 
@@ -310,11 +289,27 @@ def main():
             else:
                 chosen = st.selectbox("Saved run", reports, format_func=lambda p: str(p.parent.relative_to(project.results_dir)))
                 st.download_button("Download complete run", report_archive(chosen.parent), f"{project.config.project_name}_{chosen.parent.name}.zip", "application/zip")
-                st.markdown(chosen.read_text(encoding="utf-8"))
                 score = chosen.parent / "score.json"
                 if score.is_file():
+                    summary = json.loads(score.read_text(encoding="utf-8"))
+                    metric_columns = st.columns(4)
+                    headline = summary.get("chameleon_score")
+                    baseline = summary.get("baseline_accuracy")
+                    coverage = summary.get("coverage", {})
+                    review = summary.get("semantic_review", {})
+                    metric_columns[0].metric("Chameleon Score", "Withheld" if headline is None else f"{headline:.1f} / 100")
+                    metric_columns[1].metric("Baseline accuracy", "Unavailable" if baseline is None else f"{baseline:.1%}")
+                    metric_columns[2].metric("Response coverage", f"{coverage.get('completed', 0)} / {coverage.get('expected', 0)}")
+                    metric_columns[3].metric("Reviewed variants", f"{review.get('approved', 0)} / {review.get('expected', 0)}")
+                    interval = summary.get("confidence_interval_95")
+                    if interval:
+                        st.caption(f"95% question-bootstrap interval: {interval[0]:.1f}–{interval[1]:.1f}. Conditional on this dataset and these variants.")
+                    for warning in summary.get("warnings", []):
+                        st.warning(warning)
                     with st.expander("Score details and provenance"):
-                        st.json(json.loads(score.read_text(encoding="utf-8")))
+                        st.json(summary)
+                with st.expander("Complete explanation and report", expanded=True):
+                    st.markdown(chosen.read_text(encoding="utf-8"))
                 results_file = chosen.parent / "results.csv"
                 if results_file.is_file():
                     results = pd.read_csv(results_file, keep_default_na=False)

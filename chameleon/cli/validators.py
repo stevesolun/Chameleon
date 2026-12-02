@@ -246,14 +246,10 @@ def validate_miu_values(miu_input: str) -> List[float]:
 
 def validate_model_name(model_name: str) -> str:
     """Validate model name (non-empty string)."""
+    model_name = model_name.strip()
     if not model_name:
         raise ValidationError("Model name cannot be empty")
-    
-    # Basic validation - model names are typically alphanumeric with dashes/dots
-    if len(model_name) > 100:
-        raise ValidationError("Model name must be 100 characters or less")
-    
-    return model_name.strip()
+    return model_name
 
 
 def validate_vendor(vendor: str) -> str:

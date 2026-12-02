@@ -51,6 +51,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Existing provider integration layer for Claude, Gemini, Grok, and OpenRouter
+providers = [
+    "litellm>=1.60,<2",
+]
+
 # Local browser UI and direct hosted/local endpoint evaluation
 ui = [
     "streamlit>=1.32.0",

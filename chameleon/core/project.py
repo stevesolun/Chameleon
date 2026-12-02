@@ -263,6 +263,29 @@ __pycache__/
             results_dir=str(project_path / "results"),
             analysis_dir=str(project_path / "analysis"),
         )
+        # config.yaml is the editable run configuration. Apply its known settings
+        # so CLI edits, the dashboard, and the kernel use the same experiment.
+        user_path = project_path / cls.USER_CONFIG_FILE
+        if user_path.is_file():
+            with user_path.open(encoding="utf-8") as handle:
+                user_config = yaml.safe_load(handle) or {}
+            if not isinstance(user_config, dict):
+                raise ValueError("config.yaml must contain a YAML mapping.")
+            distortion = user_config.get("distortion", {})
+            target = user_config.get("target_model", {})
+            if not isinstance(distortion, dict) or not isinstance(target, dict):
+                raise ValueError("distortion and target_model must be YAML mappings.")
+            effective = dict(config_dict.get("distortion_config", {}))
+            for key in ("miu_values", "distortions_per_question"):
+                if key in distortion:
+                    effective[key] = distortion[key]
+            if "engine" in distortion:
+                if not isinstance(distortion["engine"], dict):
+                    raise ValueError("distortion.engine must be a YAML mapping.")
+                effective["engine"] = {**effective.get("engine", {}), **distortion["engine"]}
+            config_dict["distortion_config"] = effective
+            if "name" in target:
+                config_dict["model_name"] = target["name"]
         config = ProjectConfig(**config_dict)
         return cls(config)
     

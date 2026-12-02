@@ -1,6 +1,7 @@
 """Offline setup commands for the standard Chameleon workflow."""
 
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -44,7 +45,10 @@ def distortion_preset(name: str) -> tuple[list[float], int]:
     return sorted({*defaults.miu_values, 1.0}), defaults.distortions_per_question
 
 
-def write_user_config(project: Project, vendor: str, engine: dict, *, base_url=None, mode=None) -> None:
+def write_user_config(
+    project: Project, vendor: str, engine: dict, *, base_url=None, mode=None,
+    provider=None, api_key_env=None,
+) -> None:
     """Write the configuration consumed by the live stages."""
     config = project.config
     target_model = {
@@ -56,6 +60,10 @@ def write_user_config(project: Project, vendor: str, engine: dict, *, base_url=N
         target_model["mode"] = mode
     if base_url is not None:
         target_model["base_url"] = base_url
+    if provider is not None:
+        target_model["provider"] = provider
+    if api_key_env is not None:
+        target_model["api_key_env"] = api_key_env
 
     project.create_user_config({
         "project": {
@@ -73,6 +81,73 @@ def write_user_config(project: Project, vendor: str, engine: dict, *, base_url=N
     })
 
 
+def direct_target_settings(target, *, provider=None, base_url=None, api_key_env=None):
+    """Resolve the selected destination and the name of its credential variable."""
+    from chameleon.evaluation.direct import validate_endpoint
+    from chameleon.models.providers import PROVIDER_SPECS, normalize_provider
+
+    configured_url = target.get("base_url")
+    try:
+        configured_provider = normalize_provider(target.get("provider", "openai"), configured_url)
+    except ValueError:
+        if provider is None and base_url is None:
+            raise
+        configured_provider = None
+    destination_changed = base_url is not None or (provider is not None and provider != configured_provider)
+    if base_url is None and (not destination_changed or provider == "openai-compatible"):
+        base_url = configured_url
+    base_url = validate_endpoint(base_url)
+    if provider is None:
+        provider = "openai-compatible" if base_url is not None else configured_provider
+    provider = normalize_provider(provider, base_url)
+    if provider == "python":
+        raise ValidationError("Use a Python answer function through the Python API.")
+
+    if api_key_env is None and not destination_changed:
+        api_key_env = target.get("api_key_env")
+    validate_credential_variable(api_key_env)
+    return provider, base_url, api_key_env or PROVIDER_SPECS[provider]["api_key_env"]
+
+
+def validate_credential_variable(api_key_env):
+    if api_key_env is not None and (
+        not isinstance(api_key_env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env)
+    ):
+        raise ValidationError("Use an environment variable name for --api-key-env.")
+
+
+def project_api_key(project_path: Path, key_name: Optional[str]) -> Optional[str]:
+    if key_name is None:
+        return None
+    env_path = project_path / Project.ENV_FILE
+    api_key = (os.getenv(key_name) or "").strip()
+    if not api_key and env_path.is_file():
+        api_key = (dotenv_values(env_path).get(key_name) or "").strip()
+    if not api_key:
+        raise ValidationError(f"Set {key_name} in your environment or in {env_path}.")
+    return api_key
+
+
+def generator_target_settings(engine, *, provider=None, base_url=None, api_key_env=None):
+    """Resolve a generation connection, including the Mistral Batch path."""
+    configured_provider = engine.get("vendor", "mistral")
+    configured_url = engine.get("api_base_url") or engine.get("base_url")
+    configured_key = engine.get("api_key_env_var")
+    if provider == "mistral" or (provider is None and base_url is None and configured_provider == "mistral"):
+        if base_url is not None or (configured_provider == "mistral" and configured_url):
+            raise ValidationError("Use --provider openai-compatible with --base-url for a custom endpoint.")
+        key_name = api_key_env if api_key_env is not None else (
+            configured_key if configured_provider == "mistral" else None
+        )
+        validate_credential_variable(key_name)
+        return "mistral", None, key_name or "MISTRAL_API_KEY"
+
+    target = {}
+    if configured_provider != "mistral":
+        target = {"provider": configured_provider, "base_url": configured_url, "api_key_env": configured_key}
+    return direct_target_settings(target, provider=provider, base_url=base_url, api_key_env=api_key_env)
+
+
 def cmd_init_noninteractive(args):
     """Validate input and create a project without prompting or calling a provider."""
     from chameleon.core.datasets import load_original_files
@@ -83,19 +158,21 @@ def cmd_init_noninteractive(args):
         if missing:
             raise ValidationError(f"Provide {', '.join(missing)} with --yes. See chameleon init --help.")
         name = validate_project_name(args.name)
-        model = validate_model_name(args.model.strip())
+        model = validate_model_name(args.model)
         if args.modality not in (None, Modality.TEXT.value):
             raise ValidationError("Scripted setup supports --modality text for multiple-choice data.")
-        if args.backend not in (None, BackendType.OPENAI.value):
-            raise ValidationError("Use --backend openai for scripted setup with OpenAI-compatible models.")
         mode = args.evaluation_mode or "direct"
-        base_url = None
-        if args.base_url is not None:
-            if mode != "direct":
-                raise ValidationError("Use --evaluation-mode direct with --base-url.")
-            from chameleon.evaluation.direct import validate_endpoint
-
-            base_url = validate_endpoint(args.base_url)
+        if args.backend not in (None, BackendType.OPENAI.value):
+            raise ValidationError("Use --provider to select the model provider in scripted setup.")
+        if mode == "batch" and (args.base_url is not None or args.provider not in (None, "openai") or args.api_key_env is not None):
+            raise ValidationError("Use --evaluation-mode direct with custom providers, URLs, or key variables.")
+        provider, base_url, _ = direct_target_settings(
+            {}, provider=args.provider, base_url=args.base_url, api_key_env=args.api_key_env
+        )
+        backend_type = {
+            "anthropic": BackendType.ANTHROPIC,
+            "gemini": BackendType.GOOGLE,
+        }.get(provider, BackendType.OPENAI)
 
         levels, variants = distortion_preset(args.preset or "quick")
         if args.miu is not None:
@@ -120,7 +197,7 @@ def cmd_init_noninteractive(args):
             name=name,
             modality=Modality.TEXT,
             model_name=model,
-            backend_type=BackendType.OPENAI,
+            backend_type=backend_type,
             base_dir=projects_dir,
             description=args.description,
             distortion_levels=levels,
@@ -131,7 +208,10 @@ def cmd_init_noninteractive(args):
             engine = distortion_engine.model_dump(
                 mode="json", include={"engine_type", "vendor", "model_name", "api_key_env_var"}
             )
-            write_user_config(project, "openai", engine, base_url=base_url, mode=mode)
+            write_user_config(
+                project, provider, engine, base_url=base_url, mode=mode,
+                provider=provider, api_key_env=args.api_key_env,
+            )
             data.to_csv(project.original_data_dir / "questions.csv", index=False, encoding="utf-8")
         except (Exception, KeyboardInterrupt):
             rmtree(project.project_dir)
@@ -197,14 +277,18 @@ def cmd_validate(args):
 def cmd_doctor(args):
     """Report local setup and credential presence without connecting to providers."""
     from chameleon.core.datasets import load_original_files
+    from chameleon.models.providers import PROVIDER_SPECS
 
     projects_dir = Path(args.projects_dir).expanduser().absolute()
     print(f"Chameleon {__version__} on Python {sys.version.split()[0]}")
     print(f"Projects directory {projects_dir}")
 
     project_env = {}
-    target = {}
     is_demo = False
+    provider = "openai"
+    target_key = PROVIDER_SPECS[provider]["api_key_env"]
+    generator = "mistral"
+    generator_key = "MISTRAL_API_KEY"
     try:
         if args.project is None:
             ancestor = next(path for path in (projects_dir, *projects_dir.parents) if path.exists())
@@ -228,9 +312,17 @@ def cmd_doctor(args):
                 if not isinstance(user_config.get(section, {}), dict):
                     raise ValueError(f"The {section} section in {user_config_path} must contain a YAML mapping.")
             target = user_config.get("target_model", {})
+            engine = user_config.get("distortion", {}).get("engine", {})
+            if not is_demo:
+                if not isinstance(engine, dict):
+                    raise ValueError(f"The distortion.engine section in {user_config_path} must contain a YAML mapping.")
+                generator, _, generator_key = generator_target_settings(engine)
             data = load_original_files(files)
             if target.get("mode") == "direct":
                 _validate_direct_answers(data)
+                provider, _, target_key = direct_target_settings(target)
+            elif not is_demo and (target.get("provider") or target.get("vendor", "openai")) != "openai":
+                raise ValueError("OpenAI Batch uses the OpenAI provider. Set target_model.mode to direct and choose a provider in config.yaml.")
             print(f"Project {project_name} has valid input structure for {len(data):,} questions.")
             env_path = project_path / Project.ENV_FILE
             if env_path.is_file():
@@ -242,10 +334,16 @@ def cmd_doctor(args):
         print(f"Local setup needs attention. {error}", file=sys.stderr)
         return 1
 
-    keys = [] if is_demo else ["MISTRAL_API_KEY", "OPENAI_API_KEY"]
-    if not is_demo and target.get("base_url"):
-        keys.remove("OPENAI_API_KEY")
-        print("For a custom evaluation endpoint that requires a key, pass --api-key-env to evaluate.")
+    keys = []
+    if not is_demo:
+        generator_label = "Mistral" if generator == "mistral" else PROVIDER_SPECS[generator]["label"]
+        print(f"Paraphrase provider {generator_label}")
+        print(f"Target provider {PROVIDER_SPECS[provider]['label']}")
+        keys = list(dict.fromkeys(key for key in (generator_key, target_key) if key))
+        if not target_key:
+            print("For a custom evaluation endpoint that requires a key, pass --api-key-env to evaluate.")
+        if not generator_key:
+            print("For a custom paraphrase endpoint that requires a key, pass --api-key-env to distort.")
     for key in keys:
         configured = (os.getenv(key) or "").strip() or (project_env.get(key) or "").strip()
         print(f"{key} {'set' if configured else 'missing for live runs'}")
@@ -255,10 +353,14 @@ def cmd_doctor(args):
         ("Local interface", ("streamlit",), "ui"),
     ]
     if not is_demo:
-        dependencies.extend([
-            ("Model evaluation", ("openai",), "openai"),
-            ("Mistral batch distortion", ("mistralai",), "mistral"),
-        ])
+        for role, selected in (("Model evaluation", provider), ("Paraphrase generation", generator)):
+            if selected == "mistral":
+                module, extra = "mistralai", "mistral"
+            elif PROVIDER_SPECS[selected]["adapter"] == "litellm":
+                module, extra = "litellm", "providers"
+            else:
+                module, extra = "openai", "openai"
+            dependencies.append((role, (module,), extra))
     for label, modules, extra in dependencies:
         missing = [module for module in modules if find_spec(module) is None]
         if missing:

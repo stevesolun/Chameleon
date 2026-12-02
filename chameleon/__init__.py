@@ -19,6 +19,7 @@ def __getattr__(name):
     from importlib import import_module
 
     modules = {
+        "BenchmarkKernel": "chameleon.kernel",
         "ChameleonWorkflow": "chameleon.workflow",
         "WorkflowConfig": "chameleon.workflow",
         "run_workflow": "chameleon.workflow",
@@ -36,6 +37,7 @@ def __getattr__(name):
 
 __all__ = [
     "__version__",
+    "BenchmarkKernel",
     "ChameleonWorkflow",
     "WorkflowConfig",
     "run_workflow",

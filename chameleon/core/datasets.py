@@ -76,7 +76,7 @@ def normalize_original_data(df: pd.DataFrame, source: str = "data") -> pd.DataFr
                 raise ValueError(f"{location}: option labels must be unique letters A-H.")
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{location}: option {label} must contain nonblank text.")
-            cleaned[label] = value.strip()
+            cleaned[label] = value
         answer = _text(row["correct_answer"]).upper()
         if not re.fullmatch(r"[A-H](?:\s*,\s*[A-H])*", answer):
             raise ValueError(f"{location}: correct_answer must be a choice label such as B (or A, D).")

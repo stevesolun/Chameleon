@@ -120,6 +120,7 @@ def test_global_key_is_not_forwarded_to_custom_endpoint(tmp_path, monkeypatch):
     config = WorkflowConfig.from_project("example", str(tmp_path))
     assert config.target_api_key is None
     assert config.target_mode == "direct"
+    assert config.target_provider == "openai-compatible"
     assert config.target_base_url == "http://localhost:8000/v1"
 
 
@@ -142,3 +143,84 @@ def test_direct_evaluation_uses_shared_helper_and_score_key(workflow, monkeypatc
     assert seen["api_key"] is None
     score_file.write_text(json.dumps({"chameleon_score": None}))
     assert workflow._stage_evaluate()["status"] == "error"
+
+
+@pytest.mark.parametrize("provider, key_name", [
+    ("anthropic", "ANTHROPIC_API_KEY"), ("gemini", "GEMINI_API_KEY"),
+    ("xai", "XAI_API_KEY"), ("openrouter", "OPENROUTER_API_KEY"),
+])
+def test_workflow_uses_only_selected_native_provider_key(tmp_path, monkeypatch, provider, key_name):
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-cloud-key")
+    monkeypatch.setenv(key_name, "selected-provider-key")
+    folder = tmp_path / "example"
+    folder.mkdir()
+    (folder / "config.yaml").write_text(
+        f"target_model:\n  name: test-model\n  mode: direct\n  provider: {provider}\n"
+    )
+    config = WorkflowConfig.from_project("example", str(tmp_path))
+    assert config.target_provider == provider
+    assert config.target_api_key == "selected-provider-key"
+
+
+def test_non_openai_batch_provider_rejected(workflow):
+    workflow.config.target_provider = "anthropic"
+    workflow.config.target_api_key = "fake-key"
+    with pytest.raises(ValueError, match="requires direct mode"):
+        workflow._stage_evaluate()
+
+
+@pytest.mark.parametrize("provider, key_name", [
+    ("anthropic", "ANTHROPIC_API_KEY"), ("gemini", "GEMINI_API_KEY"),
+    ("xai", "XAI_API_KEY"), ("openrouter", "OPENROUTER_API_KEY"),
+])
+def test_distortion_config_uses_only_generator_provider_key(tmp_path, monkeypatch, provider, key_name):
+    monkeypatch.setenv("MISTRAL_API_KEY", "unrelated-mistral-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-openai-key")
+    monkeypatch.setenv(key_name, "generator-specific-key")
+    folder = tmp_path / "example"
+    folder.mkdir()
+    (folder / "config.yaml").write_text(
+        f"distortion:\n  engine:\n    provider: {provider}\n    model_name: generator-model\n"
+    )
+    config = WorkflowConfig.from_project("example", str(tmp_path))
+    assert config.distortion_provider == provider
+    assert config.distortion_api_key == "generator-specific-key"
+    assert config.distortion_model == "generator-model"
+
+
+def test_custom_distortion_server_never_borrows_cloud_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "private-openai-key")
+    monkeypatch.setenv("MISTRAL_API_KEY", "private-mistral-key")
+    folder = tmp_path / "example"
+    folder.mkdir()
+    (folder / "config.yaml").write_text(
+        "distortion:\n  engine:\n    vendor: openai\n    model_name: local-model\n"
+        "    api_base_url: http://localhost:1234/v1\n"
+    )
+    config = WorkflowConfig.from_project("example", str(tmp_path))
+    assert config.distortion_provider == "openai-compatible"
+    assert config.distortion_base_url == "http://localhost:1234/v1"
+    assert config.distortion_api_key == ""
+
+
+def test_generic_generator_dispatches_through_kernel_not_mistral(workflow, monkeypatch):
+    from chameleon.kernel import BenchmarkKernel
+    import chameleon.workflow as module
+
+    workflow.config.distortion_vendor = "anthropic"
+    workflow.config.distortion_model = "claude-generator"
+    workflow.config.distortion_api_key = "claude-only-key"
+    seen = {}
+
+    def generate(self, project, **kwargs):
+        seen.update(kwargs)
+        seen["levels"] = project.config.distortion_config.miu_values
+        return {"status": "complete", "incomplete": 0}
+
+    monkeypatch.setattr(BenchmarkKernel, "generate_variants", generate)
+    monkeypatch.setattr(module, "DistortionRunner", lambda *_: pytest.fail("Claude key must never reach Mistral"))
+    assert workflow._stage_distort()["status"] == "complete"
+    assert seen["provider"] == "anthropic"
+    assert seen["api_key"] == "claude-only-key"
+    assert seen["model"] == "claude-generator"
+    assert seen["levels"] == workflow.config.miu_values

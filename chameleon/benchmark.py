@@ -46,6 +46,8 @@ def _results(df):
     model = data["target_model_name"].iloc[0]
     if pd.isna(model) or not str(model).strip():
         raise ValueError("A target model name is required.")
+    if "target_provider" in data and data["target_provider"].nunique(dropna=False) != 1:
+        raise ValueError("Summarize one target provider per run.")
     if "is_correct" not in data:
         data["is_correct"] = None
     data["is_correct"] = pd.array(data["is_correct"].map(_correctness), dtype="boolean")
@@ -257,13 +259,14 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
     metadata = df.attrs.get("run_metadata", {})
     summary["run_metadata"] = {
         key: metadata[key]
-        for key in ["model", "adapter", "prompt_version", "max_retries", "generation_settings"]
+        for key in ["model", "provider", "adapter", "routed_model", "prompt_version", "max_retries", "generation_settings"]
         if key in metadata
     }
     # Column-level provenance survives exporting/reloading the results CSV.
-    for key in ["prompt_version", "adapter", "generation_settings", "evaluated_at"]:
+    for key in ["prompt_version", "adapter", "target_provider", "routed_model", "benchmark_module", "generation_settings", "evaluated_at"]:
         if key in data and data[key].nunique(dropna=False) == 1:
-            summary["run_metadata"][key] = str(data[key].iloc[0])
+            metadata_key = "provider" if key == "target_provider" else key
+            summary["run_metadata"][metadata_key] = str(data[key].iloc[0])
     summary["created_at"] = datetime.now(timezone.utc).isoformat()
     failures = _failure_rows(data)
     score = summary["chameleon_score"]
@@ -272,6 +275,7 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         "# Chameleon Benchmark Report", "",
         f"**Chameleon Score: {label}**", "",
         f"Model: {_md(summary['model'])}  ",
+        f"Provider: {_md(summary['run_metadata'].get('provider', 'not recorded'))}  ",
         f"Scoring version: `{SCORE_VERSION}`  ",
         f"Dataset fingerprint: `{summary['dataset_sha256']}`", "",
         f"Coverage: {summary['coverage']['completed']} / {summary['coverage']['expected']} requests.",

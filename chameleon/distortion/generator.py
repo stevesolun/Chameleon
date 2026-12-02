@@ -1,0 +1,188 @@
+"""Generate text paraphrases through an existing provider connection."""
+
+import json
+import re
+from collections import Counter
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import pandas as pd
+
+from chameleon.core.datasets import load_original_files
+from chameleon.distortion.constants import DISTORTION_SYSTEM_PROMPT, get_miu_rule
+from chameleon.distortion.validator import validate_distortion
+from chameleon.models.providers import create_target_adapter, normalize_provider
+
+MAX_ATTEMPTS = 3
+RESPONSE_PREFIX = re.compile(
+    r"^(?:[-*#>]\s|`|\d+[.):]\s|(?:question|rewrite|rewritten question|paraphrase|answer)\s*:)",
+    re.IGNORECASE,
+)
+
+
+def _checkpoint_version(path):
+    try:
+        state = path.stat()
+    except FileNotFoundError:
+        return None
+    return state.st_ino, state.st_size, state.st_mtime_ns
+
+
+def _write_checkpoint(path, data, expected_version):
+    """Publish a complete CSV and detect edits since it was loaded."""
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", newline="",
+                                delete=False) as stream:
+            temporary = Path(stream.name)
+            data.to_csv(stream, index=False)
+        if _checkpoint_version(path) != expected_version:
+            raise ValueError("Saved variants changed during generation. Reload the project and retry.")
+        version = _checkpoint_version(temporary)
+        temporary.replace(path)
+        return version
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _new_rows(originals, levels, variants_per_level):
+    return pd.DataFrame([
+        {
+            "question_id": question.question_id,
+            "subject": question.subject,
+            "question_text": question.question,
+            "options_json": question.answer_options,
+            "answer": question.correct_answer,
+            "distortion_id": f"{question.question_id}_d{slot}_m{level}",
+            "miu": level,
+            "distorted_question": "" if level else question.question,
+            "semantic_review": "unreviewed" if level else "baseline",
+        }
+        for question in originals.itertuples(index=False)
+        for level in levels
+        for slot in range(variants_per_level if level else 1)
+    ])
+
+
+def _load_checkpoint(path, originals, expected):
+    data = pd.read_csv(path, dtype=str, keep_default_na=False)
+    required = set(expected.columns) - {"semantic_review", "subject"}
+    if missing := required - set(data.columns):
+        raise ValueError("Saved variants are missing columns: " + ", ".join(sorted(missing)))
+    data["miu"] = pd.to_numeric(data.miu, errors="coerce")
+    keys = ["question_id", "miu"]
+    if data.miu.isna().any() or not data.groupby(keys).size().equals(expected.groupby(keys).size()):
+        raise ValueError("Saved variants do not match the original IDs, μ grid, and configured variant counts.")
+
+    if data.distortion_id.str.strip().eq("").any() or data.duplicated([*keys, "distortion_id"]).any():
+        raise ValueError("Saved variants must have a distinct distortion ID for each slot within a question and μ level.")
+    if "semantic_review" not in data:
+        data["semantic_review"] = "unreviewed"
+    baseline = data.miu.eq(0)
+    data.loc[baseline, "semantic_review"] = "baseline"
+    data.loc[~baseline & data.distorted_question.str.strip().eq(""), "semantic_review"] = "unreviewed"
+    if not data.loc[~baseline, "semantic_review"].isin(["approved", "rejected", "unreviewed"]).all():
+        raise ValueError("Saved nonzero variants have invalid semantic review statuses.")
+
+    for question in originals.itertuples(index=False):
+        mask = data.question_id.eq(question.question_id)
+        rows = data.loc[mask]
+        if not rows.question_text.eq(question.question).all() or not rows.answer.eq(question.correct_answer).all():
+            raise ValueError(f"{question.question_id}: saved original question or answer key has changed.")
+        options = json.loads(question.answer_options)
+        if any(json.loads(value) != options for value in rows.options_json):
+            raise ValueError(f"{question.question_id}: saved answer choices have changed.")
+        if not rows.loc[rows.miu.eq(0), "distorted_question"].eq(question.question).all():
+            raise ValueError(f"{question.question_id}: μ=0 must contain the unchanged original question.")
+        rewrites = rows.loc[rows.miu.ne(0), ["miu", "distorted_question"]].copy()
+        rewrites["distorted_question"] = rewrites.distorted_question.str.strip().str.casefold()
+        rewrites = rewrites[rewrites.distorted_question.ne("")]
+        if rewrites.distorted_question.eq(question.question.casefold()).any() or rewrites.duplicated().any():
+            raise ValueError(f"{question.question_id}: saved nonzero variants must be distinct rewrites within each μ level.")
+        data.loc[mask, "subject"] = question.subject
+    return data
+
+
+def _rewrite(adapter, original, level, slot, used):
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        instructions = (
+            f"{DISTORTION_SYSTEM_PROMPT}\n\nIntensity μ={level}: {get_miu_rule(level)}\n"
+            f"Write one distinct paraphrase (variant {slot}, attempt {attempt}). "
+            "Return only the rewritten stem on one line as plain text, without labels or numbering."
+        )
+        try:
+            response = adapter.complete([
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": original},
+            ])
+        except Exception as error:
+            reason = type(error).__name__
+            continue
+        reason = "InvalidRewrite"
+        text = response.strip() if isinstance(response, str) else ""
+        if not text or len(text.splitlines()) != 1 or RESPONSE_PREFIX.match(text):
+            continue
+        result = validate_distortion(original, text, level)
+        if result.is_valid and result.distorted.strip().casefold() not in used:
+            return result.distorted, ""
+    return "", reason
+
+
+def generate_project_variants(project, model, provider, api_key=None, base_url=None, progress_callback=None):
+    """Fill missing text variant slots and save an atomic checkpoint after each question.
+
+    Progress counts attempted slots from this invocation. Returned errors aggregate
+    unresolved slots by error type without storing provider diagnostics or credentials.
+    """
+    originals = load_original_files(sorted(project.original_data_dir.glob("*.csv")))
+    if originals.correct_answer.str.contains(",", regex=False).any():
+        raise ValueError("The direct benchmark requires exactly one correct answer per question.")
+    config = project.config.distortion_config
+    levels = sorted(config.miu_values)
+    if len(levels) < 2 or levels[0] != 0.0:
+        raise ValueError("Include the original baseline at μ=0 and at least one nonzero level.")
+    expected = _new_rows(originals, levels, config.distortions_per_question)
+    path = project.distorted_data_dir / "distortions_complete.csv"
+    version = _checkpoint_version(path)
+    data = expected if version is None else _load_checkpoint(path, originals, expected)
+    pending = data.distorted_question.str.strip().eq("")
+    total = int(pending.sum())
+    errors = Counter()
+    if total:
+        provider = normalize_provider(provider, base_url)
+        with create_target_adapter(model=model, provider=provider, api_key=api_key, base_url=base_url) as adapter:
+            for column in ["generator_provider", "generator_model", "generation_error"]:
+                if column not in data:
+                    data[column] = ""
+            version = _write_checkpoint(path, data, version)
+            done = 0
+            for _, question_rows in data.groupby("question_id", sort=False):
+                if not pending.loc[question_rows.index].any():
+                    continue
+                for level, group in question_rows.groupby("miu", sort=False):
+                    used = set(group.distorted_question.str.strip().str.casefold())
+                    for slot, index in enumerate(group.index, 1):
+                        if not pending.at[index]:
+                            continue
+                        text, reason = _rewrite(adapter, group.at[index, "question_text"], level, slot, used)
+                        data.at[index, "generation_error"] = reason
+                        if text:
+                            used.add(text.strip().casefold())
+                            data.at[index, "distorted_question"] = text
+                            data.at[index, "semantic_review"] = "unreviewed"
+                            data.at[index, "generator_provider"] = provider
+                            data.at[index, "generator_model"] = model.strip()
+                        else:
+                            errors[reason] += 1
+                        done += 1
+                        if progress_callback is not None:
+                            progress_callback(done, total)
+                version = _write_checkpoint(path, data, version)
+    incomplete = sum(errors.values())
+    return {
+        "status": "incomplete" if incomplete else "complete",
+        "incomplete": incomplete,
+        "output_file": str(path),
+        "errors": dict(errors),
+    }
