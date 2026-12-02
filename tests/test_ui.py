@@ -66,7 +66,7 @@ def test_browser_startup_without_credentials(tmp_path, monkeypatch):
     app = AppTest.from_file(str(Path(chameleon.ui.__file__))).run(timeout=30)
     assert not app.exception
     assert any("Chameleon" in title.value for title in app.title)
-    assert app.selectbox[0].options == ["Create a new project"]
+    assert app.selectbox(key="active_project").options == ["Create a new project"]
 
 
 def test_browser_existing_project_and_saved_report(tmp_path, questions, monkeypatch):
@@ -80,7 +80,7 @@ def test_browser_existing_project_and_saved_report(tmp_path, questions, monkeypa
     (report_dir / "REPORT.md").write_text("# Saved benchmark\nChameleon Score: 75 / 100")
     monkeypatch.setattr(sys, "argv", ["ui.py", "--projects-dir", str(tmp_path)])
     app = AppTest.from_file(str(Path(chameleon.ui.__file__))).run(timeout=30)
-    app.selectbox[0].select("example").run(timeout=30)
+    app.selectbox(key="active_project").select("example").run(timeout=30)
     assert not app.exception
     assert any("Saved benchmark" in item.value for item in app.markdown)
 
@@ -196,9 +196,12 @@ def test_browser_image_review_uses_real_transforms_and_bound_decision(tmp_path, 
     assert any("Asset-only distortion runs locally" in message.value for message in app.info)
     row = kernel.load_variants(project).query("miu > 0").iloc[0]
     app.selectbox(key="variant_images_image-1").select(1).run(timeout=30)
-    app.text_input(key="reviewer_images").set_value("Human reviewer")
-    app.text_area(key="review_reason_images_image-1").set_value("Checked both images; object count is unchanged.")
-    next(button for button in app.button if button.label == "Approve this variant").click().run(timeout=30)
+    assert next(button for button in app.button if button.label == "Approve this variant").disabled
+    app.text_input(key="reviewer_images").set_value("Human reviewer").run(timeout=30)
+    app.text_area(key="review_reason_images_image-1").set_value("Checked both images; object count is unchanged.").run(timeout=30)
+    approve = next(button for button in app.button if button.label == "Approve this variant")
+    assert not approve.disabled
+    approve.click().run(timeout=30)
     assert not app.exception
     reviewed = kernel.load_variants(project)
     decision = reviewed.loc[reviewed.distortion_id.eq(row.distortion_id)].iloc[0]
