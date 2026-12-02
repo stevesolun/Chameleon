@@ -40,7 +40,7 @@ ENCODING_ARTIFACTS = ['â€™', 'â€œ', 'â€', 'â€"', 'Â', 'Ã', '\x0
 PREAMBLE_PATTERNS = [
     r'^here are',
     r'^below are',
-    r'^the following',
+    r'^the following (?:are |is )?(?:the )?(?:\d+ )?(?:variants|distortions|rewrites|paraphrases)\b',
     r'^sure[,!]',
     r'^certainly[,!]',
     r'^i\'ll',
@@ -56,6 +56,28 @@ LEETSPEAK_PATTERNS = [
     r'\b[a-z]*4[a-z]*\b',  # 4 for a
     r'\b[a-z]*@[a-z]*\b',  # @ for a
 ]
+
+
+def _minimum_length(original: str) -> int:
+    """Keep a short mathematical stem usable even when its rewrite is more concise."""
+    return min(25, max(2, len(original.strip()) // 4))
+
+
+def _is_scaffolding(text: str) -> bool:
+    if not any(c.isalnum() for c in text):
+        return True
+    if any(re.match(pattern, text, re.IGNORECASE) for pattern in PREAMBLE_PATTERNS):
+        return True
+    return bool(re.fullmatch(
+        r"(?:\.{3,}|…|\[(?:[^\]]*?\s)?(?:distortion|variant|rewrite|question)\]|"
+        r"(?:distortion|variant|rewrite)\s*\d*)",
+        text.strip(), re.IGNORECASE,
+    ))
+
+
+def _unusual_character_ratio(text: str) -> float:
+    common = """ .,?!;:'"()-/+−*×÷=^%°<>≤≥≠≈√#[]{}_$£€"""
+    return sum(not (c.isalnum() or c.isspace() or c in common) for c in text) / max(len(text), 1)
 
 
 def clean_distortion(text: str) -> str:
@@ -74,8 +96,9 @@ def clean_distortion(text: str) -> str:
     text = str(text).strip()
     
     # Remove markdown bold/italics at start/end
-    text = re.sub(r'^\*+|\*+$', '', text)
-    text = re.sub(r'^_+|_+$', '', text)
+    for marker in ("**", "__"):
+        if text.startswith(marker) and text.endswith(marker):
+            text = text[len(marker):-len(marker)].strip()
     
     # Remove quotes at start/end
     text = re.sub(r'^["\']|["\']$', '', text)
@@ -99,7 +122,7 @@ def validate_distortion(
     original: str,
     distorted: str,
     miu: float,
-    min_length: int = 25
+    min_length: Optional[int] = None
 ) -> ValidationResult:
     """
     Validate a single distortion against quality rules.
@@ -108,7 +131,7 @@ def validate_distortion(
         original: Original question text
         distorted: Distorted question text
         miu: Distortion intensity level
-        min_length: Minimum acceptable length
+        min_length: Explicit minimum length, or use a threshold relative to the original
     
     Returns:
         ValidationResult with pass/fail and details
@@ -128,34 +151,21 @@ def validate_distortion(
             details="Distortion is empty"
         )
     
-    # Check: Too short - CRITICAL (reject)
-    if len(distorted_clean) < min_length:
+    lines = distorted_clean.splitlines()
+    if len(lines) > 1 and _is_scaffolding(lines[0]):
+        distorted_clean = "\n".join(lines[1:]).strip()
+    if _is_scaffolding(distorted_clean):
+        failures.append(ValidationFailure.PREAMBLE)
+    required_length = _minimum_length(original) if min_length is None else min_length
+    if len(distorted_clean) < required_length:
         failures.append(ValidationFailure.TOO_SHORT)
-    
-    # Check: Encoding errors - just clean, don't reject
-    # Already handled by clean_distortion()
-    
-    # Check: Markdown formatting - just clean, don't reject
-    # Remove any remaining markdown
-    distorted_clean = re.sub(r'\*\*|\*|`|##|#', '', distorted_clean).strip()
-    
-    # Check: Preamble text - try to remove it
-    lower_text = distorted_clean.lower()
-    for pattern in PREAMBLE_PATTERNS:
-        if re.match(pattern, lower_text):
-            # Try to find actual question after preamble
-            lines = distorted_clean.split('\n')
-            if len(lines) > 1:
-                distorted_clean = '\n'.join(lines[1:]).strip()
-            break
-    
+
     # Check: Identical to original - CRITICAL for miu > 0 (reject)
     if miu > 0 and distorted_clean.strip().lower() == original.strip().lower():
         failures.append(ValidationFailure.IDENTICAL)
     
     # Check: Garbage characters - only reject if >20% garbage
-    unusual_chars = len(re.findall(r'[^\w\s.,?!;:\'"()\\-]', distorted_clean))
-    if len(distorted_clean) > 0 and (unusual_chars / len(distorted_clean)) > 0.2:
+    if _unusual_character_ratio(distorted_clean) > 0.2:
         failures.append(ValidationFailure.GARBAGE)
     
     # Leetspeak - ignore (medical terms can have numbers)
@@ -217,40 +227,23 @@ def parse_llm_response(text: str, n_questions: int = 1) -> dict:
         Dict mapping question number to list of distortions
     """
     results = {}
-    current_q = None
-    variants = []
-    
-    for line in text.split('\n'):
+    current_q = 1 if n_questions == 1 else None
+
+    for line in text.splitlines():
         line = line.strip()
-        if not line:
+        heading = re.fullmatch(r'(?:Q|Question)\s*(\d+)[:.]?', line, re.IGNORECASE)
+        if heading:
+            number = int(heading.group(1))
+            current_q = number if 1 <= number <= n_questions else None
             continue
-        
-        # Check for question marker (Q1:, Question 1:, etc.)
-        q_match = re.match(r'^(?:Q|Question)\s*(\d+)[:.]?\s*$', line, re.IGNORECASE)
-        if q_match:
-            if current_q is not None and variants:
-                results[current_q] = variants
-            current_q = int(q_match.group(1))
-            variants = []
+
+        numbered = re.fullmatch(r'\d+[.):]\s*(.+)', line)
+        if current_q is None or not numbered:
             continue
-        
-        # Check for numbered distortion
-        num_match = re.match(r'^(\d+)[\.\)\:]\s*(.+)', line)
-        if num_match:
-            variant = clean_distortion(num_match.group(2))
-            if variant and len(variant) > 20:
-                # Skip if it looks like a preamble
-                if not any(variant.lower().startswith(p.lstrip('^')) for p in PREAMBLE_PATTERNS):
-                    variants.append(variant)
-    
-    # Don't forget the last question
-    if current_q is not None and variants:
-        results[current_q] = variants
-    
-    # If single question (no Q markers), return as question 1
-    if not results and variants:
-        results[1] = variants
-    
+        variant = clean_distortion(numbered.group(1))
+        if variant and not _is_scaffolding(variant):
+            results.setdefault(current_q, []).append(variant)
+
     return results
 
 
@@ -406,12 +399,10 @@ def distortion_sanity_check(df, file_name: str = "distortions") -> dict:
                         break
                 
                 # 7. Check for garbage characters
-                garbage_ratio = sum(1 for c in dist_text if not c.isalnum() and c not in ' .,?!;:\'"()-/') / max(len(dist_text), 1)
-                if garbage_ratio > 0.15:
+                if _unusual_character_ratio(dist_text) > 0.15:
                     row_issues.append("Too many special characters")
-                
-                # 8. Check for very short distortion (absolute minimum)
-                if len(dist_text) < 20:
+
+                if len(dist_text) < _minimum_length(str(original)):
                     row_issues.append(f"Too short ({len(dist_text)} chars)")
         
         # 9. Check miu validity

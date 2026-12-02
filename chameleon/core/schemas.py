@@ -133,7 +133,7 @@ class DistortionEngineConfig(BaseModel):
 
 class DistortionConfig(BaseModel):
     """Configuration for distortion generation."""
-    miu_values: List[float] = Field(default_factory=lambda: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9])
+    miu_values: List[float] = Field(default_factory=lambda: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
     distortions_per_question: int = Field(default=10, ge=1, le=100)
     
     # Distortion engine configuration

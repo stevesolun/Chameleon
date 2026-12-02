@@ -195,17 +195,15 @@ def clean_model_answer(answer: Any, valid_answers: List[str] = ["A", "B", "C", "
     if answer_str in valid_answers:
         return answer_str
     
-    # Try to extract first valid answer character
-    for char in answer_str:
-        if char in valid_answers:
-            return char
-    
-    # Try regex for patterns like "A)", "(A)", "Answer: A"
-    pattern = r'[(\s]?([' + ''.join(valid_answers) + r'])[)\s.:,]?'
-    match = re.search(pattern, answer_str)
-    if match:
-        return match.group(1)
-    
+    # Match complete option labels, not letters inside words such as "answer".
+    # Multiple distinct choices remain ambiguous and must not be silently graded
+    # as whichever letter happens to appear first.
+    labels = "|".join(re.escape(str(label).upper()) for label in valid_answers)
+    matches = re.findall(r"(?<!\w)(?:" + labels + r")(?!\w)", answer_str) if labels else []
+    unique_matches = set(matches)
+    if len(unique_matches) == 1:
+        return matches[0]
+
     return answer_str
 
 

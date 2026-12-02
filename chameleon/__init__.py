@@ -14,8 +14,25 @@ Main modules:
 
 __version__ = "2.0.0"
 
-from chameleon.workflow import ChameleonWorkflow, WorkflowConfig, run_workflow
-from chameleon.distortion import run_distortions, DistortionRunner
+def __getattr__(name):
+    """Load workflow dependencies only when their public API is used."""
+    from importlib import import_module
+
+    modules = {
+        "ChameleonWorkflow": "chameleon.workflow",
+        "WorkflowConfig": "chameleon.workflow",
+        "run_workflow": "chameleon.workflow",
+        "run_distortions": "chameleon.distortion",
+        "DistortionRunner": "chameleon.distortion",
+        "evaluate_dataframe": "chameleon.evaluation.direct",
+        "summarize_results": "chameleon.benchmark",
+        "write_benchmark_report": "chameleon.benchmark",
+    }
+    if name not in modules:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(modules[name]), name)
+    globals()[name] = value
+    return value
 
 __all__ = [
     "__version__",
@@ -24,4 +41,7 @@ __all__ = [
     "run_workflow",
     "run_distortions",
     "DistortionRunner",
+    "evaluate_dataframe",
+    "summarize_results",
+    "write_benchmark_report",
 ]

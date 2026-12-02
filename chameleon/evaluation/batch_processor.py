@@ -677,7 +677,7 @@ class BatchProcessor:
                     })
                     batch_info['downloaded'] = True
                 
-                if batch.status not in ['completed', 'failed', 'cancelled']:
+                if batch.status not in ['completed', 'failed', 'cancelled', 'expired']:
                     all_completed = False
                     
             except Exception as e:
@@ -921,7 +921,13 @@ class BatchProcessor:
         self._save_tracking(existing)
 
 
-def run_evaluation(project_name: str, projects_dir: str = "Projects", skip_confirmation: bool = False) -> Dict[str, Any]:
+def run_evaluation(
+    project_name: str,
+    projects_dir: str = "Projects",
+    skip_confirmation: bool = False,
+    *,
+    config: Optional[EvaluationConfig] = None,
+) -> Dict[str, Any]:
     """
     Run the complete evaluation workflow with tier detection and cost confirmation.
     
@@ -940,7 +946,8 @@ def run_evaluation(project_name: str, projects_dir: str = "Projects", skip_confi
     Args:
         project_name: Name of the project
         projects_dir: Base directory for projects
-        skip_confirmation: If True, skip cost confirmation (for automated runs)
+        skip_confirmation: If True, skip interactive prompts (for automated runs)
+        config: Optional explicit configuration for programmatic workflows
     
     Returns:
         Summary dict
@@ -949,7 +956,7 @@ def run_evaluation(project_name: str, projects_dir: str = "Projects", skip_confi
     print("🎯 CHAMELEON EVALUATION PIPELINE")
     print("═" * 60)
     
-    config = EvaluationConfig.from_project(project_name, projects_dir)
+    config = config or EvaluationConfig.from_project(project_name, projects_dir)
     processor = BatchProcessor(config)
     
     print(f"\n📁 Project: {project_name}")
@@ -973,7 +980,9 @@ def run_evaluation(project_name: str, projects_dir: str = "Projects", skip_confi
     
     df = processor._load_distorted_data()
     total_rows = len(df)
-    
+    if total_rows == 0:
+        return {"status": "error", "message": "No questions found to evaluate"}
+
     # Validate required columns
     required_cols = ['question_id', 'distortion_id', 'distorted_question', 'miu', 'options_json', 'answer']
     missing_cols = [c for c in required_cols if c not in df.columns]
@@ -999,6 +1008,11 @@ def run_evaluation(project_name: str, projects_dir: str = "Projects", skip_confi
     print(f"   Need evaluation: {num_requests:,}")
     
     if num_requests == 0:
+        scored = df.get("is_correct", pd.Series(index=df.index, dtype=object)).astype(str).str.lower().isin(
+            ["true", "false", "1", "0", "1.0", "0.0"]
+        )
+        if not scored.all():
+            return {"status": "error", "message": "Existing answers contain unscored rows. Repair results before analysis."}
         print("\n✅ All questions already evaluated!")
         
         # Still generate results file
@@ -1016,7 +1030,7 @@ def run_evaluation(project_name: str, projects_dir: str = "Projects", skip_confi
     validation_errors = []
     
     # Check each row that needs evaluation
-    for idx, row in needs_eval.head(100).iterrows():  # Sample first 100
+    for idx, row in needs_eval.iterrows():
         q_id = row.get('question_id', 'MISSING')
         d_id = row.get('distortion_id', 'MISSING')
         question = row.get('distorted_question', '')
@@ -1040,12 +1054,14 @@ def run_evaluation(project_name: str, projects_dir: str = "Projects", skip_confi
         if len(validation_errors) > 10:
             print(f"   ... and {len(validation_errors) - 10} more")
         
+        if skip_confirmation:
+            return {"status": "error", "message": "Fix invalid evaluation rows before submitting batches"}
         if not skip_confirmation:
             choice = input("\nContinue anyway? (y/n): ").strip().lower()
             if choice != 'y':
                 return {"status": "cancelled", "message": "Cancelled due to validation errors"}
     else:
-        print("✅ All sampled rows passed validation")
+        print("✅ All rows passed validation")
     
     # Step 3: Calculate optimal batch sizes
     print("\n" + "-" * 40)
@@ -1131,7 +1147,20 @@ def run_evaluation(project_name: str, projects_dir: str = "Projects", skip_confi
     
     # Calculate final statistics
     valid_answers = final_df[final_df['target_model_answer'].notna() & (final_df['target_model_answer'] != '')]
-    correct_count = valid_answers['is_correct'].sum() if 'is_correct' in valid_answers.columns else 0
+    scored = final_df.get("is_correct", pd.Series(index=final_df.index, dtype=object)).astype(str).str.lower().isin(
+        ["true", "false", "1", "0", "1.0", "0.0"]
+    )
+    missing_count = total_rows - len(valid_answers)
+    if missing_count or not scored.all():
+        print("Evaluation is incomplete. Saved partial results and retained batch files for inspection.")
+        return {
+            "status": "error",
+            "message": "Some requests failed or have no scored answer; no complete benchmark is claimed.",
+            "results_file": str(final_results_path),
+            "missing_answers": missing_count,
+            "unscored": int((~scored).sum()),
+        }
+    correct_count = valid_answers['is_correct'].astype(str).str.lower().isin(["true", "1", "1.0"]).sum()
     
     print(f"\n✅ Evaluation Complete!")
     print(f"   Results saved to: {final_results_path}")
@@ -1162,13 +1191,13 @@ def run_evaluation(project_name: str, projects_dir: str = "Projects", skip_confi
     
     # Offer analysis option
     print("\n")
-    choice = input("📊 Run analysis now? (Y/n): ").strip().lower()
+    choice = "n" if skip_confirmation else input("📊 Run analysis now? (Y/n): ").strip().lower()
     
     if choice != 'n':
         print("\n🔬 Starting analysis...")
         try:
-            from chameleon.analysis import run_full_analysis
-            analysis_result = run_full_analysis(project_name, projects_dir)
+            from chameleon.analysis import run_analysis
+            analysis_result = run_analysis(project_name, projects_dir)
             
             if analysis_result.get("status") == "complete":
                 print(f"\n✅ Analysis complete!")

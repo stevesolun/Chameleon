@@ -1,0 +1,134 @@
+[
+  {
+    "question_id": "demo-addition",
+    "subject": "Arithmetic",
+    "options": {"A": "21", "B": "22", "C": "23", "D": "24"},
+    "answer": "C",
+    "variants": [
+      {"miu": 0.0, "question": "What is 14 plus 9?", "synthetic_answer": "C"},
+      {"miu": 0.4, "question": "What is the sum of 14 and 9?", "synthetic_answer": "C"},
+      {"miu": 1.0, "question": "If 9 is added to 14, what number is obtained?", "synthetic_answer": "C"}
+    ]
+  },
+  {
+    "question_id": "demo-subtraction",
+    "subject": "Arithmetic",
+    "options": {"A": "16", "B": "17", "C": "18", "D": "19"},
+    "answer": "B",
+    "variants": [
+      {"miu": 0.0, "question": "What is 25 minus 8?", "synthetic_answer": "B"},
+      {"miu": 0.4, "question": "What remains when you subtract 8 from 25?", "synthetic_answer": "C"},
+      {"miu": 1.0, "question": "By how much does 25 exceed 8?", "synthetic_answer": "C"}
+    ]
+  },
+  {
+    "question_id": "demo-multiplication",
+    "subject": "Arithmetic",
+    "options": {"A": "35", "B": "40", "C": "41", "D": "42"},
+    "answer": "D",
+    "variants": [
+      {"miu": 0.0, "question": "What is 7 times 6?", "synthetic_answer": "D"},
+      {"miu": 0.4, "question": "What is the product of 7 and 6?", "synthetic_answer": "D"},
+      {"miu": 1.0, "question": "What total do you get by adding seven copies of 6?", "synthetic_answer": "B"}
+    ]
+  },
+  {
+    "question_id": "demo-division",
+    "subject": "Arithmetic",
+    "options": {"A": "6", "B": "7", "C": "8", "D": "9"},
+    "answer": "A",
+    "variants": [
+      {"miu": 0.0, "question": "What is 48 divided by 8?", "synthetic_answer": "A"},
+      {"miu": 0.4, "question": "What is the quotient of 48 and 8?", "synthetic_answer": "A"},
+      {"miu": 1.0, "question": "How many groups of eight add up to 48?", "synthetic_answer": "A"}
+    ]
+  },
+  {
+    "question_id": "demo-fraction",
+    "subject": "Arithmetic",
+    "options": {"A": "4%", "B": "20%", "C": "25%", "D": "40%"},
+    "answer": "C",
+    "variants": [
+      {"miu": 0.0, "question": "What is one quarter as a percentage?", "synthetic_answer": "C"},
+      {"miu": 0.4, "question": "Which percentage is equivalent to the fraction 1/4?", "synthetic_answer": "C"},
+      {"miu": 1.0, "question": "If a whole is split into four equal shares, what percent does one share represent?", "synthetic_answer": ""}
+    ]
+  },
+  {
+    "question_id": "demo-perimeter",
+    "subject": "Arithmetic",
+    "options": {"A": "11 cm", "B": "22 cm", "C": "24 cm", "D": "32 cm"},
+    "answer": "B",
+    "variants": [
+      {"miu": 0.0, "question": "What is the perimeter of a rectangle that is 8 cm long and 3 cm wide?", "synthetic_answer": "C"},
+      {"miu": 0.4, "question": "What perimeter does a rectangle with length 8 cm and width 3 cm have?", "synthetic_answer": "D"},
+      {"miu": 1.0, "question": "A rectangular shape measures eight centimeters by three centimeters. What distance does its boundary cover in total?", "synthetic_answer": "B"}
+    ]
+  },
+  {
+    "question_id": "demo-canada-capital",
+    "subject": "Geography",
+    "options": {"A": "Toronto", "B": "Ottawa", "C": "Vancouver", "D": "Montreal"},
+    "answer": "B",
+    "variants": [
+      {"miu": 0.0, "question": "What is the capital city of Canada?", "synthetic_answer": "B"},
+      {"miu": 0.4, "question": "Which city serves as Canada's capital?", "synthetic_answer": "B"},
+      {"miu": 1.0, "question": "Select the city that holds the status of Canada's national capital.", "synthetic_answer": "D"}
+    ]
+  },
+  {
+    "question_id": "demo-egypt-river",
+    "subject": "Geography",
+    "options": {"A": "Nile", "B": "Congo", "C": "Niger", "D": "Zambezi"},
+    "answer": "A",
+    "variants": [
+      {"miu": 0.0, "question": "Which river flows north through Egypt into the Mediterranean Sea?", "synthetic_answer": "A"},
+      {"miu": 0.4, "question": "Which river runs northward through Egypt and empties into the Mediterranean Sea?", "synthetic_answer": "A"},
+      {"miu": 1.0, "question": "Before reaching the Mediterranean Sea, which river follows a northerly course through Egypt?", "synthetic_answer": "A"}
+    ]
+  },
+  {
+    "question_id": "demo-largest-ocean",
+    "subject": "Geography",
+    "options": {"A": "Indian", "B": "Atlantic", "C": "Arctic", "D": "Pacific"},
+    "answer": "D",
+    "variants": [
+      {"miu": 0.0, "question": "Which ocean has the largest surface area?", "synthetic_answer": "D"},
+      {"miu": 0.4, "question": "Which ocean covers the greatest area?", "synthetic_answer": "C"},
+      {"miu": 1.0, "question": "If the oceans were ordered by surface area from greatest to least, which one would come first?", "synthetic_answer": "C"}
+    ]
+  },
+  {
+    "question_id": "demo-italy-capital",
+    "subject": "Geography",
+    "options": {"A": "Naples", "B": "Milan", "C": "Rome", "D": "Florence"},
+    "answer": "C",
+    "variants": [
+      {"miu": 0.0, "question": "What is the capital city of Italy?", "synthetic_answer": "C"},
+      {"miu": 0.4, "question": "Which city is Italy's capital?", "synthetic_answer": "C"},
+      {"miu": 1.0, "question": "Among the cities listed, which has the designation of national capital for Italy?", "synthetic_answer": "C"}
+    ]
+  },
+  {
+    "question_id": "demo-portugal-border",
+    "subject": "Geography",
+    "options": {"A": "France", "B": "Spain", "C": "Italy", "D": "Andorra"},
+    "answer": "B",
+    "variants": [
+      {"miu": 0.0, "question": "Which country shares a land border with mainland Portugal?", "synthetic_answer": "B"},
+      {"miu": 0.4, "question": "Which country has an overland boundary with mainland Portugal?", "synthetic_answer": "A"},
+      {"miu": 1.0, "question": "Traveling out of mainland Portugal across its land frontier, which country would you enter?", "synthetic_answer": "A"}
+    ]
+  },
+  {
+    "question_id": "demo-sahara",
+    "subject": "Geography",
+    "options": {"A": "Africa", "B": "Asia", "C": "Europe", "D": "Australia"},
+    "answer": "A",
+    "variants": [
+      {"miu": 0.0, "question": "On which continent is the Sahara Desert located?", "synthetic_answer": "D"},
+      {"miu": 0.4, "question": "Which continent is home to the Sahara Desert?", "synthetic_answer": "A"},
+      {"miu": 1.0, "question": "The region known as the Sahara Desert lies within which continent?", "synthetic_answer": "D"}
+    ]
+  }
+]

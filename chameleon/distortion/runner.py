@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 from datetime import datetime
 
 from chameleon.distortion.constants import (
-    MIU_RULES,
+    get_miu_rule,
     DEFAULT_MIU_VALUES,
     DEFAULT_DISTORTIONS_PER_QUESTION,
     calculate_temperature,
@@ -252,35 +252,13 @@ class DistortionRunner:
         if not csv_files:
             raise FileNotFoundError(f"No CSV files found in {original_dir}")
         
-        all_data = []
-        for csv_file in csv_files:
-            df = pd.read_csv(csv_file, encoding='utf-8')
-            all_data.append(df)
-        
-        combined = pd.concat(all_data, ignore_index=True)
-        print(f"   Loaded {len(combined)} questions from {len(csv_files)} files")
-        
-        # Standardize column names from various formats
-        col_map = {
-            # Question text variations
-            'question': 'question_text',
-            'Question': 'question_text',
-            'Question_Text': 'question_text',
-            'text': 'question_text',
-            # Options variations
-            'answer_options': 'options_json',
-            'Options_JSON': 'options_json',
-            'options': 'options_json',
-            # Answer variations
-            'correct_answer': 'answer',
-            'Answer': 'answer',
-            'correct': 'answer',
-            # Subject variations
-            'Subject': 'subject',
-            'category': 'subject',
-        }
-        combined = combined.rename(columns={k: v for k, v in col_map.items() if k in combined.columns})
-        
+        from chameleon.core.datasets import load_original_files
+        combined = load_original_files(sorted(csv_files)).rename(columns={
+            "question": "question_text", "answer_options": "options_json",
+            "correct_answer": "answer",
+        })
+        print(f"   Loaded {len(combined)} validated questions from {len(csv_files)} files")
+
         # Create preliminary data structure with exact column order
         preliminary_data = []
         N = self.config.distortions_per_question
@@ -801,7 +779,7 @@ class DistortionRunner:
             else:
                 sample_ids = unvalidated_q_ids  # ALL unvalidated questions
             
-            rule = MIU_RULES.get(miu, MIU_RULES[0.5])
+            rule = get_miu_rule(miu)
             
             for q_id in sample_ids:
                 group = miu_df[miu_df['question_id'] == q_id]

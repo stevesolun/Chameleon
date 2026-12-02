@@ -7,6 +7,7 @@ Provides:
 - Type-safe input collection
 """
 
+import math
 import re
 from typing import Optional, List, Tuple, Any, Callable
 from pathlib import Path
@@ -173,9 +174,9 @@ def validate_project_name(name: str) -> str:
         raise ValidationError("Project name cannot be empty")
     
     # Allow alphanumeric, underscores, hyphens
-    if not re.match(r'^[a-zA-Z][a-zA-Z0-9_-]*$', name):
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', name):
         raise ValidationError(
-            "Project name must start with a letter and contain only "
+            "Project name must start with a letter or number and contain only "
             "letters, numbers, underscores, and hyphens"
         )
     
@@ -212,10 +213,12 @@ def validate_miu_values(miu_input: str) -> List[float]:
                 end = float(end_str)
                 step = float(step_str)
                 
-                if step <= 0:
-                    raise ValidationError(f"Step must be positive: {step}")
-                if start > end:
-                    raise ValidationError(f"Start ({start}) must be <= end ({end})")
+                if not 0.0 <= start <= end <= 1.0:
+                    raise ValidationError("Range endpoints must satisfy 0.0 <= start <= end <= 1.0")
+                if not math.isfinite(step) or step <= 0:
+                    raise ValidationError(f"Step must be finite and positive: {step}")
+                if step < (end - start + 0.0001) / 10_000:
+                    raise ValidationError("Miu range has too many points. Use a larger step, such as 0.1.")
                 
                 current = start
                 while current <= end + 0.0001:  # Small epsilon for float comparison

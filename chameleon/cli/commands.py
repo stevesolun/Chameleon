@@ -7,9 +7,11 @@ Provides the main CLI interface for:
 - Analyzing results
 """
 
-import sys
-import os
 import argparse
+import json
+import os
+import re
+import sys
 from pathlib import Path
 from typing import Optional, List, Tuple
 
@@ -39,9 +41,17 @@ from chameleon.cli.browser_helpers import (
 )
 from chameleon.cli.model_lookup import get_search_url, get_huggingface_search_url
 from chameleon.cli.data_upload import run_file_upload_flow, validate_uploaded_data
-
-# Default projects directory (capital P)
-DEFAULT_PROJECTS_DIR = "Projects"
+from chameleon.cli.onboarding import (
+    DEFAULT_PROJECTS_DIR,
+    cmd_demo,
+    cmd_doctor,
+    cmd_init_noninteractive,
+    cmd_ui,
+    cmd_validate,
+    distortion_preset,
+    project_command,
+    write_user_config,
+)
 
 # Flag to enable browser lookups (can be disabled for testing)
 ENABLE_BROWSER_LOOKUPS = True
@@ -85,10 +95,10 @@ def search_model_info(query: str) -> str:
 
 def print_banner():
     """Print the Chameleon banner."""
+    if not sys.stdout.isatty():
+        return
     # Enable ANSI colors on Windows
-    import sys
     if sys.platform == 'win32':
-        import os
         os.system('')  # Enable ANSI escape sequences on Windows
     
     GREEN = '\033[92m'
@@ -112,7 +122,16 @@ def print_banner():
 
 
 def cmd_init(args):
-    """Initialize a new project interactively with full validation."""
+    """Initialize a new project through the wizard or from supplied inputs."""
+    if getattr(args, "yes", False):
+        return cmd_init_noninteractive(args)
+    if getattr(args, "data", None):
+        print("Use --data with --name, --model, and --yes. See chameleon init --help.", file=sys.stderr)
+        return 1
+    if getattr(args, "base_url", None) is not None or getattr(args, "evaluation_mode", None) is not None:
+        print("Use --base-url and --evaluation-mode with --yes. See chameleon init --help.", file=sys.stderr)
+        return 1
+
     print_banner()
     print("📁 Creating a new evaluation project\n")
     print("   (Enter 'q' at any prompt to quit)\n")
@@ -126,7 +145,11 @@ def cmd_init(args):
         print("─" * 50)
         
         if args.name:
-            project_name = args.name
+            project_name = validate_project_name(args.name)
+            project_path = projects_dir / project_name
+            if project_path.exists():
+                print(f"Project already exists at {project_path}. Choose another --name.", file=sys.stderr)
+                return 1
             print(f"   Using provided name: {project_name}")
         else:
             while True:
@@ -371,9 +394,8 @@ def cmd_init(args):
         print("\n   Miu (μ) values control distortion intensity (0.0 = none, 1.0 = max)")
         print("   Format: comma-separated values (0.1, 0.3, 0.5)")
         print("           or range with step (0.0-0.9:0.1)")
-        print("   Press Enter for default: 0.0-0.9:0.1")
-        
-        default_miu = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+        default_miu, default_variants = distortion_preset(getattr(args, "preset", None) or "full")
+        print(f"   Press Enter for default: {', '.join(map(str, default_miu))}")
         
         if hasattr(args, 'miu') and args.miu:
             miu_values = validate_miu_values(args.miu)
@@ -390,15 +412,15 @@ def cmd_init(args):
         
         # Distortions per question
         print("\n   How many distortion variants per question per miu level?")
-        print("   Press Enter for default: 10")
+        print(f"   Press Enter for default: {default_variants}")
         
-        if hasattr(args, 'distortions_per_question') and args.distortions_per_question:
-            distortions_per_question = args.distortions_per_question
+        if getattr(args, "distortions_per_question", None) is not None:
+            distortions_per_question = validate_integer(args.distortions_per_question, min_val=1, max_val=100)
         else:
             distortions_per_question = get_validated_input_with_default(
                 "   Enter distortions per question: ",
                 lambda x: validate_integer(x, min_val=1, max_val=50),
-                10,
+                default_variants,
                 "Invalid number (must be 1-50)",
                 confirm=True
             )
@@ -873,35 +895,7 @@ def cmd_init(args):
             distortions_per_question=distortions_per_question,
         )
         
-        # Create project config.yaml with all settings
-        project_config = {
-            "project": {
-                "name": project_name,
-                "description": description,
-                "modality": modality.value,
-            },
-            "target_model": {
-                "vendor": vendor,
-                "name": model_name,
-                "backend": backend_type.value,
-            },
-            "distortion": {
-                "miu_values": miu_values,
-                "distortions_per_question": distortions_per_question,
-                "engine": distortion_engine_config,
-            },
-            "data": {
-                "original_data_path": "original_data",
-                "distorted_data_path": "distorted_data",
-                "results_path": "results",
-                "analysis_path": "analysis",
-            },
-        }
-        
-        import yaml
-        config_yaml_path = project.project_dir / "config.yaml"
-        with open(config_yaml_path, 'w', encoding='utf-8') as f:
-            yaml.dump(project_config, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+        write_user_config(project, vendor, distortion_engine_config)
         
         # Create .env file with API keys
         env_path = project.project_dir / ".env"
@@ -964,24 +958,12 @@ def cmd_init(args):
             
             if files_uploaded:
                 print(f"\n✅ Data uploaded successfully!")
-                
-                # Ask if user wants to start distortion generation
-                start_distortion = get_yes_no(
-                    "\n   Would you like to generate distortions now?",
-                    default=True
-                )
-                
-                if start_distortion:
-                    print(f"\n🔄 Starting distortion generation...")
-                    print(f"   Run: python cli.py distort --project {project_name}")
-                    # TODO: Call cmd_distort directly here
-                    return 0
-        
+        else:
+            print(f"\nAdd your data to {project.original_data_dir}")
+
         print(f"\n📋 Next steps:")
-        print(f"   1. Add your data to: {project.original_data_dir}")
-        print(f"   2. Generate distortions:  python cli.py distort --project {project_name}")
-        print(f"   3. Run evaluation:        python cli.py evaluate --project {project_name}")
-        print(f"   4. Analyze results:       python cli.py analyze --project {project_name}")
+        for command in ("validate", "doctor", "distort", "evaluate", "analyze"):
+            print(f"   {project_command(command, project_name, projects_dir)}")
         
         return 0
         
@@ -990,6 +972,9 @@ def cmd_init(args):
         return 1
     except ValidationError as e:
         print(f"\n   ❌ Validation error: {e}")
+        return 1
+    except EOFError:
+        print("\nInteractive input ended. For scripted setup, use --name, --model, --data, and --yes.", file=sys.stderr)
         return 1
     except Exception as e:
         print(f"\n❌ Failed to create project: {e}")
@@ -1265,19 +1250,91 @@ def cmd_distort(args):
         from chameleon.distortion.runner import run_distortions
         
         result = run_distortions(project_name, str(projects_dir))
+        if result.get("status") != "complete" or result.get("incomplete", 0):
+            print("Distortion generation is incomplete. Review the saved progress and rerun the command.", file=sys.stderr)
+            print(f"   {project_command('distort', project_name, projects_dir)}", file=sys.stderr)
+            return 1
         
-        print(f"\n🎯 Next steps:")
-        print(f"   1. Review distorted data in: {project_path / 'distorted_data'}")
-        print(f"   2. Run evaluation: python cli.py evaluate --project {project_name}")
-        print(f"   3. Analyze results: python cli.py analyze --project {project_name}")
+        print("\nReview the paraphrases in the interface before evaluating the model.")
+        print(f"   {project_command('ui', None, projects_dir)}")
+        print(f"   {project_command('evaluate', project_name, projects_dir)}")
         
-        return 0 if result.get("status") == "complete" else 1
+        return 0
         
+    except (OSError, ValueError) as e:
+        print(f"Could not generate distortions. {e}", file=sys.stderr)
+        print(f"   {project_command('doctor', project_name, projects_dir)}", file=sys.stderr)
+        return 1
     except Exception as e:
         print(f"\n❌ Error during distortion generation: {e}")
         import traceback
         traceback.print_exc()
         return 1
+
+
+def _cmd_evaluate_direct(args, project_path, target):
+    """Evaluate an OpenAI-compatible endpoint directly and report the score."""
+    from dotenv import dotenv_values
+
+    if not (project_path / "distorted_data" / "distortions_complete.csv").is_file():
+        print("Generate and review the paraphrases before direct evaluation.", file=sys.stderr)
+        print(f"   {project_command('distort', project_path.name, project_path.parent)}", file=sys.stderr)
+        return 1
+
+    def report_progress(done, total):
+        if done == total or done % 50 == 0:
+            print(f"Processed {done:,} of {total:,} responses", flush=True)
+
+    try:
+        from chameleon.evaluation.direct import run_direct_project, validate_endpoint
+
+        model_override = getattr(args, "model", None)
+        model_name = model_override if model_override is not None else target.get("name", "")
+        if not isinstance(model_name, str):
+            raise ValidationError("Set the name of the model with --model or target_model.name in config.yaml.")
+        model = validate_model_name(model_name.strip())
+        endpoint_flag = getattr(args, "base_url", None)
+        endpoint_override = endpoint_flag if endpoint_flag is not None else target.get("base_url")
+        base_url = validate_endpoint(endpoint_override)
+        key_name = getattr(args, "api_key_env", None)
+        if key_name is None and endpoint_flag is None:
+            key_name = target.get("api_key_env")
+        if not key_name and base_url is None:
+            key_name = "OPENAI_API_KEY"
+
+        api_key = None
+        if key_name:
+            if not isinstance(key_name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_name):
+                raise ValidationError("Use an environment variable name for --api-key-env.")
+            env_path = project_path / Project.ENV_FILE
+            api_key = (os.getenv(key_name) or "").strip()
+            if not api_key and env_path.is_file():
+                api_key = (dotenv_values(env_path).get(key_name) or "").strip()
+            if not api_key:
+                raise ValidationError(f"Set {key_name} in your environment or in {env_path}.")
+
+        print(f"Evaluating {model} in direct mode", flush=True)
+        paths = run_direct_project(
+            project_path, model, base_url=base_url, api_key=api_key, progress_callback=report_progress
+        )
+        summary = json.loads(paths["score"].read_text(encoding="utf-8"))
+    except ImportError:
+        print("Install chameleon-eval[openai] for direct model evaluation.", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, ValidationError) as error:
+        print(f"Could not run direct evaluation. {error}", file=sys.stderr)
+        return 1
+
+    print(f"Benchmark report {paths['report']}")
+    score = summary.get("chameleon_score")
+    if score is None:
+        print(f"A headline score could not be calculated. Review {paths['report']} and {paths['failures']}.", file=sys.stderr)
+        return 1
+    print(f"Chameleon Score {score:.2f} / 100")
+    review = summary.get("semantic_review")
+    if review:
+        print(f"Human-approved paraphrases {review['approved']:,} of {review['expected']:,}")
+    return 0
 
 
 def cmd_evaluate(args):
@@ -1299,11 +1356,35 @@ def cmd_evaluate(args):
     config_path = project_path / "config.yaml"
     env_path = project_path / ".env"
     
-    with open(config_path, 'r', encoding='utf-8') as f:
-        config = yaml.safe_load(f)
-    
-    target_vendor = config.get("target_model", {}).get("vendor", "openai").upper()
-    target_model = config.get("target_model", {}).get("name", "gpt-4o")
+    try:
+        with open(config_path, 'r', encoding='utf-8') as f:
+            config = yaml.safe_load(f) or {}
+        if not isinstance(config, dict) or not isinstance(config.get("target_model", {}), dict):
+            raise ValueError("The target_model section must be a YAML mapping.")
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        print(f"Check {config_path}. {error}", file=sys.stderr)
+        return 1
+
+    target = config.get("target_model", {})
+    base_url = getattr(args, "base_url", None)
+    mode = getattr(args, "mode", None) or ("direct" if base_url is not None else target.get("mode", "batch"))
+    if mode == "direct":
+        return _cmd_evaluate_direct(args, project_path, target)
+    if mode != "batch":
+        print(f"Set target_model.mode to direct or batch in {config_path}.", file=sys.stderr)
+        return 1
+    if base_url is not None or getattr(args, "api_key_env", None) or getattr(args, "model", None):
+        print("Use --mode direct with --base-url, --api-key-env, or --model.", file=sys.stderr)
+        return 1
+    if not any((project_path / "distorted_data" / filename).is_file() for filename in (
+        "distortions_complete.csv", "distortions_in_progress.csv"
+    )):
+        print("Generate distortions before evaluating the model.", file=sys.stderr)
+        print(f"   {project_command('distort', project_name, projects_dir)}", file=sys.stderr)
+        return 1
+
+    target_vendor = target.get("vendor", "openai").upper()
+    target_model = target.get("name", "gpt-4o")
     api_key_name = f"{target_vendor}_API_KEY"
     
     def get_and_validate_key(env_path, api_key_name, target_vendor, target_model):
@@ -1678,97 +1759,109 @@ def cmd_config(args):
 
 def cmd_help(args):
     """Show help information."""
-    print_banner()
-    print("""
-📋 Available Commands:
-
-   init       Create a new evaluation project (interactive)
-   list       List all projects
-   status     Show status of a project
-   distort    Generate distortions for project data
-   evaluate   Run model evaluation on distorted data
-   analyze    Run analysis on project results
-   workflow   Run complete end-to-end workflow
-   config     Show/update global configuration
-   help       Show this help message
-
-🚀 Quick Start:
-
-   1. Create a project:
-      python cli.py init
-
-   2. Add your data to the project (or use the upload prompt)
-
-   3. Generate distortions:
-      python cli.py distort --project my_project
-
-   4. Evaluate target model:
-      python cli.py evaluate --project my_project
-
-   5. Analyze results:
-      python cli.py analyze --project my_project
-
-🎯 Or run everything at once:
-      python cli.py workflow --project my_project
-
-📚 For more information, see the README.md file.
-    """)
+    args.parser.print_help()
     return 0
 
 
 def main(argv: Optional[List[str]] = None):
     """Main CLI entry point."""
     parser = argparse.ArgumentParser(
-        description="Chameleon - LLM Robustness Testing Framework",
-        formatter_class=argparse.RawDescriptionHelpFormatter
+        prog="chameleon",
+        description="Measure how model accuracy changes when questions are paraphrased.",
+        epilog=(
+            "Try the offline example with `chameleon demo`.\n"
+            "For your own data, start with `chameleon validate --data questions.csv`."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    
+
+    projects_dir_help = f"Base directory for projects (default: {DEFAULT_PROJECTS_DIR})"
     parser.add_argument(
         "--projects-dir",
         default=DEFAULT_PROJECTS_DIR,
-        help=f"Base directory for projects (default: {DEFAULT_PROJECTS_DIR})"
+        help=projects_dir_help,
     )
-    
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
-    
-    # init command
-    init_parser = subparsers.add_parser("init", help="Create a new project")
+
+    def add_command(name, help_text):
+        command = subparsers.add_parser(name, help=help_text, description=help_text)
+        # An omitted subcommand option must preserve any value before the command.
+        command.add_argument("--projects-dir", default=argparse.SUPPRESS, help=projects_dir_help)
+        return command
+
+    demo_parser = add_command("demo", "Run a synthetic benchmark offline")
+    demo_parser.add_argument("--name", "-n", "--project", "-p", default="demo", help="New project name (default: demo)")
+    demo_parser.set_defaults(func=cmd_demo)
+
+    ui_parser = add_command("ui", "Open the local setup, paraphrase review, and results interface")
+    ui_parser.add_argument("--port", type=int, default=8501, help="Local server port (default: 8501)")
+    ui_parser.set_defaults(func=cmd_ui)
+
+    init_parser = add_command("init", "Create a project interactively or from local data")
     init_parser.add_argument("--name", "-n", help="Project name")
     init_parser.add_argument("--modality", "-m", choices=[m.value for m in Modality], help="Input modality")
     init_parser.add_argument("--model", help="Model name")
+    init_parser.add_argument("--evaluation-mode", choices=("direct", "batch"), help="Evaluation mode for --yes (default: direct)")
+    init_parser.add_argument("--base-url", help="OpenAI-compatible API URL for direct evaluation with --yes")
     init_parser.add_argument("--backend", "-b", choices=[b.value for b in BackendType], help="Backend type")
     init_parser.add_argument("--description", "-d", help="Project description")
-    init_parser.add_argument("--miu", help="Miu values (e.g., '0.0-0.9:0.1' or '0.1,0.3,0.5')")
+    init_parser.add_argument("--miu", help="Miu values (e.g., '0.0-1.0:0.1' or '0.1,0.3,0.5')")
     init_parser.add_argument("--distortions-per-question", type=int, help="Distortions per question")
+    init_parser.add_argument(
+        "--preset", choices=("quick", "full"),
+        help="Distortion settings (default: quick with --yes, full in the wizard)",
+    )
+    init_parser.add_argument(
+        "--data", action="append", type=Path, metavar="FILE",
+        help="Import a local questions file with --yes (repeat for multiple files)",
+    )
+    init_parser.add_argument(
+        "--yes", "-y", action="store_true",
+        help="Create the project offline without prompts. Requires --name, --model, and --data.",
+    )
     init_parser.set_defaults(func=cmd_init)
-    
+
+    validate_parser = add_command("validate", "Check original questions offline")
+    validate_source = validate_parser.add_mutually_exclusive_group(required=True)
+    validate_source.add_argument("--data", action="append", type=Path, metavar="FILE", help="Questions file (repeatable)")
+    validate_source.add_argument("--project", "-p", help="Validate a project's original_data CSV files")
+    validate_parser.set_defaults(func=cmd_validate)
+
+    doctor_parser = add_command("doctor", "Check local setup and which live-run credentials are available")
+    doctor_parser.add_argument("--project", "-p", help="Also check a project's config and original data")
+    doctor_parser.set_defaults(func=cmd_doctor)
+
     # list command
-    list_parser = subparsers.add_parser("list", help="List all projects")
+    list_parser = add_command("list", "List all projects")
     list_parser.set_defaults(func=cmd_list)
     
     # status command
-    status_parser = subparsers.add_parser("status", help="Show project status")
+    status_parser = add_command("status", "Show project status")
     status_parser.add_argument("--project", "-p", required=True, help="Project name")
     status_parser.set_defaults(func=cmd_status)
     
     # analyze command
-    analyze_parser = subparsers.add_parser("analyze", help="Run analysis")
+    analyze_parser = add_command("analyze", "Analyze results and generate a report")
     analyze_parser.add_argument("--project", "-p", required=True, help="Project name")
     analyze_parser.set_defaults(func=cmd_analyze)
     
     # distort command
-    distort_parser = subparsers.add_parser("distort", help="Generate distortions")
+    distort_parser = add_command("distort", "Generate paraphrases with Mistral")
     distort_parser.add_argument("--project", "-p", required=True, help="Project name")
     distort_parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation")
     distort_parser.set_defaults(func=cmd_distort)
     
     # evaluate command
-    evaluate_parser = subparsers.add_parser("evaluate", help="Evaluate target model")
+    evaluate_parser = add_command("evaluate", "Evaluate a model with OpenAI Batch or a direct API endpoint")
     evaluate_parser.add_argument("--project", "-p", required=True, help="Project name")
+    evaluate_parser.add_argument("--mode", choices=("batch", "direct"), help="Evaluation mode (defaults to project settings)")
+    evaluate_parser.add_argument("--model", help="Override the target model in direct mode")
+    evaluate_parser.add_argument("--base-url", help="OpenAI-compatible API URL for direct mode")
+    evaluate_parser.add_argument("--api-key-env", metavar="ENV_NAME", help="Key variable for direct mode (explicit for custom endpoints)")
     evaluate_parser.set_defaults(func=cmd_evaluate)
     
     # workflow command
-    workflow_parser = subparsers.add_parser("workflow", help="Run complete workflow")
+    workflow_parser = add_command("workflow", "Run the complete workflow")
     workflow_parser.add_argument("--project", "-p", required=True, help="Project name")
     workflow_parser.add_argument("--skip-distortion", action="store_true", help="Skip distortion stage")
     workflow_parser.add_argument("--skip-evaluation", action="store_true", help="Skip evaluation stage")
@@ -1776,32 +1869,34 @@ def main(argv: Optional[List[str]] = None):
     workflow_parser.set_defaults(func=cmd_workflow)
     
     # delete command
-    delete_parser = subparsers.add_parser("delete", help="Delete a project")
+    delete_parser = add_command("delete", "Delete a project")
     delete_parser.add_argument("--project", "-p", required=True, help="Project name")
     delete_parser.add_argument("--force", "-f", action="store_true", help="Skip confirmation")
     delete_parser.set_defaults(func=cmd_delete)
     
     # edit command
-    edit_parser = subparsers.add_parser("edit", help="Edit project configuration")
+    edit_parser = add_command("edit", "Edit project configuration")
     edit_parser.add_argument("--project", "-p", required=True, help="Project name")
     edit_parser.set_defaults(func=cmd_edit)
     
     # config command
-    config_parser = subparsers.add_parser("config", help="Global configuration")
+    config_parser = add_command("config", "Show or update global configuration")
     config_parser.add_argument("--show", "-s", action="store_true", help="Show configuration")
     config_parser.set_defaults(func=cmd_config)
     
     # help command
-    help_parser = subparsers.add_parser("help", help="Show help")
-    help_parser.set_defaults(func=cmd_help)
+    help_parser = add_command("help", "Show help")
+    help_parser.set_defaults(func=cmd_help, parser=parser)
     
     # Parse arguments
     args = parser.parse_args(argv)
-    
     if args.command is None:
-        cmd_help(args)
+        parser.print_help()
         return 0
-    
+    try:
+        args.projects_dir = str(Path(args.projects_dir).expanduser())
+    except RuntimeError:
+        parser.error("Could not resolve the home directory in --projects-dir.")
     return args.func(args)
 
 

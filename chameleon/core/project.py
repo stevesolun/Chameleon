@@ -6,6 +6,8 @@ Handles project creation, loading, and file management.
 
 import yaml
 import os
+import re
+import shutil
 from pathlib import Path
 from datetime import datetime
 from typing import Optional, List, Dict, Any
@@ -16,6 +18,7 @@ from chameleon.core.schemas import (
     Modality, 
     BackendType, 
     DistortionConfig,
+    DistortionEngineConfig,
     DataSchema,
     ProjectMetadata,
 )
@@ -52,6 +55,7 @@ class Project:
         description: Optional[str] = None,
         distortion_levels: Optional[List[float]] = None,
         distortions_per_question: int = 10,
+        distortion_engine: Optional[DistortionEngineConfig] = None,
     ) -> "Project":
         """
         Create a new project with directory structure.
@@ -65,11 +69,14 @@ class Project:
             description: Optional project description
             distortion_levels: List of miu values
             distortions_per_question: Number of distortions per question per miu
+            distortion_engine: Distortion engine metadata for the project
         
         Returns:
             Created Project instance
         """
-        base_dir = Path(base_dir)
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+            raise ValueError("Project name must contain only letters, numbers, underscores, or hyphens, starting with a letter or number.")
+        base_dir = Path(base_dir).expanduser().resolve()
         project_dir = base_dir / name
         
         if project_dir.exists():
@@ -77,8 +84,9 @@ class Project:
         
         # Create distortion config
         distortion_config = DistortionConfig(
-            miu_values=distortion_levels or [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+            miu_values=distortion_levels or [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
             distortions_per_question=distortions_per_question,
+            engine=distortion_engine or DistortionEngineConfig(),
         )
         
         # Create project config
@@ -97,10 +105,16 @@ class Project:
         )
         
         project = cls(config)
-        project._create_structure()
-        project._save_config()
-        project._create_readme()
-        project._create_gitignore()
+        # Reserve the name atomically. A competing creator must never be overwritten.
+        project_dir.mkdir(parents=True, exist_ok=False)
+        try:
+            project._create_structure()
+            project._save_config()
+            project._create_readme()
+            project._create_gitignore()
+        except Exception:
+            shutil.rmtree(project_dir)
+            raise
         
         return project
     
@@ -232,7 +246,7 @@ __pycache__/
         Returns:
             Loaded Project instance
         """
-        project_path = Path(project_path)
+        project_path = Path(project_path).expanduser().resolve()
         config_path = project_path / cls.CONFIG_FILE
         
         if not config_path.exists():
@@ -241,6 +255,14 @@ __pycache__/
         with open(config_path, 'r', encoding='utf-8') as f:
             config_dict = yaml.safe_load(f)
         
+        # A project remains usable after being moved or opened from another directory.
+        config_dict.update(
+            project_dir=str(project_path),
+            original_data_dir=str(project_path / "original_data"),
+            distorted_data_dir=str(project_path / "distorted_data"),
+            results_dir=str(project_path / "results"),
+            analysis_dir=str(project_path / "analysis"),
+        )
         config = ProjectConfig(**config_dict)
         return cls(config)
     
