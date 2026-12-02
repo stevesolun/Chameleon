@@ -5,6 +5,7 @@ services:
     build: .
     image: chameleon:local
     init: true
+    restart: unless-stopped
     ports:
       - "127.0.0.1:${CHAMELEON_PORT:-8501}:8501"
     volumes:

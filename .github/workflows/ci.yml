@@ -43,7 +43,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
         run: python -m pip install -e ".[providers]"
       - name: Check for syntax errors and undefined names
-        run: python -m ruff check chameleon tests --select E9,F63,F7,F82
+        run: python -m ruff check start.py chameleon tests --select E9,F63,F7,F82
       - name: Run offline regression tests
         run: python -m pytest tests --cov=chameleon --cov-report=xml
       - name: Upload coverage
@@ -100,15 +100,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate Compose configuration
         run: docker compose config --quiet
-      - name: Build dashboard image
-        run: docker build --platform linux/amd64 --tag chameleon:ci .
-      - name: Start dashboard without API keys
-        run: |
-          docker run --detach --name chameleon-ci \
-            --publish 127.0.0.1:8501:8501 \
-            --add-host host.docker.internal:host-gateway \
-            --mount type=bind,source="$PWD/Projects",target=/app/Projects \
-            chameleon:ci
+      - name: Build and start the dashboard through the user launcher
+        run: python3 start.py --mode docker --detach --no-browser --startup-timeout 120
       - name: Check HTTP health and persistent offline CLI output
         shell: bash
         run: |
@@ -121,14 +114,14 @@ jobs:
             sleep 2
           done
           test "$ready" = 1
-          docker exec chameleon-ci chameleon --help
-          docker exec chameleon-ci python -c "import importlib.util; assert importlib.util.find_spec('litellm') is not None; assert importlib.util.find_spec('streamlit') is not None"
-          docker exec --workdir /tmp chameleon-ci \
+          docker compose exec -T chameleon chameleon --help
+          docker compose exec -T chameleon python -c "import importlib.util; assert importlib.util.find_spec('litellm') is not None; assert importlib.util.find_spec('streamlit') is not None"
+          docker compose exec -T --workdir /tmp chameleon \
             chameleon demo --project docker-demo --projects-dir /app/Projects
           test -f Projects/docker-demo/results/analysis/EXECUTIVE_REPORT.md
       - name: Collect dashboard logs
         if: always()
-        run: docker logs chameleon-ci
+        run: docker compose logs chameleon
       - name: Stop test container
         if: always()
-        run: docker rm --force chameleon-ci
+        run: docker compose down

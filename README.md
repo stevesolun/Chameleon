@@ -4,31 +4,50 @@ Chameleon measures how a language model’s multiple-choice accuracy changes whe
 
 The experiment is inspired by the Chameleon Benchmark Overfit Detector (C-BOD). In the paper, μ controls the rephrasing model’s sampling temperature. In this package, μ selects a rewrite instruction on a normalized 0–1 scale, and the generator sets temperature separately as a function of μ. The weighting and Chameleon Score are specific to this package. [C-BOD methodology, §3.1](https://arxiv.org/html/2502.07445v2#S3.SS1)
 
-## Start with Docker or Python
+## Start the benchmark dashboard
 
-Clone the repository once.
+A localhost link works only while Chameleon is running on your computer. Clone the repository, then use the launcher from a normal terminal:
 
 ```bash
 git clone https://github.com/stevesolun/Chameleon.git
 cd Chameleon
+python3 start.py
 ```
 
-**Browser dashboard with Docker Compose.** Start the service, open [localhost:8501](http://localhost:8501), and choose the offline demo or upload a question set. The dashboard saves projects and reports to the checkout’s `Projects/` directory. You can stop it with Ctrl+C and resume with `docker compose up`.
+On Windows, use `py -3 start.py`. You can also double-click **Start Chameleon.command** on macOS or **Start Chameleon.cmd** on Windows. Python 3.9 or newer is required for the launcher; Python 3.11 or newer is recommended.
+
+The launcher checks whether Docker and Compose can run. If they are ready, it builds and starts the container. Otherwise, it creates or reuses this checkout’s `.venv` and installs the dashboard and model adapters there. First startup needs internet access to download dependencies. It opens the browser only after the dashboard responds to a health check. Keep the terminal open while working; Ctrl+C stops the server. Projects and reports persist in `Projects/`.
+
+In the dashboard, **upload your questions, connect a model, generate and review the rewrites, then run the benchmark**. Hosted models require your provider’s API key; local models require a running compatible server. The application does not download or start a local model itself.
+
+If startup fails, the terminal shows the reason. Run diagnostics without installing or launching anything:
+
+```bash
+python3 start.py --check
+```
+
+Use `--mode docker` to require Docker, `--mode python` to use the local environment, or `--port 8502` when port 8501 is occupied. If an editor or agent sandbox blocks local sockets, run the launcher from your operating system’s regular Terminal or PowerShell.
+
+To keep the Docker dashboard running after closing the terminal, use `python3 start.py --mode docker --detach`. The launcher still waits for the health check before opening the browser. Stop it later with `docker compose stop chameleon` from the checkout.
+
+**Direct Docker startup** also works:
 
 ```bash
 docker compose up --build
 ```
 
-**Python CLI.** From the same checkout, create a virtual environment using Python 3.11 and run the offline demo. On Windows PowerShell, activate the environment with `.\.venv\Scripts\Activate.ps1`.
+Wait for the dashboard’s startup message, then open [localhost:8501](http://localhost:8501). Docker must remain running. You can stop it with Ctrl+C and resume with `docker compose up`.
+
+**Python installation without the launcher:**
 
 ```bash
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[all]'
-chameleon demo
+python -m pip install -e '.[all,ui,providers]'
+chameleon ui
 ```
 
-Open **`Projects/demo/results/analysis/EXECUTIVE_REPORT.md`** alongside **`01_accuracy_by_miu.csv`** in the same directory. The demo uses prepared questions, hand-written paraphrases and scripted responses. After installation it runs locally and needs no API keys. For its 12 questions, the scripted answers score 10/12 at μ = 0, 8/12 at μ = 0.4 and 5/12 at μ = 1.0. These give a Chameleon Score of 50.8/100. To trace one answer from prompt to score, match its `question_id` across `original_data/demo_questions.csv` and `results/results.csv` in the demo project.
+On Windows PowerShell, activate with `.\.venv\Scripts\Activate.ps1`. The optional `chameleon demo` command produces a synthetic example report without model requests. It is separate from the real benchmark workflow above.
 
 ## Run a benchmark from the command line
 

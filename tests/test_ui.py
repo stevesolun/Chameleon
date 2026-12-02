@@ -83,3 +83,43 @@ def test_browser_existing_project_and_saved_report(tmp_path, questions, monkeypa
     app.selectbox[0].select("example").run(timeout=30)
     assert not app.exception
     assert any("Saved benchmark" in item.value for item in app.markdown)
+
+
+def test_browser_create_real_project_selects_it_and_reuses_provider(tmp_path, monkeypatch):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+    import chameleon.ui
+
+    monkeypatch.setattr(sys, "argv", ["ui.py", "--projects-dir", str(tmp_path)])
+    app = AppTest.from_file(str(Path(chameleon.ui.__file__))).run(timeout=30)
+    assert not any("demo" in button.label.lower() for button in app.button)
+    next(r for r in app.radio if r.label == "Add questions").set_value("Paste CSV").run(timeout=30)
+    csv_text = 'question_id,question,answer_options,correct_answer\nq1,What is 2 plus 2?,"{""A"":""3"",""B"":""4""}",B\n'
+    app.text_area(key="questions_csv").set_value(csv_text).run(timeout=30)
+    app.text_input(key="new_project_name").set_value("real-benchmark")
+    app.text_input(key="create_model_openai").set_value("my-target-model")
+    app.button(key="create_submit").click().run(timeout=30)
+    assert not app.exception
+    assert app.selectbox(key="active_project").value == "real-benchmark"
+    assert app.selectbox(key="generator_provider_real-benchmark").value == "openai"
+    assert app.text_input(key="generator_model_real-benchmark_openai").value == "my-target-model"
+    assert any("Generate or import variants" in warning.value for warning in app.warning)
+    assert not any("No such file" in warning.value for warning in app.warning)
+
+
+def test_browser_provider_switch_clears_connection_key_and_consent(tmp_path, questions, monkeypatch):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+    import chameleon.ui
+
+    create_benchmark_project(questions, "example", "test-model", tmp_path, [0.0, 1.0], 1)
+    monkeypatch.setattr(sys, "argv", ["ui.py", "--projects-dir", str(tmp_path)])
+    app = AppTest.from_file(str(Path(chameleon.ui.__file__))).run(timeout=30)
+    app.selectbox(key="active_project").select("example").run(timeout=30)
+    app.text_input(key="target_key_example_openai_None").set_value("test-only-credential")
+    app.checkbox(key="evaluation_consent_example_openai_None_test-model").check()
+    app.selectbox(key="provider_example").select("anthropic").run(timeout=30)
+    assert not app.exception
+    assert app.text_input(key="target_key_example_anthropic_None").value == ""
+    assert app.text_input(key="target_model_example_anthropic").value == ""
+    assert not app.checkbox(key="evaluation_consent_example_anthropic_None_").value

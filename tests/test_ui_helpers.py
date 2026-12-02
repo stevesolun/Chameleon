@@ -66,3 +66,46 @@ class TestUIReviewHelpers(unittest.TestCase):
         self.assertEqual(reviewed.subject.tolist(), ["Arithmetic", "Arithmetic", "Geography", "Geography"])
         self.assertEqual(reviewed.semantic_review.tolist(), ["baseline", "approved", "baseline", "approved"])
         self.assertEqual(reviewed.question_id.tolist(), ["001", "001", "002", "002"])
+
+
+class TestUIConnections(unittest.TestCase):
+    def test_new_local_project_reuses_connection_for_generation(self):
+        from chameleon.kernel import BenchmarkKernel
+        questions = pd.DataFrame([{
+            "question_id": "q1", "question": "What is 2 plus 2?",
+            "answer_options": '{"A":"3","B":"4"}', "correct_answer": "B",
+        }])
+        with tempfile.TemporaryDirectory() as directory:
+            project = create_benchmark_project(
+                questions, "local", "my-local-model", directory, [0.0, 1.0], 1,
+                provider="openai-compatible", base_url="http://localhost:1234/v1",
+            )
+            saved = BenchmarkKernel(directory).load_project("local")
+            engine = saved.config.distortion_config.engine
+            self.assertEqual(engine.vendor, "openai-compatible")
+            self.assertEqual(engine.model_name, "my-local-model")
+            self.assertEqual(engine.api_base_url, "http://localhost:1234/v1")
+            self.assertIsNone(engine.api_key_env_var)
+            self.assertFalse((project.project_dir / ".env").exists())
+
+    def test_connection_check_makes_one_request_and_closes_adapter(self):
+        from unittest.mock import patch
+        from chameleon.models.providers import TargetAdapter
+        from chameleon.ui import check_model_connection
+        requests, closed = [], []
+        adapter = TargetAdapter({}, complete_fn=lambda messages: requests.append(messages) or "OK",
+                                close_fn=lambda: closed.append(True))
+        with patch("chameleon.models.providers.create_target_adapter", return_value=adapter) as create:
+            self.assertTrue(check_model_connection("local-model", "openai-compatible", "http://localhost:1234/v1"))
+        create.assert_called_once_with("local-model", provider="openai-compatible", base_url="http://localhost:1234/v1", api_key=None)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(closed, [True])
+        self.assertNotIn("correct_answer", str(requests))
+
+    def test_connection_check_rejects_empty_response(self):
+        from unittest.mock import patch
+        from chameleon.models.providers import TargetAdapter
+        from chameleon.ui import check_model_connection
+        with patch("chameleon.models.providers.create_target_adapter", return_value=TargetAdapter({}, complete_fn=lambda messages: "")):
+            with self.assertRaisesRegex(ValueError, "returned no text"):
+                check_model_connection("test-model", "openai")

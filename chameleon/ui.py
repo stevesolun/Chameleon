@@ -28,9 +28,31 @@ def launch(projects_dir="Projects", port=8501):
 def create_benchmark_project(data, name, model, projects_dir, levels, variants, provider="openai", base_url=None):
     """Compatibility helper; lifecycle behavior lives in the shared kernel."""
     from chameleon.kernel import BenchmarkKernel
-    return BenchmarkKernel(projects_dir).create_project(
+    from chameleon.models.providers import PROVIDER_SPECS
+    kernel = BenchmarkKernel(projects_dir)
+    project = kernel.create_project(
         data, name, model, levels, variants, provider=provider, base_url=base_url,
     )
+    target = project.get_user_config()["target_model"]
+    provider = target["provider"]
+    endpoint = target.get("base_url")
+    key_env = PROVIDER_SPECS[provider]["api_key_env"]
+    project.update_user_config({"distortion": {"engine": {
+        "vendor": provider, "provider": provider, "model_name": target["name"],
+        "api_base_url": endpoint, "base_url": endpoint,
+        "api_key_env_var": key_env, "api_key_env": key_env,
+    }}})
+    return kernel.load_project(name)
+
+
+def check_model_connection(model, provider, base_url=None, api_key=None):
+    """Send one explicit diagnostic request through the real selected adapter."""
+    from chameleon.models.providers import create_target_adapter
+    with create_target_adapter(model, provider=provider, base_url=base_url, api_key=api_key) as adapter:
+        response = adapter.complete([{"role": "user", "content": "Reply with the word OK."}])
+    if not response.strip():
+        raise ValueError("The model returned no text. Check that this model supports text chat completions.")
+    return True
 
 
 def validate_reviewed_variants(project, data, question_ids=None):
@@ -74,7 +96,9 @@ def main():
         st.caption(str(projects_dir))
         st.caption("Active modules: " + ", ".join(m["title"] for m in kernel.list_modules()))
         projects = [p["name"] for p in list_projects(projects_dir) if not p.get("error")]
-        selection = st.selectbox("Project", ["Create a new project", *projects])
+        if "pending_project" in st.session_state:
+            st.session_state["active_project"] = st.session_state.pop("pending_project")
+        selection = st.selectbox("Project", ["Create a new project", *projects], key="active_project")
         st.divider()
         st.markdown("1. Add your questions\n2. Generate and review variants\n3. Connect a model\n4. Explore failures")
         st.caption("Images, audio, video, time-series, and sensor modules are planned. This release evaluates text.")
@@ -84,20 +108,28 @@ def main():
     project = kernel.load_project(selection) if selection in projects else None
 
     with create_tab:
-        st.subheader("Start with a small experiment")
-        st.write("Upload multiple-choice questions. The question wording will change; the choices and correct answer stay fixed.")
+        st.subheader("Create your benchmark")
+        st.write("Add your multiple-choice questions and connect your model. Chameleon changes the wording while keeping the choices and correct answer fixed.")
+        if project is not None:
+            st.success(f"{project.config.project_name} is selected. Continue in Distortion & review to generate variants, or create another project below.")
         template = 'question_id,subject,question,answer_options,correct_answer\nmath_1,Math,What is 2 plus 2?,"{""A"":""3"",""B"":""4""}",B\n'
         st.download_button("Download CSV template", template, "questions.csv", "text/csv")
-        uploaded = st.file_uploader("Questions CSV", type=["csv"])
+        input_method = st.radio("Add questions", ["Upload CSV", "Paste CSV"], horizontal=True)
+        if input_method == "Upload CSV":
+            uploaded = st.file_uploader("Questions CSV", type=["csv"])
+        else:
+            pasted = st.text_area("Paste your questions CSV", height=180, key="questions_csv",
+                help="Use the same columns as the downloadable template. Your data stays local until you run generation or evaluation.")
+            uploaded = io.StringIO(pasted) if pasted.strip() else None
         if uploaded is not None:
             try:
                 frame = kernel.validate_input(pd.read_csv(uploaded, dtype=str, keep_default_na=False))
                 st.dataframe(frame, hide_index=True, use_container_width=True)
                 with st.container():
-                    name = st.text_input("Project name", "my_benchmark")
+                    name = st.text_input("Project name", "my_benchmark", key="new_project_name")
                     create_provider = st.selectbox("Target provider", ui_providers, format_func=lambda p: PROVIDER_SPECS[p]["label"], key="create_provider")
                     create_url = st.text_input("Target API base URL", "http://localhost:1234/v1") if create_provider == "openai-compatible" else None
-                    model = st.text_input("Target model name", help="Use the exact model ID served by your provider or local server.")
+                    model = st.text_input("Target model name", key=f"create_model_{create_provider}", help="Use the exact model ID served by your provider or local server. This connection is also the initial generator; you can change it later.")
                     preset = st.radio("Distortion grid", ["Quick: 0, 0.3, 0.6, 1", "Full: 0 to 1 in steps of 0.1"])
                     variants = st.number_input("Variants per question per nonzero μ", min_value=1, max_value=100, value=1)
                     levels = [0.0, 0.3, 0.6, 1.0] if preset.startswith("Quick") else [i / 10 for i in range(11)]
@@ -106,21 +138,10 @@ def main():
                     submitted = st.button("Create project", type="primary", key="create_submit")
                 if submitted:
                     created = create_benchmark_project(frame, name, model, projects_dir, levels, variants, create_provider, create_url)
-                    st.success(f"Created {created.config.project_name}. Select it in the sidebar to continue.")
+                    st.session_state["pending_project"] = created.config.project_name
                     st.rerun()
             except (ValueError, OSError) as exc:
                 st.error(str(exc))
-        with st.expander("Try without API keys"):
-            demo_name = st.text_input("Demo project name", "demo")
-            if st.button("Create synthetic demo report"):
-                try:
-                    from chameleon.demo import run_demo
-                    with st.spinner("Building an explicitly synthetic example..."):
-                        report = run_demo(demo_name, projects_dir)
-                    st.success(f"Demo ready: {report}")
-                    st.markdown(Path(report).read_text(encoding="utf-8"))
-                except (ValueError, OSError, ImportError) as exc:
-                    st.error(str(exc))
 
     with review_tab:
         if project is None:
@@ -130,7 +151,7 @@ def main():
             st.write("Inspect each variant against the original and choices. Fix ambiguous rewrites, changed facts, lost negations, or hints to the correct answer before approving.")
             variants_path = project.distorted_data_dir / "distortions_complete.csv"
             user_config = project.get_user_config()
-            with st.expander("Generate variants"):
+            with st.expander("Generate variants", expanded=not variants_path.exists()):
                 engine = user_config.get("distortion", {}).get("engine", {})
                 generator_providers = ["mistral", *ui_providers]
                 saved_generator = engine.get("vendor", "mistral")
@@ -142,12 +163,12 @@ def main():
                     key=f"generator_provider_{selection}")
                 initial_model = engine.get("model_name", "mistral-small-latest") if generator_provider == saved_generator else ""
                 generator = st.text_input("Distortion model", initial_model, key=f"generator_model_{selection}_{generator_provider}")
-                generator_url = st.text_input("Generator API base URL", engine.get("api_base_url") or "http://localhost:1234/v1", key="generator_url") if generator_provider == "openai-compatible" else None
+                generator_url = st.text_input("Generator API base URL", engine.get("api_base_url") or "http://localhost:1234/v1", key=f"generator_url_{selection}") if generator_provider == "openai-compatible" else None
                 generator_env = "MISTRAL_API_KEY" if generator_provider == "mistral" else PROVIDER_SPECS[generator_provider]["api_key_env"]
                 if generator_provider == saved_generator and generator_url == engine.get("api_base_url"):
                     generator_env = engine.get("api_key_env_var") or generator_env
-                generation_key = st.text_input("Generator API key", type="password", help=f"Use {generator_env} or enter a key here." if generator_env else "Leave blank for an unauthenticated local server.")
-                generation_ok = st.checkbox("Send original question text to this generator. Provider charges may apply; review new wording before evaluation.")
+                generation_key = st.text_input("Generator API key", type="password", key=f"generator_key_{selection}_{generator_provider}_{generator_url}", help=f"Use {generator_env} or enter a key here." if generator_env else "Leave blank for an unauthenticated local server.")
+                generation_ok = st.checkbox("Send original question text to this generator. Provider charges may apply; review new wording before evaluation.", key=f"generation_consent_{selection}_{generator_provider}_{generator_url}_{generator}")
                 if st.button("Generate missing variants", disabled=not generation_ok):
                     try:
                         env_values = dotenv_values(project.project_dir / ".env")
@@ -237,20 +258,32 @@ def main():
                 saved_provider = "openai"
             provider = st.selectbox("Provider", ui_providers, index=ui_providers.index(saved_provider),
                                     format_func=lambda p: PROVIDER_SPECS[p]["label"], key=f"provider_{selection}")
-            base_url = st.text_input("API base URL", saved_url or "http://localhost:1234/v1") if provider == "openai-compatible" else None
+            base_url = st.text_input("API base URL", saved_url or "http://localhost:1234/v1", key=f"target_url_{selection}") if provider == "openai-compatible" else None
             if provider == "openai-compatible":
                 st.caption("LM Studio, llama.cpp, vLLM, or another compatible server. In Docker, use host.docker.internal instead of localhost for a server on the host.")
-            target = st.text_input("Model ID", target_config.get("name", project.config.model_name))
+            target = st.text_input("Model ID", target_config.get("name", project.config.model_name) if provider == saved_provider else "", key=f"target_model_{selection}_{provider}")
             env_name = PROVIDER_SPECS[provider]["api_key_env"]
             if provider == saved_provider and base_url == saved_url:
                 env_name = target_config.get("api_key_env") or env_name
             key_help = f"Leave blank to use {env_name}." if env_name else "Leave blank for a local server with no authentication. No ambient cloud key is forwarded."
-            target_key = st.text_input("Target API key", type="password", help=key_help)
+            target_key = st.text_input("Target API key", type="password", help=key_help, key=f"target_key_{selection}_{provider}_{base_url}")
             project_env = dotenv_values(project.project_dir / ".env")
             selected_key = target_key or ((os.getenv(env_name) or project_env.get(env_name)) if env_name else None)
+            st.caption("Test connection sends one small request to the selected model. Hosted provider charges may apply.")
+            if st.button("Test model connection", key="test_connection", disabled=not target.strip()):
+                try:
+                    with st.spinner("Contacting your model..."):
+                        check_model_connection(target, provider, base_url, selected_key)
+                    st.success("Connection verified: the selected model returned a text response.")
+                except (ValueError, ImportError) as exc:
+                    st.error(str(exc))
+                except Exception:
+                    st.error("Connection failed. Check the model ID, API key, endpoint, and whether the server is running. No benchmark was started.")
             approved_data = None
             try:
                 path = project.distorted_data_dir / "distortions_complete.csv"
+                if not path.is_file():
+                    raise ValueError("Generate or import variants in Distortion & review, then approve their meaning before running.")
                 approved_data = validate_reviewed_variants(project, pd.read_csv(path, keep_default_na=False, dtype={"question_id": str}))
                 if "semantic_review" not in approved_data or not approved_data.semantic_review.isin(["approved", "baseline"]).all():
                     raise ValueError("Approve every variant in Distortion & review before running this benchmark.")
@@ -258,7 +291,7 @@ def main():
             except (ValueError, OSError) as exc:
                 st.warning(str(exc))
                 approved_data = None
-            run_ok = st.checkbox("Send the reviewed questions and answer choices to this endpoint. Provider charges may apply.")
+            run_ok = st.checkbox("Send the reviewed questions and answer choices to this endpoint. Provider charges may apply.", key=f"evaluation_consent_{selection}_{provider}_{base_url}_{target}")
             if st.button("Run benchmark", type="primary", disabled=not run_ok or approved_data is None):
                 try:
                     bar = st.progress(0.0)
