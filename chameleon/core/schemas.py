@@ -17,6 +17,8 @@ class Modality(str, Enum):
     IMAGE = "image"
     AUDIO = "audio"
     VIDEO = "video"
+    TIME_SERIES = "time_series"
+    SENSOR = "sensor"
     OTHER = "other"
 
 

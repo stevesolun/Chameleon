@@ -1,0 +1,176 @@
+"""CLI actions that use the same experiment kernel as the dashboard."""
+
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+from chameleon.cli.onboarding import direct_target_settings, generator_target_settings, project_api_key
+from chameleon.cli.validators import ValidationError, validate_miu_values
+from chameleon.kernel import BenchmarkKernel
+
+
+def _project(args):
+    kernel = BenchmarkKernel(args.projects_dir)
+    return kernel, kernel.load_project(args.project)
+
+
+def parse_parameters(value):
+    if value is None:
+        return None
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("--parameters must be a JSON object.") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("--parameters must be a JSON object.")
+    return parsed
+
+
+def _connection_options(args, prefix):
+    result = {}
+    for field in ("provider", "model", "base_url", "api_key_env"):
+        value = getattr(args, f"{prefix}_{field}", None)
+        if value is not None:
+            result[field] = value
+    return result or None
+
+
+def cmd_settings(args):
+    try:
+        kernel, project = _project(args)
+        updates = {
+            "levels": validate_miu_values(args.miu) if args.miu is not None else None,
+            "variants": args.distortions_per_question,
+            "axis": args.axis, "transform": args.transform, "seed": args.seed,
+            "parameters": parse_parameters(args.parameters),
+            "transport": parse_parameters(args.transport),
+            "generator": _connection_options(args, "generator"),
+            "target": _connection_options(args, "target"),
+        }
+        if any(value is not None for value in updates.values()):
+            kernel.configure(project, **updates, reset_variants=args.reset_variants)
+            project = kernel.load_project(args.project)
+        settings = kernel.get_settings(project)
+        if args.json:
+            print(json.dumps(settings, indent=2, ensure_ascii=False, allow_nan=False))
+        else:
+            print(f"Experiment settings: {project.config.project_name}")
+            print(json.dumps(settings, indent=2, ensure_ascii=False, allow_nan=False))
+            print("Changes to the distortion design require --reset-variants if variants already exist. Saved reports remain available.")
+        return 0
+    except (ValueError, TypeError, OSError, NotImplementedError, ValidationError) as exc:
+        print(f"Could not read or update settings. {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_review(args):
+    try:
+        kernel, project = _project(args)
+        if args.import_file:
+            frame = pd.read_csv(args.import_file, keep_default_na=False, dtype={"question_id": str, "distortion_id": str})
+            kernel.save_variants(project, frame)
+            if not args.json:
+                print("Imported variants. Changed content requires a new review; approval claims in the import are not trusted.")
+        if args.approve or args.reject:
+            if not args.reviewer or not args.reason:
+                raise ValueError("Provide --reviewer and --reason to record a review decision.")
+            if not (args.all or args.question_id or args.distortion_id):
+                raise ValueError("Select --question-id, --distortion-id, or explicitly --all.")
+            if args.all and (args.question_id or args.distortion_id):
+                raise ValueError("Use --all or selected IDs, not both.")
+            frame = kernel.review_variants(
+                project, reviewer=args.reviewer, reason=args.reason, approved=bool(args.approve),
+                question_ids=args.question_id, distortion_ids=args.distortion_id,
+            )
+            if not args.json:
+                print("Review decisions saved and bound to the exact variant content.")
+        else:
+            frame = kernel.load_variants(project)
+        if args.export:
+            destination = Path(args.export).expanduser()
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            frame.to_csv(destination, index=False)
+            if not args.json:
+                print(f"Review CSV: {destination}")
+        if args.json:
+            print(frame.to_json(orient="records", force_ascii=False, indent=2))
+        elif not args.export:
+            from chameleon.cli.reporting import _safe
+            columns = [name for name in ("question_id", "distortion_id", "miu", "question_mu", "media_mu", "semantic_review", "question_text", "distorted_question", "asset_path", "invariants") if name in frame]
+            with pd.option_context("display.max_colwidth", 100, "display.width", 160):
+                print(_safe(frame[columns].to_string(index=False)))
+            print("Inspect original and changed media as well as wording before approving. Approval is a human judgment, not an automatic semantic guarantee.")
+        return 0
+    except (ValueError, TypeError, OSError, NotImplementedError, ValidationError) as exc:
+        print(f"Could not review variants. {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_report(args):
+    from chameleon.cli.reporting import render_report
+    try:
+        kernel, project = _project(args)
+        report = kernel.latest_report(project, run=args.run)
+        directory = report.get("score", report.get("report")) if isinstance(report, dict) else report
+        print(render_report(directory, json_output=args.json, failure_limit=args.failures))
+        return 0
+    except (ValueError, TypeError, OSError, NotImplementedError, ValidationError) as exc:
+        print(f"Could not show report. {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_connect(args):
+    """A deliberate diagnostic action, never an implicit paid discovery call."""
+    try:
+        kernel, project = _project(args)
+        user = project.get_user_config()
+        if args.role == "generator":
+            settings = user.get("distortion", {}).get("engine", {})
+            provider, base_url, key_name = generator_target_settings(settings, provider=args.provider, base_url=args.base_url, api_key_env=args.api_key_env)
+            model = args.model or settings.get("model_name")
+            if provider == "mistral":
+                raise ValueError("The legacy Mistral Batch generator has no direct connection probe. Select a direct provider for this check.")
+        else:
+            settings = user.get("target_model", {})
+            provider, base_url, key_name = direct_target_settings(settings, provider=args.provider, base_url=args.base_url, api_key_env=args.api_key_env)
+            model = args.model or settings.get("name")
+        api_key = project_api_key(project.project_dir, key_name)
+        modality = getattr(project.config.modality, "value", project.config.modality)
+        if args.role == "target" and modality != "text":
+            from chameleon.media.assets import load_media_original_files, project_asset
+            from chameleon.models.multimodal import create_multimodal_adapter
+            originals = load_media_original_files(sorted(project.original_data_dir.glob("*.csv")), asset_root=project.project_dir)
+            original = originals.iloc[0]
+            asset = project_asset(project, original.asset_path, original.get("asset_sha256"))
+            print(f"Sending one {modality} diagnostic request with the first original question and asset to {provider} / {model}. Provider charges may apply.", flush=True)
+            with create_multimodal_adapter(model, provider=provider, modality=modality, base_url=base_url, api_key=api_key,
+                                          settings=kernel.get_settings(project).get("transport")) as adapter:
+                response = adapter(original.question, json.loads(original.answer_options),
+                                   [{"path": asset, "sha256": original.get("asset_sha256")}])
+        else:
+            from chameleon.models.providers import create_target_adapter
+            print(f"Sending one text diagnostic request to {provider} / {model}. Provider charges may apply.", flush=True)
+            with create_target_adapter(model, provider=provider, base_url=base_url, api_key=api_key) as adapter:
+                response = adapter.complete([{"role": "user", "content": "Reply with the word OK."}])
+        if not response.strip():
+            raise ValueError("The selected model returned no text.")
+        print("Connection verified: the selected model returned text. This verifies one request, not benchmark accuracy or semantic validity.")
+        return 0
+    except (ValueError, TypeError, OSError, ImportError, NotImplementedError, ValidationError) as exc:
+        print(f"Connection check failed. {exc}", file=sys.stderr)
+        return 1
+    except Exception:
+        print("Connection check failed. Check the model ID, key, endpoint, and server availability. No benchmark was started.", file=sys.stderr)
+        return 1
+
+
+def cmd_modules(args):
+    modules = BenchmarkKernel(args.projects_dir).list_modules()
+    if args.json:
+        print(json.dumps(modules, indent=2, ensure_ascii=False))
+    else:
+        for module in modules:
+            print(f"{module['id']}: {module['title']}\n  {module['description']}")
+    return 0

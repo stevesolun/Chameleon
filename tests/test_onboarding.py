@@ -122,15 +122,15 @@ def test_doctor_reports_credential_presence_without_reading_values_into_environm
     source = _questions(tmp_path / "pilot.csv")
     base = tmp_path / "projects"
     assert _init(source, base) == 0
-    (base / "Pilot" / ".env").write_text("MISTRAL_API_KEY=file-test-secret\n", encoding="utf-8")
+    (base / "Pilot" / ".env").write_text("OPENAI_API_KEY=file-test-secret\n", encoding="utf-8")
     capsys.readouterr()
 
     assert main(["doctor", "--projects-dir", str(base), "--project", "Pilot"]) == 0
     output = capsys.readouterr().out
-    assert "MISTRAL_API_KEY set" in output
-    assert "OPENAI_API_KEY missing" in output
+    assert "OPENAI_API_KEY set" in output
+    assert "MISTRAL_API_KEY" not in output
     assert "file-test-secret" not in output
-    assert "MISTRAL_API_KEY" not in os.environ
+    assert "OPENAI_API_KEY" not in os.environ
 
 
 def test_direct_evaluation_selects_custom_endpoint_and_routes_credentials(tmp_path, monkeypatch, capsys):
@@ -147,15 +147,16 @@ def test_direct_evaluation_selects_custom_endpoint_and_routes_credentials(tmp_pa
     monkeypatch.setenv("LOCAL_MODEL_API_KEY", "local-test-secret")
     calls = []
 
-    def fake_run(project_dir, model, base_url, api_key, progress_callback, provider):
-        calls.append((project_dir, model, base_url, api_key, provider))
+    def fake_run(self, project, model, base_url, api_key, progress_callback, provider, require_review):
+        assert require_review is True
+        calls.append((project.project_dir, model, base_url, api_key, provider))
         report = tmp_path / "REPORT.md"
         score = tmp_path / "score.json"
         score.write_text(json.dumps({"chameleon_score": 82.5}), encoding="utf-8")
         progress_callback(1, 1)
         return {"report": report, "score": score}
 
-    monkeypatch.setattr(direct, "run_direct_project", fake_run)
+    monkeypatch.setattr(BenchmarkKernel, "evaluate", fake_run)
     assert main(evaluation) == 0
     assert main([*evaluation, "--model", "other-model", "--api-key-env", "LOCAL_MODEL_API_KEY"]) == 0
     assert calls == [
@@ -203,14 +204,15 @@ def test_native_provider_settings_and_credential_isolation(tmp_path, monkeypatch
 
     calls = []
 
-    def fake_run(project_dir, model, base_url, api_key, progress_callback, provider):
+    def fake_run(self, project, model, base_url, api_key, progress_callback, provider, require_review):
+        assert require_review is True
         calls.append((provider, model, base_url, api_key))
         report = tmp_path / "REPORT.md"
         score = tmp_path / "score.json"
         score.write_text(json.dumps({"chameleon_score": 90}), encoding="utf-8")
         return {"report": report, "score": score}
 
-    monkeypatch.setattr(direct, "run_direct_project", fake_run)
+    monkeypatch.setattr(BenchmarkKernel, "evaluate", fake_run)
     evaluation = ["evaluate", "-p", "Pilot", "--projects-dir", str(base)]
     assert main(evaluation) == 0
     assert main([*evaluation, "--provider", "gemini", "--model", "gemini-example"]) == 0

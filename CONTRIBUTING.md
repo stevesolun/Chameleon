@@ -22,18 +22,28 @@ chameleon --projects-dir ./scratch-projects demo
 
 | Area | Location |
 | --- | --- |
-| Module registry and text module | [Kernel and text module guide](docs/architecture.md) |
+| Module registry and modality lifecycle | [Kernel and module guide](docs/architecture.md) |
 | Command parsing and project setup | `chameleon/cli/` |
 | Schemas, validation and project files | `chameleon/core/` |
 | Paraphrasing prompts, generation and checks | `chameleon/distortion/` |
 | Batch evaluation and scoring | `chameleon/evaluation/batch_processor.py` |
-| Target provider adapters and Python callable integration | `chameleon/models/providers.py` |
+| Text provider adapters and Python callable integration | `chameleon/models/providers.py` |
+| Multimodal payloads and transport capability checks | `chameleon/models/multimodal.py` |
+| Media imports, transformations and modality lifecycle | `chameleon/media/`, `chameleon/modules/media.py` |
 | Direct request evaluation and grading | `chameleon/evaluation/direct.py` |
 | Question-balanced score, confidence intervals and reports | `chameleon/benchmark.py` |
 | Local review and evaluation interface | `chameleon/ui.py` |
-| Modality extension design | [Modality modules](docs/modalities.md) |
+| Modality inputs, transformations and extension contract | [Modality modules](docs/modalities.md) |
 | Batch analysis pipeline and executive report | `chameleon/analysis/analysis.py` |
 | Regression tests | `tests/` |
+
+## Validate changes to modalities and interfaces
+
+The CLI and dashboard must call the same kernel operations. A new setting needs both a visible dashboard control and a scripted CLI form, plus saved configuration and report provenance. Keep `--json` output free of banners or progress text.
+
+Media tests should create their own small assets and verify unchanged baselines, deterministic transformations, fixed choices/keys, file hashes, invalidated reviews and malformed input failures. Video tests need `ffmpeg` and `ffprobe`; verify temporal metadata as well as file creation. Provider tests should exercise request payloads with mocked SDK responses and must not make paid inference calls. State separately when a live provider run has actually been verified.
+
+A supported transport does not prove that every model on a provider supports it. Reject unsupported input routes explicitly; never silently drop a media file or truncate a table. Score tests should establish that repeated variants are balanced by original question and that incompatible experiment designs cannot be silently pooled.
 
 ## Submit a change
 

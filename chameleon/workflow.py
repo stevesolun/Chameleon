@@ -51,6 +51,7 @@ class WorkflowConfig:
     distortion_provider: Optional[str] = None
     distortion_base_url: Optional[str] = None
     distortion_api_key_env: Optional[str] = None
+    allow_unreviewed: bool = False
     
     @classmethod
     def from_project(cls, project_name: str, projects_dir: str = "Projects") -> "WorkflowConfig":
@@ -260,6 +261,19 @@ class ChameleonWorkflow:
         
         Creates a CSV with all question-miu pairs ready for distortion.
         """
+        if self.config.target_mode == "direct" and (self.config.project_dir / "project_config.yaml").is_file():
+            from chameleon.kernel import BenchmarkKernel
+            kernel = BenchmarkKernel(self.config.project_dir.parent)
+            project = kernel.load_project(self.config.project_name)
+            project = kernel.configure(project, levels=self.config.miu_values, variants=self.config.distortions_per_question)
+            files = sorted(project.original_data_dir.glob("*.csv"))
+            if project.config.modality == "text":
+                originals = load_original_files(files)
+            else:
+                from chameleon.media.assets import load_media_original_files
+                originals = load_media_original_files(files, asset_root=project.project_dir)
+            frame = kernel.validate_input(originals, project.config.modality)
+            return {"status": "validated", "questions": len(frame)}
         complete_csv = self.distorted_data_dir / "distortions_complete.csv"
         preliminary_csv = self.distorted_data_dir / "preliminary_distortions.csv"
         if complete_csv.is_file():
@@ -347,6 +361,14 @@ class ChameleonWorkflow:
         Stage 2: Generate distortions.
         """
         provider = self.config.distortion_provider or self.config.distortion_vendor
+        if self.config.target_mode == "direct" and (self.config.project_dir / "project_config.yaml").is_file():
+            from chameleon.kernel import BenchmarkKernel
+            kernel = BenchmarkKernel(self.config.project_dir.parent)
+            project = kernel.load_project(self.config.project_name)
+            return kernel.generate_variants(
+                project, model=self.config.distortion_model, provider=provider,
+                api_key=self.config.distortion_api_key or None, base_url=self.config.distortion_base_url,
+            )
         if provider != "mistral":
             from chameleon.core.project import Project
             from chameleon.core.schemas import BackendType, Modality, ProjectConfig
@@ -410,6 +432,12 @@ class ChameleonWorkflow:
         """
         Stage 3: Validate distortions and identify failures.
         """
+        if self.config.target_mode == "direct" and (self.config.project_dir / "project_config.yaml").is_file():
+            from chameleon.kernel import BenchmarkKernel
+            kernel = BenchmarkKernel(self.config.project_dir.parent)
+            project = kernel.load_project(self.config.project_name)
+            frame = kernel.validate_variants(project, kernel.load_variants(project))
+            return {"total": len(frame), "valid": len(frame), "invalid": 0, "valid_rate": 1.0}
         csv_path = self._distortion_file()
         df = pd.read_csv(csv_path, encoding="utf-8", keep_default_na=False)
         required = {"question_id", "question_text", "distorted_question", "miu"}
@@ -481,6 +509,7 @@ class ChameleonWorkflow:
                 base_url=self.config.target_base_url,
                 api_key=self.config.target_api_key,
                 provider=self.config.target_provider,
+                require_review=not self.config.allow_unreviewed,
             )
             self._direct_paths = paths
             summary = json.loads(Path(paths["score"]).read_text(encoding="utf-8"))
@@ -491,6 +520,11 @@ class ChameleonWorkflow:
             }
         if self.config.target_mode != "batch":
             raise ValueError("target_model.mode must be 'direct' or 'batch'.")
+        config_path = self.config.project_dir / "project_config.yaml"
+        if config_path.is_file():
+            from chameleon.core.project import Project
+            if Project.load(self.config.project_dir).config.modality != "text":
+                raise ValueError("Media modules require direct evaluation; batch mode supports text only.")
         if self.config.target_base_url or self.config.target_provider != "openai":
             raise ValueError("This provider requires direct mode; set target_model.mode to direct or use chameleon evaluate --mode direct.")
         if not self.config.target_api_key:
@@ -587,6 +621,7 @@ if __name__ == "__main__":
     parser.add_argument("--skip-distortion", action="store_true", help="Skip distortion stage")
     parser.add_argument("--skip-evaluation", action="store_true", help="Skip evaluation stage")
     parser.add_argument("--skip-analysis", action="store_true", help="Skip analysis stage")
+    parser.add_argument("--allow-unreviewed", action="store_true", help="Explicit exploratory direct evaluation; otherwise human review is required")
     
     args = parser.parse_args()
     
@@ -596,6 +631,7 @@ if __name__ == "__main__":
         skip_distortion=args.skip_distortion,
         skip_evaluation=args.skip_evaluation,
         skip_analysis=args.skip_analysis,
+        allow_unreviewed=args.allow_unreviewed,
     )
     
     sys.exit(0 if result.get("status") == "success" else 1)

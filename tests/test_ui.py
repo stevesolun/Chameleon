@@ -123,3 +123,85 @@ def test_browser_provider_switch_clears_connection_key_and_consent(tmp_path, que
     assert app.text_input(key="target_key_example_anthropic_None").value == ""
     assert app.text_input(key="target_model_example_anthropic").value == ""
     assert not app.checkbox(key="evaluation_consent_example_anthropic_None_").value
+
+
+def test_browser_mu_settings_are_visible_and_shared_with_kernel(tmp_path, questions, monkeypatch):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+    from chameleon.kernel import BenchmarkKernel
+    import chameleon.ui
+
+    create_benchmark_project(questions, "settings", "test-model", tmp_path, [0.0, 1.0], 1)
+    monkeypatch.setattr(sys, "argv", ["ui.py", "--projects-dir", str(tmp_path)])
+    app = AppTest.from_file(str(Path(chameleon.ui.__file__))).run(timeout=30)
+    assert app.radio(key="new_mu_preset").options[-1] == "Custom μ grid"
+    app.selectbox(key="active_project").select("settings").run(timeout=30)
+    assert not app.exception
+    assert app.text_input(key="settings_settings_mu").value == "0, 1"
+    app.text_input(key="settings_settings_mu").set_value("0,0.25,0.5,1")
+    app.text_input(key="settings_settings_target_model_openai").set_value("updated-model")
+    app.button(key="save_settings").click().run(timeout=30)
+    assert not app.exception
+    kernel = BenchmarkKernel(tmp_path)
+    saved = kernel.get_settings(kernel.load_project("settings"))
+    assert saved["levels"] == [0, .25, .5, 1]
+    assert saved["target"]["model"] == "updated-model"
+    assert app.text_input(key="target_model_settings_openai").value == "updated-model"
+
+
+def test_browser_settings_switch_to_local_does_not_reuse_cloud_key_variable(tmp_path, questions, monkeypatch):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+    from chameleon.kernel import BenchmarkKernel
+    import chameleon.ui
+
+    create_benchmark_project(questions, "settings", "test-model", tmp_path, [0.0, 1.0], 1)
+    monkeypatch.setattr(sys, "argv", ["ui.py", "--projects-dir", str(tmp_path)])
+    app = AppTest.from_file(str(Path(chameleon.ui.__file__))).run(timeout=30)
+    app.selectbox(key="active_project").select("settings").run(timeout=30)
+    app.selectbox(key="settings_settings_target_provider").select("openai-compatible").run(timeout=30)
+    assert not app.exception
+    assert app.text_input(key="settings_settings_target_env_openai-compatible_http://localhost:1234/v1").value == ""
+    app.text_input(key="settings_settings_target_model_openai-compatible").set_value("local-model")
+    app.button(key="save_settings").click().run(timeout=30)
+    assert not app.exception
+    kernel = BenchmarkKernel(tmp_path)
+    saved = kernel.get_settings(kernel.load_project("settings"))
+    assert saved["target"]["api_key_env"] is None
+
+
+def test_browser_image_review_uses_real_transforms_and_bound_decision(tmp_path, monkeypatch):
+    pytest.importorskip("streamlit")
+    from PIL import Image
+    from streamlit.testing.v1 import AppTest
+    from chameleon.kernel import BenchmarkKernel
+    import chameleon.ui
+
+    asset = tmp_path / "cats.png"
+    Image.new("RGB", (24, 24), (120, 60, 20)).save(asset)
+    frame = pd.DataFrame([{
+        "question_id": "image-1", "question": "How many cats appear?",
+        "answer_options": '{"A":"One","B":"Two"}', "correct_answer": "B",
+        "asset_path": str(asset), "invariants": "Preserve the number of cats.",
+    }])
+    project = create_benchmark_project(frame, "images", "vision-model", tmp_path, [0.0, 1.0], 1,
+        modality="image", experiment={"axis": "media", "transform": "brightness", "seed": 42,
+                                       "parameters": {"max_change": .2}})
+    kernel = BenchmarkKernel(tmp_path)
+    kernel.generate_variants(project)
+    monkeypatch.setattr(sys, "argv", ["ui.py", "--projects-dir", str(tmp_path)])
+    app = AppTest.from_file(str(Path(chameleon.ui.__file__))).run(timeout=30)
+    app.selectbox(key="active_project").select("images").run(timeout=30)
+    assert not app.exception
+    assert any("Asset-only distortion runs locally" in message.value for message in app.info)
+    row = kernel.load_variants(project).query("miu > 0").iloc[0]
+    app.selectbox(key="variant_images_image-1").select(1).run(timeout=30)
+    app.text_input(key="reviewer_images").set_value("Human reviewer")
+    app.text_area(key="review_reason_images_image-1").set_value("Checked both images; object count is unchanged.")
+    next(button for button in app.button if button.label == "Approve this variant").click().run(timeout=30)
+    assert not app.exception
+    reviewed = kernel.load_variants(project)
+    decision = reviewed.loc[reviewed.distortion_id.eq(row.distortion_id)].iloc[0]
+    assert decision.semantic_review == "approved"
+    assert decision.reviewer == "Human reviewer"
+    assert len(decision.review_fingerprint) == 64

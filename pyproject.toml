@@ -59,7 +59,8 @@ providers = [
 # Local browser UI and direct hosted/local endpoint evaluation
 ui = [
     "streamlit>=1.32.0",
-    "openai>=1.0.0",
+    "openai>=1.66,<3",
+    "Pillow>=10",
 ]
 
 # Core analysis with visualizations
@@ -72,7 +73,7 @@ analysis = [
 
 # OpenAI backend
 openai = [
-    "openai>=1.0.0",
+    "openai>=1.66,<3",
     "httpx>=0.25.0",
 ]
 
@@ -109,8 +110,12 @@ distortion = [
 ]
 
 # All features
+media = [
+    "Pillow>=10",
+]
+
 all = [
-    "chameleon-eval[analysis,openai,mistral,anthropic]",
+    "chameleon-eval[analysis,openai,mistral,anthropic,media]",
 ]
 
 # Development dependencies

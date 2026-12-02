@@ -1,5 +1,6 @@
 """Offline setup commands for the standard Chameleon workflow."""
 
+import json
 import os
 import re
 import shlex
@@ -159,9 +160,10 @@ def cmd_init_noninteractive(args):
             raise ValidationError(f"Provide {', '.join(missing)} with --yes. See chameleon init --help.")
         name = validate_project_name(args.name)
         model = validate_model_name(args.model)
-        if args.modality not in (None, Modality.TEXT.value):
-            raise ValidationError("Scripted setup supports --modality text for multiple-choice data.")
+        modality = args.modality or Modality.TEXT.value
         mode = args.evaluation_mode or "direct"
+        if mode == "batch" and modality != "text":
+            raise ValidationError("Media modalities require --evaluation-mode direct. The legacy Batch path supports text only.")
         if args.backend not in (None, BackendType.OPENAI.value):
             raise ValidationError("Use --provider to select the model provider in scripted setup.")
         if mode == "batch" and (args.base_url is not None or args.provider not in (None, "openai") or args.api_key_env is not None):
@@ -189,34 +191,74 @@ def cmd_init_noninteractive(args):
         project_path = projects_dir / name
         if project_path.exists():
             raise FileExistsError(f"Project already exists at {project_path}. Choose another --name.")
-        data = load_original_files(args.data)
+        if modality == "text":
+            data = load_original_files(args.data)
+        else:
+            from chameleon.media.assets import load_media_original_files
+            data = load_media_original_files(args.data)
         if mode == "direct":
+            from chameleon.kernel import BenchmarkKernel
+            from chameleon.models.providers import PROVIDER_SPECS
             _validate_direct_answers(data)
-        distortion_engine = DistortionEngineConfig(api_key_env_var="MISTRAL_API_KEY")
-        project = Project.create(
-            name=name,
-            modality=Modality.TEXT,
-            model_name=model,
-            backend_type=backend_type,
-            base_dir=projects_dir,
-            description=args.description,
-            distortion_levels=levels,
-            distortions_per_question=variants,
-            distortion_engine=distortion_engine,
-        )
-        try:
-            engine = distortion_engine.model_dump(
-                mode="json", include={"engine_type", "vendor", "model_name", "api_key_env_var"}
+            parameters = getattr(args, "parameters", None)
+            if parameters is not None:
+                try:
+                    parameters = json.loads(parameters)
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError("--parameters must be a JSON object.") from exc
+                if not isinstance(parameters, dict):
+                    raise ValidationError("--parameters must be a JSON object.")
+            experiment = {key: value for key, value in {
+                "axis": getattr(args, "axis", None), "transform": getattr(args, "transform", None),
+                "seed": getattr(args, "seed", None), "parameters": parameters,
+            }.items() if value is not None}
+            kernel = BenchmarkKernel(projects_dir)
+            project = kernel.create_project(
+                data, name, model, levels, variants, modality=modality,
+                provider=provider, base_url=base_url, experiment=experiment,
             )
-            write_user_config(
-                project, provider, engine, base_url=base_url, mode=mode,
-                provider=provider, api_key_env=args.api_key_env,
+            try:
+                target = {"provider": provider, "model": model, "base_url": base_url,
+                          "api_key_env": args.api_key_env or PROVIDER_SPECS[provider]["api_key_env"]}
+                generator = dict(target)
+                for field in ("provider", "model", "base_url", "api_key_env"):
+                    value = getattr(args, "generator_" + field, None)
+                    if value is not None:
+                        generator[field] = value
+                if getattr(args, "generator_base_url", None) not in (None, base_url):
+                    generator["api_key_env"] = getattr(args, "generator_api_key_env", None)
+                if getattr(args, "generator_provider", None) not in (None, provider):
+                    generator["base_url"] = getattr(args, "generator_base_url", None)
+                    generator["api_key_env"] = getattr(args, "generator_api_key_env", None)
+                    if getattr(args, "generator_model", None) is None:
+                        raise ValidationError("Supply --generator-model when choosing a different generator provider.")
+                kernel.configure(project, target=target, generator=generator)
+                if args.description:
+                    project.config.description = args.description
+                    project._save_config()
+                project = kernel.load_project(name)
+            except (Exception, KeyboardInterrupt):
+                rmtree(project.project_dir)
+                raise
+        else:
+            distortion_engine = DistortionEngineConfig(api_key_env_var="MISTRAL_API_KEY")
+            project = Project.create(
+                name=name, modality=Modality.TEXT, model_name=model,
+                backend_type=backend_type, base_dir=projects_dir, description=args.description,
+                distortion_levels=levels, distortions_per_question=variants,
+                distortion_engine=distortion_engine,
             )
-            data.to_csv(project.original_data_dir / "questions.csv", index=False, encoding="utf-8")
-        except (Exception, KeyboardInterrupt):
-            rmtree(project.project_dir)
-            raise
-    except (OSError, ValueError, ValidationError) as error:
+            try:
+                engine = distortion_engine.model_dump(
+                    mode="json", include={"engine_type", "vendor", "model_name", "api_key_env_var"}
+                )
+                write_user_config(project, provider, engine, base_url=base_url, mode=mode,
+                                  provider=provider, api_key_env=args.api_key_env)
+                data.to_csv(project.original_data_dir / "questions.csv", index=False, encoding="utf-8")
+            except (Exception, KeyboardInterrupt):
+                rmtree(project.project_dir)
+                raise
+    except (OSError, ValueError, TypeError, NotImplementedError, ValidationError) as error:
         print(f"Could not create project. {error}", file=sys.stderr)
         return 1
 
@@ -234,7 +276,9 @@ def cmd_init_noninteractive(args):
     print(f"  {project_command('evaluate', name, projects_dir)}")
     if mode == "batch":
         print(f"  {project_command('analyze', name, projects_dir)}")
-    print("Review the paraphrases in the interface before evaluating the model.")
+    print(f"  {project_command('settings', name, projects_dir)}")
+    print(f"  {project_command('review', name, projects_dir)}")
+    print("Review variants in the terminal or interface before evaluating the model.")
     return 0
 
 
@@ -256,21 +300,37 @@ def _project_input_files(project_path: Path) -> list[Path]:
 
 
 def cmd_validate(args):
-    """Check original inputs with the same loader used to create projects."""
+    """Check original inputs through the registered modality module."""
     from chameleon.core.datasets import load_original_files
-
+    from chameleon.kernel import BenchmarkKernel
     try:
         files = args.data
+        modality = getattr(args, "modality", None) or "text"
+        asset_root = None
         if args.project is not None:
             project_name = validate_project_name(args.project)
-            project_path = Path(args.projects_dir).expanduser() / project_name
-            files = _project_input_files(project_path)
-        data = load_original_files(files)
-    except (OSError, ValueError, ValidationError) as error:
+            kernel = BenchmarkKernel(args.projects_dir)
+            project = kernel.load_project(project_name)
+            files = _project_input_files(project.project_dir)
+            modality = getattr(project.config.modality, "value", project.config.modality)
+            asset_root = project.project_dir
+        else:
+            kernel = BenchmarkKernel(args.projects_dir)
+        if modality == "text":
+            data = load_original_files(files)
+            # Legacy text imports may have multiple answer labels for Batch.
+        else:
+            from chameleon.media.assets import load_media_original_files
+            data = load_media_original_files(files, asset_root=asset_root)
+            if asset_root is not None:
+                from chameleon.media.assets import project_asset
+                for _, row in data.iterrows():
+                    project_asset(project, row.asset_path, row.get("asset_sha256"))
+            data = kernel.validate_input(data, modality=modality)
+    except (OSError, ValueError, TypeError, NotImplementedError, ValidationError) as error:
         print(f"Input validation failed. {error}", file=sys.stderr)
         return 1
-
-    print(f"Valid input structure for {len(data):,} questions across {len(files):,} file(s).")
+    print(f"Valid {modality} input structure for {len(data):,} questions across {len(files):,} file(s).")
     return 0
 
 
@@ -317,7 +377,21 @@ def cmd_doctor(args):
                 if not isinstance(engine, dict):
                     raise ValueError(f"The distortion.engine section in {user_config_path} must contain a YAML mapping.")
                 generator, _, generator_key = generator_target_settings(engine)
-            data = load_original_files(files)
+            modality = getattr(project.config.modality, "value", project.config.modality)
+            if modality == "text":
+                data = load_original_files(files)
+            else:
+                from chameleon.media.assets import load_media_original_files
+                from chameleon.kernel import BenchmarkKernel
+                data = load_media_original_files(files, asset_root=project.project_dir)
+                from chameleon.media.assets import project_asset
+                for _, row in data.iterrows():
+                    project_asset(project, row.asset_path, row.get("asset_sha256"))
+                data = BenchmarkKernel(projects_dir).validate_input(data, modality=modality)
+                print(f"Modality: {modality}")
+                if modality == "video":
+                    from shutil import which
+                    print("FFmpeg: " + ("available" if which("ffmpeg") else "missing; required for video transforms"))
             if target.get("mode") == "direct":
                 _validate_direct_answers(data)
                 provider, _, target_key = direct_target_settings(target)

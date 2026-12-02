@@ -107,12 +107,11 @@ class TestModalityContracts(unittest.TestCase):
             validate_variant_structure(original, variant)
 
 
-    def test_only_text_is_advertised_as_executable(self):
-        assert available_modalities() == (BenchmarkModality.TEXT,)
-        require_available_modality(BenchmarkModality.TEXT)
-        for modality in (BenchmarkModality.IMAGE, BenchmarkModality.AUDIO, BenchmarkModality.VIDEO, BenchmarkModality.TIME_SERIES, BenchmarkModality.SENSOR):
-            with self.assertRaisesRegex(NotImplementedError, "planned"):
-                require_available_modality(modality)
+    def test_executable_modalities_match_shared_kernel_registry(self):
+        from chameleon.kernel import BenchmarkKernel
+        assert {item.value for item in available_modalities()} == {item["id"] for item in BenchmarkKernel().list_modules()}
+        for modality in BenchmarkModality:
+            require_available_modality(modality)
 
 
     def test_nested_input_containers_are_immutable(self):

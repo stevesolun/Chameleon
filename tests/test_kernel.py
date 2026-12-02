@@ -68,10 +68,12 @@ class TestKernel(unittest.TestCase):
         return self.kernel.create_project(questions(), "example", "mock-model", [0, 1], 1, **kwargs)
 
     def test_registry_lists_only_executable_builtin_and_rejects_missing_module(self):
-        self.assertEqual([row["id"] for row in self.kernel.list_modules()], ["text"])
+        self.assertEqual([row["id"] for row in self.kernel.list_modules()], ["audio", "image", "sensor", "text", "time_series", "video"])
         for modality in ["image", "audio", "video", "time_series", "sensor"]:
-            with self.subTest(modality=modality), self.assertRaisesRegex(NotImplementedError, "No executable module"):
+            with self.subTest(modality=modality), self.assertRaises(ValueError):
                 self.kernel.validate_input(questions(), modality=modality)
+        with self.assertRaisesRegex(NotImplementedError, "No executable module"):
+            self.kernel.validate_input(questions(), modality="unregistered")
         with self.assertRaisesRegex(ValueError, "already registered"):
             self.kernel.register_module(TextModule())
         with self.assertRaisesRegex(TypeError, "validate_input"):
@@ -116,11 +118,12 @@ class TestKernel(unittest.TestCase):
             return evaluate_dataframe(frame, kwargs["model"], answer_fn=lambda q, o: "B")
 
         with patch("chameleon.evaluation.direct.evaluate_dataframe", side_effect=offline) as evaluator:
-            self.kernel.evaluate(project, variants())
+            reviewed = self.kernel.review_variants(project, variants(), reviewer="Tester", reason="Same arithmetic question")
+            self.kernel.evaluate(project, reviewed)
             self.assertEqual(evaluator.call_args.kwargs["provider"], "openai-compatible")
             self.assertEqual(evaluator.call_args.kwargs["base_url"], "http://localhost:8000/v1")
             self.assertEqual(evaluator.call_args.kwargs["model"], "updated-model")
-            self.kernel.evaluate(project, variants(), provider="openai")
+            self.kernel.evaluate(project, reviewed, provider="openai")
             self.assertEqual(evaluator.call_args.kwargs["provider"], "openai")
             self.assertIsNone(evaluator.call_args.kwargs["base_url"])
 
@@ -148,8 +151,9 @@ class TestKernel(unittest.TestCase):
             seen.append((question, choices))
             return "B"
 
-        first = self.kernel.evaluate(project, variants(), answer_fn=answer, api_key="never-persist-me")
-        second = self.kernel.evaluate(project, variants(), answer_fn=answer)
+        reviewed = self.kernel.review_variants(project, variants(), reviewer="Tester", reason="Same arithmetic question")
+        first = self.kernel.evaluate(project, reviewed, answer_fn=answer, api_key="never-persist-me")
+        second = self.kernel.evaluate(project, reviewed, answer_fn=answer)
         self.assertNotEqual(first["report"], second["report"])
         self.assertEqual(len(seen), 4)
         self.assertEqual(json.loads(first["score"].read_text())["chameleon_score"], 100.0)
@@ -162,7 +166,7 @@ class TestKernel(unittest.TestCase):
         project = self.project()
         with patch("chameleon.distortion.runner.DistortionRunner") as runner:
             runner.return_value.run.return_value = {"status": "incomplete", "incomplete": 1}
-            result = self.kernel.generate_variants(project, model="generator", api_key="ephemeral-key")
+            result = self.kernel.generate_variants(project, model="generator", provider="mistral", api_key="ephemeral-key")
             self.assertEqual(result["status"], "incomplete")
             self.assertEqual(runner.call_args.args[0].api_key, "ephemeral-key")
             runner.return_value.run.assert_called_once_with(display_progress=False)

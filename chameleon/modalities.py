@@ -1,4 +1,4 @@
-"""Contracts for future modality modules. Only the text pipeline runs today.
+"""Immutable contracts shared by executable modality modules.
 
 These immutable records describe paired experiments; they neither transform media
 nor establish semantic equivalence. A task-aware validator must approve each
@@ -205,11 +205,11 @@ class TargetAdapter(Protocol):
 
 def available_modalities() -> Tuple[BenchmarkModality, ...]:
     """Executable built-in pipelines, not merely schema-supported values."""
-    return (BenchmarkModality.TEXT,)
+    return tuple(BenchmarkModality)
 
 
 def require_available_modality(modality: BenchmarkModality) -> None:
     if BenchmarkModality(modality) not in available_modalities():
         raise NotImplementedError(
-            f"The {BenchmarkModality(modality).value} module is planned; only text evaluation runs today."
+            f"The {BenchmarkModality(modality).value} module is not registered."
         )

@@ -16,6 +16,139 @@ import pandas as pd
 from chameleon.evaluation.direct import validate_benchmark_data
 
 SCORE_VERSION = "chameleon-balanced-v1"
+DESIGN_VERSION = "chameleon-experiment-v1"
+MEDIA_COLUMNS = [
+    "asset_path", "asset_sha256", "original_asset_path", "original_asset_sha256",
+    "invariants", "transform", "provenance_json", "generator_provider", "generator_model",
+]
+
+
+def _safe_settings(settings):
+    """Keep experiment design, never credentials or arbitrary runtime config."""
+    if not isinstance(settings, dict):
+        raise ValueError("Experiment settings must be a JSON object.")
+    allowed = {"axis", "transform", "seed", "parameters", "miu_values", "mu_values", "levels",
+               "distortions_per_question", "variants", "modality"}
+
+    def clean(value):
+        if isinstance(value, dict):
+            return {
+                str(key): clean(item) for key, item in value.items()
+                if not any(token in str(key).lower() for token in ("secret", "password", "token", "api_key", "credential", "authorization"))
+            }
+        if isinstance(value, (tuple, list)):
+            return [clean(item) for item in value]
+        return value
+
+    filtered = {key: clean(value) for key, value in settings.items() if key in allowed}
+    if "transport" in settings:
+        from chameleon.models.multimodal import normalize_transport_settings
+        transport = settings["transport"]
+        if not isinstance(transport, dict):
+            raise ValueError("Transport settings must be a JSON object.")
+        accepted_transport = {"max_asset_bytes", "max_table_chars", "video_fps", "units"}
+        filtered["transport"] = normalize_transport_settings({
+            key: value for key, value in transport.items() if key in accepted_transport
+        })
+    # Reject NaN, arbitrary Python objects and other nonportable values.
+    return json.loads(json.dumps(filtered, ensure_ascii=False, sort_keys=True, allow_nan=False))
+
+
+def _design_rows(data):
+    """Normalize report coordinates and reject pooling incompatible experiments."""
+    result = data.copy()
+    if "modality" not in result:
+        result["modality"] = result.get("benchmark_module", "text")
+    if result["modality"].isna().any() or result["modality"].nunique() != 1:
+        raise ValueError("Summarize one modality per run; do not pool different modality benchmarks.")
+    modality = str(result["modality"].iloc[0])
+    if modality not in {"text", "image", "audio", "video", "time_series", "sensor"}:
+        raise ValueError("Unknown benchmark modality: " + modality)
+    if "benchmark_module" in result and not result["benchmark_module"].eq(modality).all():
+        raise ValueError("benchmark_module and modality must agree.")
+    if "question_mu" not in result:
+        result["question_mu"] = result["miu"]
+    if "media_mu" not in result:
+        result["media_mu"] = 0.0
+    for column in ("question_mu", "media_mu"):
+        result[column] = pd.to_numeric(result[column], errors="coerce")
+        if not (np.isfinite(result[column]) & result[column].between(0, 1)).all():
+            raise ValueError(f"Every {column} must be finite and in [0, 1].")
+    expected_axis = np.select(
+        [result.question_mu.gt(0) & result.media_mu.gt(0), result.question_mu.gt(0), result.media_mu.gt(0)],
+        ["joint", "question", "media"], default="baseline",
+    )
+    if "axis" not in result:
+        result["axis"] = expected_axis
+    if not result["axis"].eq(expected_axis).all():
+        raise ValueError("The perturbation axis must match question_mu and media_mu.")
+    if not result["miu"].eq(result[["question_mu", "media_mu"]].max(axis=1)).all():
+        raise ValueError("miu must equal the common sweep strength max(question_mu, media_mu).")
+    variants = result[result.miu.ne(0)]
+    if variants["axis"].nunique() != 1:
+        raise ValueError("Summarize one perturbation axis per run; compare question, media, and joint runs separately.")
+    if modality == "text" and variants["axis"].iloc[0] != "question":
+        raise ValueError("Text benchmarks use question perturbations only.")
+    # These runs implement a common μ sweep, not an unlabeled factorial design.
+    joint = result[result.axis.eq("joint")]
+    if not joint.question_mu.eq(joint.media_mu).all():
+        raise ValueError("Joint runs require equal question_mu and media_mu at each sweep level.")
+    settings = result.attrs.get("experiment_settings")
+    if settings is not None:
+        encoded = json.dumps(_safe_settings(settings), sort_keys=True, ensure_ascii=False, allow_nan=False)
+        if "experiment_settings_json" in result and not result["experiment_settings_json"].eq(encoded).all():
+            raise ValueError("Stored experiment settings disagree with this run's settings.")
+        result["experiment_settings_json"] = encoded
+    if "experiment_settings_json" in result:
+        canonical = []
+        for value in result["experiment_settings_json"]:
+            try:
+                canonical.append(json.dumps(_safe_settings(json.loads(value)), sort_keys=True, ensure_ascii=False, allow_nan=False))
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise ValueError("experiment_settings_json must contain a JSON object.") from exc
+        if len(set(canonical)) != 1:
+            raise ValueError("Summarize one experiment configuration per run.")
+        result["experiment_settings_json"] = canonical
+    return result
+
+
+def _experimental_design(data):
+    variants = data[data.miu.ne(0)]
+    design = {
+        "version": DESIGN_VERSION,
+        "modality": str(data.modality.iloc[0]),
+        "axis": str(variants.axis.iloc[0]),
+        "question_mu_levels": sorted(float(value) for value in data.question_mu.unique()),
+        "media_mu_levels": sorted(float(value) for value in data.media_mu.unique()),
+        "transforms": sorted(str(value) for value in variants.get("transform", pd.Series(dtype=str)).dropna().unique() if str(value).strip()),
+        "coordinate_policy": "one common μ sweep; joint question_mu equals media_mu",
+    }
+    if "experiment_settings_json" in data:
+        design["settings"] = json.loads(data.experiment_settings_json.iloc[0])
+    if "generator_provider" in variants or "generator_model" in variants:
+        generators = set()
+        for _, row in variants.iterrows():
+            provider, model = row.get("generator_provider", ""), row.get("generator_model", "")
+            provider = "not recorded" if pd.isna(provider) or not str(provider).strip() else str(provider)
+            model = "not recorded" if pd.isna(model) or not str(model).strip() else str(model)
+            generators.add((provider, model))
+        design["observed_generators"] = [{"provider": provider, "model": model} for provider, model in sorted(generators)]
+    return design
+
+
+def _condition_summary(data):
+    records = []
+    for (axis, question_mu, media_mu, miu), rows in data.groupby(["axis", "question_mu", "media_mu", "miu"], sort=True):
+        completed = int(rows.is_correct.notna().sum())
+        accuracy = None
+        if completed == len(rows) and not rows.semantic_review.eq("rejected").any():
+            accuracy = float(rows.assign(_correct=rows.is_correct.astype(float)).groupby("question_id")._correct.mean().mean())
+        records.append({
+            "axis": str(axis), "question_mu": float(question_mu), "media_mu": float(media_mu),
+            "miu": float(miu), "accuracy": accuracy, "question_count": int(rows.question_id.nunique()),
+            "completed": completed, "expected": len(rows),
+        })
+    return sorted(records, key=lambda item: (item["miu"], item["axis"]))
 
 
 def _correctness(value):
@@ -40,7 +173,7 @@ def _correctness(value):
 
 
 def _results(df):
-    data = validate_benchmark_data(df)
+    data = _design_rows(validate_benchmark_data(df))
     if "target_model_name" not in data or data["target_model_name"].nunique(dropna=False) != 1:
         raise ValueError("Summarize one named model per run.")
     model = data["target_model_name"].iloc[0]
@@ -92,7 +225,9 @@ def _failure_rows(data):
             kind = "correct_at_baseline_wrong_after_rewrite"
         else:
             kind = "wrong_at_baseline_and_rewrite"
-        records.append({
+        if row["modality"] != "text":
+            kind = kind.replace("rewrite", "perturbation")
+        record = {
             "question_id": row["question_id"],
             "subject": row["subject"],
             "miu": float(row["miu"]),
@@ -107,13 +242,20 @@ def _failure_rows(data):
             "raw_model_answer": row["raw_model_answer"],
             "evaluation_error": row["evaluation_error"],
             "semantic_review": row["semantic_review"],
-        })
+            "modality": row["modality"], "axis": row["axis"],
+            "question_mu": float(row["question_mu"]), "media_mu": float(row["media_mu"]),
+        }
+        for column in MEDIA_COLUMNS:
+            if column in data:
+                record[column] = row[column]
+        records.append(record)
     columns = [
         "question_id", "subject", "miu", "distortion_id", "failure_type",
         "original_question", "distorted_question", "options_json", "correct_answer",
         "baseline_model_answer", "model_answer", "raw_model_answer", "evaluation_error",
-        "semantic_review",
+        "semantic_review", "modality", "axis", "question_mu", "media_mu",
     ]
+    columns += [column for column in MEDIA_COLUMNS if column in data]
     return pd.DataFrame.from_records(records, columns=columns)
 
 
@@ -139,22 +281,42 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
         "question_id", "question_text", "options_json", "answer",
         "distorted_question", "distortion_id", "miu",
     ]
+    # Paths are intentionally excluded: a copied, byte-identical dataset remains
+    # comparable. Content hashes and exact transformation provenance are included.
+    if data.modality.iloc[0] != "text":
+        fingerprint_columns += [
+            column for column in ["modality", "axis", "question_mu", "media_mu", "asset_sha256",
+                                  "original_asset_sha256", "invariants", "transform", "provenance_json"]
+            if column in data
+        ]
+    fingerprint_columns += [column for column in ("generator_provider", "generator_model") if column in data]
     fingerprint = data[fingerprint_columns].sort_values(
         ["question_id", "miu", "distortion_id"]
     ).to_json(orient="records", force_ascii=False, double_precision=15)
+    design = _experimental_design(data)
+    dataset_sha256 = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+    experiment_payload = json.dumps(
+        {"dataset_sha256": dataset_sha256, "design": design},
+        sort_keys=True, ensure_ascii=False, allow_nan=False,
+    )
     warnings = [
-        "The score measures correctness under the supplied wording changes, not proof of understanding.",
-        "Compare runs only with the same questions, rewrites, μ grid, scoring version, prompt, and generation settings.",
-        "μ is requested distortion intensity, not a calibrated linguistic distance.",
+        "The score measures correctness under the supplied perturbations, not proof of understanding.",
+        "Compare runs only with matching dataset and experiment fingerprints, scoring version, prompt, and model generation settings.",
+        "μ is requested distortion intensity within this transform configuration; equal μ does not mean equal difficulty across modalities or transforms.",
     ]
+    if design["modality"] != "text":
+        warnings += [
+            "Media transformations may alter answer-relevant evidence. Human task-aware review is required; structural validation does not prove semantic equivalence.",
+            "A report preserves asset hashes and provenance but does not re-open or re-validate the local media files.",
+        ]
     if approved != len(variants):
-        warnings.append("Some paraphrases lack human semantic approval; treat the score as provisional.")
+        warnings.append("Some variants lack human semantic approval; treat the score as provisional.")
     if len(data["question_id"].unique()) < 30:
         warnings.append("This is a small question sample; confidence intervals may be unstable or degenerate.")
     if completed != count:
         warnings.append("No headline score: failed or missing target requests leave incomplete coverage.")
     if rejected:
-        warnings.append("No headline score: rejected paraphrases remain in the run.")
+        warnings.append("No headline score: rejected variants remain in the run.")
     demo_dataset = "data_source" in data and data["data_source"].astype(str).eq("synthetic_demo").any()
     synthetic = demo_dataset and (
         "response_source" not in data or data["response_source"].ne("target_evaluation").any()
@@ -167,7 +329,9 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
     summary = {
         "score_version": SCORE_VERSION,
         "model": str(data["target_model_name"].iloc[0]),
-        "dataset_sha256": hashlib.sha256(fingerprint.encode("utf-8")).hexdigest(),
+        "dataset_sha256": dataset_sha256,
+        "experiment_sha256": hashlib.sha256(experiment_payload.encode("utf-8")).hexdigest(),
+        "experimental_design": design,
         "synthetic_demo": bool(synthetic),
         "demo_dataset": bool(demo_dataset),
         "question_count": int(data["question_id"].nunique()),
@@ -189,6 +353,7 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
         "answer_retention_on_baseline_correct": None,
         "answer_agreement_with_baseline": None,
         "accuracy_by_miu": [],
+        "accuracy_by_condition": _condition_summary(data),
         "score_by_subject": [],
         "failure_counts": {str(key): int(value) for key, value in failures["failure_type"].value_counts().items()},
         "warnings": warnings,
@@ -259,11 +424,14 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
     metadata = df.attrs.get("run_metadata", {})
     summary["run_metadata"] = {
         key: metadata[key]
-        for key in ["model", "provider", "adapter", "routed_model", "prompt_version", "max_retries", "generation_settings"]
+        for key in ["model", "provider", "adapter", "routed_model", "prompt_version", "max_retries", "generation_settings",
+                    "endpoint", "modality", "input_representation", "transport", "video_sampling", "video_fps",
+                    "max_asset_bytes", "max_table_chars"]
         if key in metadata
     }
     # Column-level provenance survives exporting/reloading the results CSV.
-    for key in ["prompt_version", "adapter", "target_provider", "routed_model", "benchmark_module", "generation_settings", "evaluated_at"]:
+    for key in ["prompt_version", "adapter", "target_provider", "routed_model", "benchmark_module", "generation_settings", "evaluated_at",
+                "input_representation", "transport", "video_sampling", "video_fps", "max_asset_bytes", "max_table_chars"]:
         if key in data and data[key].nunique(dropna=False) == 1:
             metadata_key = "provider" if key == "target_provider" else key
             summary["run_metadata"][metadata_key] = str(data[key].iloc[0])
@@ -276,14 +444,37 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         f"**Chameleon Score: {label}**", "",
         f"Model: {_md(summary['model'])}  ",
         f"Provider: {_md(summary['run_metadata'].get('provider', 'not recorded'))}  ",
+        f"Modality: {_md(summary['experimental_design']['modality'])}. Perturbation axis: {_md(summary['experimental_design']['axis'])}.  ",
         f"Scoring version: `{SCORE_VERSION}`  ",
-        f"Dataset fingerprint: `{summary['dataset_sha256']}`", "",
+        f"Dataset fingerprint: `{summary['dataset_sha256']}`  ",
+        f"Experiment fingerprint: `{summary['experiment_sha256']}`", "",
         f"Coverage: {summary['coverage']['completed']} / {summary['coverage']['expected']} requests.",
         f"Original questions: {summary['question_count']}. μ levels: {', '.join(map(str, summary['miu_levels']))}.",
-        f"Human-approved paraphrases: {summary['semantic_review']['approved']} / {summary['semantic_review']['expected']}.", "",
+        f"Human-approved variants: {summary['semantic_review']['approved']} / {summary['semantic_review']['expected']}.", "",
     ]
     if summary["synthetic_demo"]:
         lines[2:2] = ["**SYNTHETIC DEMO. Fixture answers, not a real model benchmark.**", ""]
+    lines += ["## Experiment settings", "",
+        f"Question μ levels: {_md(summary['experimental_design']['question_mu_levels'])}.",
+        f"Media μ levels: {_md(summary['experimental_design']['media_mu_levels'])}.",
+        f"Transforms: {_md(', '.join(summary['experimental_design']['transforms']) or 'question wording')}.",
+        "Joint runs apply the same requested μ to question and media. The score is conditional on this design.",
+        "",
+    ]
+    for name, value in summary["experimental_design"].get("settings", {}).items():
+        lines.append(f"- {_md(name)}: {_md(json.dumps(value, ensure_ascii=False, sort_keys=True))}")
+    for generator in summary["experimental_design"].get("observed_generators", []):
+        lines.append(f"- Observed generator: {_md(generator['provider'])} / {_md(generator['model'])}")
+    for name in ["input_representation", "transport", "video_sampling", "video_fps", "max_asset_bytes", "max_table_chars"]:
+        if name in summary["run_metadata"]:
+            lines.append(f"- {_md(name)}: {_md(summary['run_metadata'][name])}")
+    lines += ["", "## Coverage and accuracy by condition", "",
+              "| Axis | Question μ | Media μ | Accuracy | Completed / expected | Questions |",
+              "|---|---:|---:|---:|---:|---:|"]
+    for item in summary["accuracy_by_condition"]:
+        accuracy = "withheld" if item["accuracy"] is None else f"{item['accuracy']:.1%}"
+        lines.append(f"| {_md(item['axis'])} | {item['question_mu']:g} | {item['media_mu']:g} | {accuracy} | {item['completed']} / {item['expected']} | {item['question_count']} |")
+    lines += [""]
     if score is not None:
         low, high = summary["confidence_interval_95"]
         lines += [f"95% question-bootstrap interval: **{low:.2f} to {high:.2f}**.", ""]
@@ -302,18 +493,20 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         for item in summary["score_by_subject"]:
             lines.append(f"| {_md(item['subject'])} | {item['chameleon_score']:.2f} | {item['question_count']} |")
     lines += ["", "## How the score works", "",
-        "For each original question and μ level, average correctness across its rewrites. "
+        "For each original question and μ level, average correctness across its variants. "
         "Weight these level accuracies by exp(2μ), normalize the weights to sum to one, "
         "then average questions equally and multiply by 100. Baseline is included. "
-        "This balances questions even when they have different numbers of rewrites.", "",
+        "This balances questions even when they have different numbers of variants. "
+        "Each report covers one modality and perturbation axis; different experiments are not pooled.", "",
         "The 95% interval uses 1,000 bootstrap samples of original questions (seed 42). "
-        "All rewrites belonging to a question stay together. It measures question-sampling "
+        "All variants belonging to a question stay together. It measures question-sampling "
         "uncertainty for this fixed test set, not variability across repeated model or generator runs.", "",
         "## Failure evidence", "",
         "These are observed answer changes and format/request failures. They do not establish "
         "the model's internal reason for an error. Review semantic equivalence and answer ambiguity "
         "before attributing a failure to lack of understanding. Every failure, including the fixed "
-        "choices and original/reworded pair, is exported in `failures.csv`.", "",
+        "choices, original/presented pair, media hashes and transformation provenance where available, "
+        "is exported in `failures.csv`. Asset references are retained; media bytes are not embedded in this report.", "",
     ]
     if failures.empty:
         lines.append("No observed incorrect or missing responses in this run.")
@@ -321,23 +514,31 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         for kind, count in summary["failure_counts"].items():
             lines.append(f"- {_md(kind)}: {count}")
         for _, item in failures.head(20).iterrows():
+            presented_label = "Reworded" if item["modality"] == "text" else "Presented"
             lines += ["", f"### {_md(item['question_id'])}, μ={item['miu']:g}", "",
                 f"- Failure: {_md(item['failure_type'])}",
                 f"- Original: {_md(item['original_question'])}",
-                f"- Reworded: {_md(item['distorted_question'])}",
+                f"- {presented_label}: {_md(item['distorted_question'])}",
                 f"- Choices: {_md(item['options_json'])}",
                 f"- Correct answer: {_md(item['correct_answer'])}",
                 f"- Baseline model answer: {_md(item['baseline_model_answer']) or '(missing)'}",
-                f"- Reworded model answer: {_md(item['model_answer']) or '(missing/invalid)'}",
+                f"- {presented_label} model answer: {_md(item['model_answer']) or '(missing/invalid)'}",
                 f"- Raw response: {_md(item['raw_model_answer']) or '(empty)'}",
                 f"- Semantic review: {_md(item['semantic_review'])}",
             ]
+            if item["modality"] != "text":
+                lines += [
+                    f"- Axis: {_md(item['axis'])}; question μ={item['question_mu']:g}; media μ={item['media_mu']:g}",
+                ]
+                for column in MEDIA_COLUMNS:
+                    if column in item and pd.notna(item[column]):
+                        lines.append(f"- {_md(column)}: {_md(item[column])}")
         if len(failures) > 20:
             lines += ["", f"Showing 20 of {len(failures)} failures. See failures.csv for the full set."]
     lines += ["", "## Interpretation and validation limits", ""]
     lines += [f"- {warning}" for warning in summary["warnings"]]
     lines += ["", "## Run artifacts", "",
-        "- `results.csv`: every question, paraphrase, answer, and request status.",
+        "- `results.csv`: every question, variant, answer, request status, and recorded media provenance.",
         "- `score.json`: precise score, weights, coverage, confidence interval, and provenance.",
         "- `failures.csv`: all failed or missing responses with their baseline pair.", "",
     ]

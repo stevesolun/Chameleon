@@ -187,61 +187,42 @@ def validate_project_name(name: str) -> str:
 
 
 def validate_miu_values(miu_input: str) -> List[float]:
-    """
-    Validate and parse miu values.
-    
-    Accepts:
-    - Comma-separated values: "0.1, 0.3, 0.5"
-    - Range with step: "0.0-0.9:0.1" (start-end:step)
-    - Mixed: "0.0, 0.5, 0.8-1.0:0.1"
-    
-    Returns:
-        Sorted list of unique miu values
-    """
-    miu_values = set()
-    
-    parts = [p.strip() for p in miu_input.split(',')]
-    
-    for part in parts:
-        if ':' in part and '-' in part:
-            # Range format: start-end:step
-            try:
-                range_part, step_str = part.split(':')
-                start_str, end_str = range_part.split('-')
-                
-                start = float(start_str)
-                end = float(end_str)
-                step = float(step_str)
-                
-                if not 0.0 <= start <= end <= 1.0:
-                    raise ValidationError("Range endpoints must satisfy 0.0 <= start <= end <= 1.0")
-                if not math.isfinite(step) or step <= 0:
-                    raise ValidationError(f"Step must be finite and positive: {step}")
-                if step < (end - start + 0.0001) / 10_000:
-                    raise ValidationError("Miu range has too many points. Use a larger step, such as 0.1.")
-                
-                current = start
-                while current <= end + 0.0001:  # Small epsilon for float comparison
-                    if 0.0 <= current <= 1.0:
-                        miu_values.add(round(current, 2))
-                    current += step
-                    
-            except ValueError:
-                raise ValidationError(f"Invalid range format: {part}. Use 'start-end:step'")
-        else:
-            # Single value
-            try:
-                value = float(part)
-                if not 0.0 <= value <= 1.0:
-                    raise ValidationError(f"Miu value must be between 0.0 and 1.0: {value}")
-                miu_values.add(round(value, 2))
-            except ValueError:
-                raise ValidationError(f"Invalid miu value: {part}")
-    
-    if not miu_values:
+    """Parse exact decimal μ lists/ranges without rounding away chosen levels."""
+    from decimal import Decimal, InvalidOperation
+    if not isinstance(miu_input, str) or not miu_input.strip():
         raise ValidationError("No valid miu values provided")
-    
-    return sorted(list(miu_values))
+    number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+    values = set()
+    for part in (item.strip() for item in miu_input.split(",")):
+        try:
+            if ":" in part:
+                match = re.fullmatch(rf"({number})\s*-\s*({number})\s*:\s*({number})", part)
+                if match is None:
+                    raise ValidationError(f"Invalid range format: {part}. Use 'start-end:step'")
+                start, end, step = (Decimal(value) for value in match.groups())
+                if not all(value.is_finite() for value in (start, end, step)):
+                    raise ValidationError("Miu values and steps must be finite.")
+                if not Decimal(0) <= start <= end <= Decimal(1):
+                    raise ValidationError("Range endpoints must satisfy 0.0 <= start <= end <= 1.0")
+                if step <= 0:
+                    raise ValidationError("Step must be finite and positive.")
+                points = int((end - start) // step) + 1
+                if points > 10_000:
+                    raise ValidationError("Miu range has too many points. Use a larger step, such as 0.1.")
+                values.update(start + index * step for index in range(points))
+            else:
+                value = Decimal(part)
+                if not value.is_finite() or not Decimal(0) <= value <= Decimal(1):
+                    raise ValidationError(f"Miu value must be finite and between 0.0 and 1.0: {part}")
+                values.add(value)
+            if len(values) > 10_000:
+                raise ValidationError("Miu grid has too many points. Use a larger step or fewer levels.")
+        except (InvalidOperation, ValueError, OverflowError) as exc:
+            raise ValidationError(f"Invalid miu value: {part}") from exc
+    converted = [float(value) for value in sorted(values)]
+    if len(set(converted)) != len(converted):
+        raise ValidationError("Miu levels are too close to distinguish at numeric precision.")
+    return converted
 
 
 def validate_model_name(model_name: str) -> str:

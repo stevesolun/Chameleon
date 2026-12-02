@@ -124,6 +124,60 @@ def print_banner():
 
 
 def cmd_init(args):
+    """The wizard and flags create identical projects through the shared kernel."""
+    if getattr(args, "yes", False):
+        return cmd_init_noninteractive(args)
+    if getattr(args, "evaluation_mode", None) == "batch":
+        return _cmd_init_legacy(args)
+    from chameleon.models.providers import PROVIDER_SPECS, provider_name
+    prepared = argparse.Namespace(**vars(args))
+
+    def prompt(label, current=None, default=None):
+        if current is not None:
+            return current
+        suffix = f" [{default}]" if default is not None else ""
+        value = input(f"{label}{suffix}: ").strip()
+        if value.lower() in {"q", "quit", "exit"}:
+            raise KeyboardInterrupt
+        return value or (default if default is not None else "")
+
+    try:
+        print("Create a Chameleon benchmark. Enter q to cancel. No model requests are made during setup.")
+        prepared.name = validate_project_name(prompt("Project name", args.name))
+        supported = [m.value for m in Modality]
+        prepared.modality = prompt("Modality (" + ", ".join(supported) + ")", args.modality, "text")
+        if prepared.modality not in supported:
+            raise ValidationError("Choose an available modality: " + ", ".join(supported))
+        if not args.data:
+            source = prompt("Questions manifest path (CSV, TSV, JSON, JSONL, or XLSX)")
+            if not source:
+                raise ValidationError("Provide a questions manifest.")
+            prepared.data = [Path(source).expanduser()]
+        supported_providers = [name for name in PROVIDER_SPECS if name != "python"]
+        prepared.provider = provider_name(prompt("Provider (" + ", ".join(supported_providers) + ")", args.provider, "openai"))
+        prepared.model = validate_model_name(prompt("Exact model ID", args.model))
+        if prepared.provider == "openai-compatible":
+            prepared.base_url = prompt("OpenAI-compatible server URL", args.base_url, "http://localhost:1234/v1")
+        prepared.miu = prompt("μ levels (list or range, e.g. 0-1:0.1)", args.miu, "0,0.3,0.6,1")
+        prepared.distortions_per_question = validate_integer(prompt("Variants per question per nonzero μ", args.distortions_per_question, "1"), min_val=1, max_val=100)
+        prepared.axis = prompt("Distortion axis (question, media, joint)", args.axis, "question") if prepared.modality != "text" else "question"
+        if prepared.axis not in {"question", "media", "joint"}:
+            raise ValidationError("Choose question, media, or joint for the distortion axis.")
+        prepared.evaluation_mode = "direct"
+        prepared.yes = True
+        print("The generator initially uses the target connection. Use settings to choose a separate generator, transform, or seed.")
+        if not get_yes_no("Create this project?", default=True):
+            return 0
+        return cmd_init_noninteractive(prepared)
+    except (EOFError, KeyboardInterrupt):
+        print("\nProject creation cancelled.")
+        return 1
+    except (ValueError, TypeError, ValidationError) as exc:
+        print(f"Could not create project. {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_init_legacy(args):
     """Initialize a new project through the wizard or from supplied inputs."""
     if getattr(args, "yes", False):
         return cmd_init_noninteractive(args)
@@ -1122,70 +1176,36 @@ def _print_tree(directory: Path, prefix: str = "", is_last: bool = True, max_dep
 
 
 def cmd_status(args):
-    """Show status of a specific project."""
-    print_banner()
-    
-    project_name = args.project
-    projects_dir = Path(args.projects_dir)
-    project_path = projects_dir / project_name
-    
-    if not project_path.exists():
-        print(f"❌ Project '{project_name}' not found")
-        return 1
-    
+    """Show actual shared settings, review progress, and report availability."""
+    from chameleon.kernel import BenchmarkKernel
+    from chameleon.core.experiment import validate_review_bindings
     try:
-        project = Project.load(project_path)
-        status = project.get_status()
-        
-        print(f"📊 Project Status: {project_name}\n")
-        
-        config = status.get("config", {})
-        print(f"Configuration:")
-        print(f"   Modality:  {config.get('modality', 'N/A')}")
-        print(f"   Model:     {config.get('model_name', 'N/A')}")
-        print(f"   Backend:   {config.get('backend_type', 'N/A')}")
-        print(f"   Created:   {config.get('metadata', {}).get('created_at', 'N/A')}")
-        
-        # Load project-specific config.yaml if exists
-        config_yaml_path = project_path / "config.yaml"
-        if config_yaml_path.exists():
-            import yaml
-            with open(config_yaml_path, 'r', encoding='utf-8') as f:
-                proj_config = yaml.safe_load(f) or {}
-
-            target = proj_config.get("target_model", {})
-            if target.get("provider"):
-                print(f"   Provider: {target['provider']}")
-            
-            distortion = proj_config.get("distortion", {})
-            if distortion:
-                print(f"\nDistortion Settings:")
-                print(f"   Miu Values:            {distortion.get('miu_values', 'N/A')}")
-                print(f"   Distortions/Question:  {distortion.get('distortions_per_question', 'N/A')}")
-                print(f"   Engine:                {distortion.get('engine', 'N/A')}")
-        
-        # Check for .env file
-        env_path = project_path / ".env"
-        print(f"\nAPI Key Status:")
-        if env_path.exists():
-            print(f"   ✓ .env file present")
+        kernel = BenchmarkKernel(args.projects_dir)
+        project = kernel.load_project(args.project)
+        settings = kernel.get_settings(project)
+        status = {"project": project.config.project_name, "settings": settings,
+                  "credential_file_present": (project.project_dir / ".env").is_file(), "files": {}}
+        for name in Project.SUBDIRS:
+            directory = project.project_dir / name
+            status["files"][name] = sum(1 for path in directory.rglob("*") if path.is_file() and not path.name.startswith("."))
+        if (project.distorted_data_dir / "distortions_complete.csv").is_file():
+            rows = validate_review_bindings(kernel.load_variants(project))
+            status["variants"] = {"rows": len(rows), "review": rows.semantic_review.value_counts().to_dict()}
         else:
-            print(f"   ✗ No .env file")
-        
-        print(f"\nFiles:")
-        files = status.get("files", {})
-        for dir_name, counts in files.items():
-            if counts:
-                total = sum(counts.values())
-                details = ", ".join([f"{ext}: {count}" for ext, count in counts.items()])
-                print(f"   {dir_name}/: {total} files ({details})")
-            else:
-                print(f"   {dir_name}/: empty")
-        
+            status["variants"] = {"rows": 0, "review": {}}
+        try:
+            status["latest_report"] = str(kernel.latest_report(project))
+        except FileNotFoundError:
+            status["latest_report"] = None
+        if getattr(args, "json", False):
+            print(json.dumps(status, indent=2, ensure_ascii=False, allow_nan=False))
+        else:
+            print(f"Project status: {project.config.project_name}")
+            print(json.dumps(status, indent=2, ensure_ascii=False, allow_nan=False))
+            print(f"Inspect saved results with: {project_command('report', args.project, Path(args.projects_dir))}")
         return 0
-        
-    except Exception as e:
-        print(f"❌ Error loading project: {e}")
+    except (OSError, ValueError, TypeError, NotImplementedError) as exc:
+        print(f"Could not load project status. {exc}", file=sys.stderr)
         return 1
 
 
@@ -1202,6 +1222,12 @@ def cmd_analyze(args):
         return 1
     
     try:
+        project = Project.load(project_path)
+        if project.get_user_config().get("target_model", {}).get("mode") == "direct":
+            from chameleon.cli.parity import cmd_report
+            report_args = argparse.Namespace(**vars(args))
+            report_args.run, report_args.json, report_args.failures = None, False, 10
+            return cmd_report(report_args)
         from chameleon.analysis import run_analysis
         
         result = run_analysis(project_name, str(projects_dir))
@@ -1220,63 +1246,41 @@ def cmd_analyze(args):
 
 
 def _run_project_distortions(args, project_path):
-    import yaml
-    from chameleon.distortion.constants import API_DEFAULTS
-
-    config_path = project_path / Project.USER_CONFIG_FILE
-    try:
-        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-    except yaml.YAMLError as error:
-        raise ValueError(f"Check {config_path} for YAML syntax errors.") from error
-    distortion = config.get("distortion", {}) if isinstance(config, dict) else None
-    engine = distortion.get("engine", {}) if isinstance(distortion, dict) else None
-    if not isinstance(engine, dict):
-        raise ValueError(f"The distortion.engine section in {config_path} must contain a YAML mapping.")
-    provider_override = getattr(args, "provider", None)
-    endpoint_override = getattr(args, "base_url", None)
-    variable_override = getattr(args, "api_key_env", None)
-    model_override = getattr(args, "model", None)
+    """Use the same module dispatch as the dashboard, including media-only runs."""
+    from chameleon.kernel import BenchmarkKernel
+    kernel = BenchmarkKernel(project_path.parent)
+    project = kernel.load_project(project_path.name)
+    config = project.get_user_config()
+    engine = config.get("distortion", {}).get("engine", {})
+    settings = kernel.get_settings(project)
+    media_only = settings["modality"] != "text" and settings["axis"] == "media"
     provider, base_url, key_name = generator_target_settings(
-        engine, provider=provider_override, base_url=endpoint_override, api_key_env=variable_override,
+        engine, provider=getattr(args, "provider", None), base_url=getattr(args, "base_url", None),
+        api_key_env=getattr(args, "api_key_env", None),
     )
-    if provider == "mistral" and key_name == "MISTRAL_API_KEY" and all(
-        option is None for option in (provider_override, endpoint_override, variable_override, model_override)
-    ):
-        from chameleon.distortion.runner import run_distortions
-
-        return run_distortions(project_path.name, str(project_path.parent))
-
-    mistral_default = API_DEFAULTS["mistral"]["default_model"]
-    model_name = model_override
+    model_name = getattr(args, "model", None)
     if model_name is None:
         configured_provider, _, _ = generator_target_settings(engine)
         if provider == configured_provider:
             model_name = engine.get("model_name")
-        if model_name is None and provider == "mistral":
-            model_name = mistral_default
+        elif provider == "mistral":
+            model_name = "mistral-small-latest"
     if not isinstance(model_name, str) or not model_name.strip():
         raise ValidationError("Supply --model with the exact model ID to use for paraphrasing.")
-    model_name = model_name.strip()
-    api_key = project_api_key(project_path, key_name)
-
-    from chameleon.kernel import BenchmarkKernel
+    api_key = None if media_only else project_api_key(project_path, key_name)
 
     def report_progress(done, total):
         if done == total or done % 50 == 0:
-            print(f"Processed {done:,} of {total:,} paraphrases", flush=True)
+            print(f"Processed {done:,} of {total:,} variants", flush=True)
 
-    kernel = BenchmarkKernel(project_path.parent)
-    project = kernel.load_project(project_path.name)
-    print(f"Generating paraphrases with {model_name} through {provider}", flush=True)
+    print("Generating media variants locally" if media_only else f"Generating variants with {model_name} through {provider}", flush=True)
     result = kernel.generate_variants(
-        project, model=model_name, api_key=api_key, provider=provider, base_url=base_url,
+        project, model=model_name.strip(), api_key=api_key, provider=provider, base_url=base_url,
         progress_callback=report_progress,
     )
-    engine_config = project.config.distortion_config.engine
-    if engine_config.api_key_env_var != key_name:
-        project.update_user_config({"distortion": {"engine": {"api_key_env_var": key_name}}})
-        engine_config.api_key_env_var = key_name
-        project._save_config()
+    if not media_only:
+        kernel.configure(project, generator={"provider": provider, "model": model_name.strip(),
+                                           "base_url": base_url, "api_key_env": key_name})
     return result
 
 
@@ -1319,7 +1323,8 @@ def cmd_distort(args):
             print(f"   {project_command('distort', project_name, projects_dir)}", file=sys.stderr)
             return 1
         
-        print("\nReview the paraphrases in the interface before evaluating the model.")
+        print("\nReview the variants in the terminal or interface before evaluating the model.")
+        print(f"   {project_command('review', project_name, projects_dir)}")
         print(f"   {project_command('ui', None, projects_dir)}")
         print(f"   {project_command('evaluate', project_name, projects_dir)}")
         
@@ -1349,7 +1354,8 @@ def _cmd_evaluate_direct(args, project_path, target):
 
     provider = "openai"
     try:
-        from chameleon.evaluation.direct import run_direct_project
+        from chameleon.kernel import BenchmarkKernel
+        from chameleon.cli.reporting import render_report
         from chameleon.models.providers import PROVIDER_SPECS
 
         model_override = getattr(args, "model", None)
@@ -1365,29 +1371,24 @@ def _cmd_evaluate_direct(args, project_path, target):
         api_key = project_api_key(project_path, key_name)
 
         print(f"Evaluating {model} with {PROVIDER_SPECS[provider]['label']}", flush=True)
-        paths = run_direct_project(
-            project_path, model, base_url=base_url, api_key=api_key, progress_callback=report_progress,
-            provider=provider,
+        kernel = BenchmarkKernel(project_path.parent)
+        project = kernel.load_project(project_path.name)
+        paths = kernel.evaluate(
+            project, model=model, base_url=base_url, api_key=api_key,
+            progress_callback=report_progress, provider=provider,
+            require_review=not getattr(args, "allow_unreviewed", False),
         )
         summary = json.loads(paths["score"].read_text(encoding="utf-8"))
     except ImportError:
         extra = "openai" if provider in ("openai", "openai-compatible") else "providers"
         print(f"Install chameleon-eval[{extra}] to use the selected provider.", file=sys.stderr)
         return 1
-    except (OSError, ValueError, ValidationError) as error:
+    except (OSError, ValueError, TypeError, NotImplementedError, ValidationError) as error:
         print(f"Could not run direct evaluation. {error}", file=sys.stderr)
         return 1
 
-    print(f"Benchmark report {paths['report']}")
-    score = summary.get("chameleon_score")
-    if score is None:
-        print(f"A headline score could not be calculated. Review {paths['report']} and {paths['failures']}.", file=sys.stderr)
-        return 1
-    print(f"Chameleon Score {score:.2f} / 100")
-    review = summary.get("semantic_review")
-    if review:
-        print(f"Human-approved paraphrases {review['approved']:,} of {review['expected']:,}")
-    return 0
+    print(render_report(paths["score"], failure_limit=getattr(args, "failures", 10)))
+    return 0 if summary.get("chameleon_score") is not None else 1
 
 
 def cmd_evaluate(args):
@@ -1428,6 +1429,9 @@ def cmd_evaluate(args):
         return _cmd_evaluate_direct(args, project_path, target)
     if mode != "batch":
         print(f"Set target_model.mode to direct or batch in {config_path}.", file=sys.stderr)
+        return 1
+    if config.get("project", {}).get("modality", "text") != "text":
+        print("Media modalities require --mode direct. The legacy Batch path supports text only.", file=sys.stderr)
         return 1
     if base_url is not None or getattr(args, "api_key_env", None) or getattr(args, "model", None):
         print("Use --mode direct with --base-url, --api-key-env, or --model.", file=sys.stderr)
@@ -1586,6 +1590,50 @@ def cmd_delete(args):
 
 
 def cmd_edit(args):
+    """Edit direct projects through the shared settings validator."""
+    from chameleon.kernel import BenchmarkKernel
+    from chameleon.cli.parity import parse_parameters
+    try:
+        kernel = BenchmarkKernel(args.projects_dir)
+        project = kernel.load_project(args.project)
+        if project.get_user_config().get("target_model", {}).get("mode") == "batch":
+            return _cmd_edit_legacy(args)
+        settings = kernel.get_settings(project)
+        print(f"Experiment settings: {project.config.project_name}")
+        print(json.dumps(settings, indent=2, ensure_ascii=False))
+        names = ("levels", "variants", "axis", "transform", "seed", "parameters", "generator", "target", "transport")
+        selected = input("Field to edit (" + ", ".join(names) + "; q to cancel): ").strip()
+        if selected.lower() in {"q", "quit", "exit", ""}:
+            return 0
+        if selected not in names:
+            raise ValueError("Choose one of the displayed setting names.")
+        value = input("New value (JSON object for parameters/connections/transport): ").strip()
+        if selected == "levels":
+            value = validate_miu_values(value)
+        elif selected in {"variants", "seed"}:
+            value = int(value)
+        elif selected in {"parameters", "generator", "target", "transport"}:
+            value = parse_parameters(value)
+        reset = False
+        if selected in {"levels", "variants", "axis", "transform", "seed", "parameters"} and any(p.name != ".gitkeep" for p in project.distorted_data_dir.iterdir()):
+            reset = get_yes_no("Changing the distortion design archives current variants and requires a new review. Continue?", default=False)
+            if not reset:
+                return 0
+        elif not get_yes_no("Apply this setting?", default=True):
+            return 0
+        project = kernel.configure(project, **{selected: value}, reset_variants=reset)
+        print(json.dumps(kernel.get_settings(project), indent=2, ensure_ascii=False))
+        print("Settings saved. Existing benchmark reports remain available.")
+        return 0
+    except (EOFError, KeyboardInterrupt):
+        print("\nEdit cancelled.")
+        return 0
+    except (OSError, ValueError, TypeError, NotImplementedError, ValidationError) as exc:
+        print(f"Could not update settings. {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_edit_legacy(args):
     """Edit project configuration interactively."""
     import yaml
     
@@ -1668,31 +1716,12 @@ def cmd_edit(args):
         print("   Or range (e.g., 0.0-0.9:0.1)")
         new_miu = input("   New miu values [Enter to keep]: ").strip()
         if new_miu:
-            # Parse miu values
-            if '-' in new_miu and ':' in new_miu:
-                # Range format
-                try:
-                    range_part, step = new_miu.split(':')
-                    start, end = range_part.split('-')
-                    start, end, step = float(start), float(end), float(step)
-                    miu_list = []
-                    current = start
-                    while current <= end + 0.001:
-                        miu_list.append(round(current, 1))
-                        current += step
-                    config['distortion']['miu_values'] = miu_list
-                    changes_made = True
-                except:
-                    print("   ⚠️ Invalid format, keeping current values")
-            else:
-                # Comma-separated
-                try:
-                    miu_list = [float(x.strip()) for x in new_miu.split(',')]
-                    config['distortion']['miu_values'] = miu_list
-                    changes_made = True
-                except:
-                    print("   ⚠️ Invalid format, keeping current values")
-    
+            try:
+                config['distortion']['miu_values'] = validate_miu_values(new_miu)
+                changes_made = True
+            except ValidationError as exc:
+                print(f"Invalid μ settings: {exc}. Keeping current values.")
+
     if choice in ['3', '5']:
         print("\n--- Distortions per Question ---")
         current_dpq = distortion.get('distortions_per_question', 10)
@@ -1759,45 +1788,55 @@ def cmd_edit(args):
 
 
 def cmd_workflow(args):
-    """Run the complete Chameleon workflow."""
-    print_banner()
-    
-    project_name = args.project
-    projects_dir = Path(args.projects_dir)
-    project_path = projects_dir / project_name
-    
-    if not project_path.exists():
-        print(f"❌ Project '{project_name}' not found")
-        return 1
-    
+    """Run direct stages through the shared kernel; never bypass human review."""
+    from chameleon.kernel import BenchmarkKernel
     try:
-        from chameleon.workflow import run_workflow
-        
-        result = run_workflow(
-            project_name,
-            str(projects_dir),
-            skip_distortion=args.skip_distortion,
-            skip_evaluation=args.skip_evaluation,
-            skip_analysis=args.skip_analysis,
-        )
-        
-        return 0 if result.get("status") == "success" else 1
-        
-    except Exception as e:
-        print(f"\n❌ Error during workflow: {e}")
-        import traceback
-        traceback.print_exc()
+        kernel = BenchmarkKernel(args.projects_dir)
+        project = kernel.load_project(args.project)
+        target = project.get_user_config().get("target_model", {})
+        if target.get("mode", "direct") == "batch":
+            if getattr(project.config.modality, "value", project.config.modality) != "text":
+                raise ValueError("The legacy Batch workflow supports text only.")
+            from chameleon.workflow import run_workflow
+            result = run_workflow(args.project, args.projects_dir,
+                skip_distortion=args.skip_distortion, skip_evaluation=args.skip_evaluation,
+                skip_analysis=args.skip_analysis)
+            return 0 if result.get("status") == "success" else 1
+        if not args.skip_distortion:
+            result = _run_project_distortions(args, project.project_dir)
+            if result.get("status") != "complete" or result.get("incomplete", 0):
+                raise ValueError("Distortion generation is incomplete. Rerun distort after inspecting its output.")
+        if not args.skip_evaluation:
+            return _cmd_evaluate_direct(args, project.project_dir, target)
+        if not args.skip_analysis:
+            from chameleon.cli.parity import cmd_report
+            report_args = argparse.Namespace(**vars(args))
+            report_args.run, report_args.json, report_args.failures = None, False, 10
+            return cmd_report(report_args)
+        return 0
+    except (ValueError, TypeError, OSError, ImportError, NotImplementedError) as exc:
+        print(f"Could not complete workflow. {exc}", file=sys.stderr)
         return 1
 
 
 def cmd_config(args):
-    """Show or update global configuration."""
+    """Show exact project settings or legacy global defaults."""
+    if getattr(args, "project", None):
+        from chameleon.kernel import BenchmarkKernel
+        try:
+            kernel = BenchmarkKernel(args.projects_dir)
+            settings = kernel.get_settings(kernel.load_project(args.project))
+            print(json.dumps(settings, indent=2, ensure_ascii=False, allow_nan=False))
+            return 0
+        except (OSError, ValueError, TypeError, NotImplementedError) as exc:
+            print(f"Could not read project settings. {exc}", file=sys.stderr)
+            return 1
     print_banner()
     
     config = ChameleonConfig.load()
     
     if args.show:
-        print("🔧 Global Configuration\n")
+        print("Legacy global defaults. Use settings --project NAME for the actual experiment settings.\n")
         
         for key, value in config.to_dict().items():
             print(f"   {key}: {value}")
@@ -1833,10 +1872,10 @@ def main(argv: Optional[List[str]] = None):
 
     parser = argparse.ArgumentParser(
         prog="chameleon",
-        description="Measure how model accuracy changes when questions are paraphrased.",
+        description="Benchmark model robustness to meaning-preserving text and media distortions.",
         epilog=(
-            "Try the offline example with `chameleon demo`.\n"
-            "For your own data, start with `chameleon validate --data questions.csv`."
+            "Start with `chameleon init --help`, then inspect `chameleon settings -p NAME`.\n"
+            "UI and CLI share the same experiments, variants, review decisions, and reports."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1873,7 +1912,7 @@ def main(argv: Optional[List[str]] = None):
     init_parser.add_argument("--api-key-env", metavar="ENV_NAME", help="Save the name of the target key variable for direct evaluation")
     init_parser.add_argument("--backend", "-b", choices=[b.value for b in BackendType], help="Backend type")
     init_parser.add_argument("--description", "-d", help="Project description")
-    init_parser.add_argument("--miu", help="Miu values (e.g., '0.0-1.0:0.1' or '0.1,0.3,0.5')")
+    init_parser.add_argument("--mu", "--miu", dest="miu", help="Miu values (e.g., '0.0-1.0:0.1' or '0.1,0.3,0.5')")
     init_parser.add_argument("--distortions-per-question", type=int, help="Distortions per question")
     init_parser.add_argument(
         "--preset", choices=("quick", "full"),
@@ -1887,12 +1926,21 @@ def main(argv: Optional[List[str]] = None):
         "--yes", "-y", action="store_true",
         help="Create the project offline without prompts. Requires --name, --model, and --data.",
     )
+    init_parser.add_argument("--axis", choices=("question", "media", "joint"), help="What to distort; joint applies the same μ to question and media")
+    init_parser.add_argument("--transform", help="Modality transform name (see modules and settings)")
+    init_parser.add_argument("--parameters", help="Transform parameters as a JSON object")
+    init_parser.add_argument("--seed", type=int, help="Reproducible media transform seed")
+    init_parser.add_argument("--generator-provider", choices=["mistral", *providers], type=distortion_provider_id, help="Defaults to target provider")
+    init_parser.add_argument("--generator-model", help="Defaults to target model")
+    init_parser.add_argument("--generator-base-url", help="Compatible generator endpoint")
+    init_parser.add_argument("--generator-api-key-env", help="Generator credential variable name")
     init_parser.set_defaults(func=cmd_init)
 
     validate_parser = add_command("validate", "Check original questions offline")
     validate_source = validate_parser.add_mutually_exclusive_group(required=True)
     validate_source.add_argument("--data", action="append", type=Path, metavar="FILE", help="Questions file (repeatable)")
     validate_source.add_argument("--project", "-p", help="Validate a project's original_data CSV files")
+    validate_parser.add_argument("--modality", choices=[m.value for m in Modality], default="text", help="Modality for --data; project settings are used with --project")
     validate_parser.set_defaults(func=cmd_validate)
 
     doctor_parser = add_command("doctor", "Check local setup and which live-run credentials are available")
@@ -1906,6 +1954,7 @@ def main(argv: Optional[List[str]] = None):
     # status command
     status_parser = add_command("status", "Show project status")
     status_parser.add_argument("--project", "-p", required=True, help="Project name")
+    status_parser.add_argument("--json", action="store_true", help="Machine-readable settings and progress")
     status_parser.set_defaults(func=cmd_status)
     
     # analyze command
@@ -1931,6 +1980,8 @@ def main(argv: Optional[List[str]] = None):
     evaluate_parser.add_argument("--provider", choices=providers, type=provider_name, help="Select a provider in direct mode (grok aliases xai)")
     evaluate_parser.add_argument("--base-url", help="OpenAI-compatible API URL for direct mode")
     evaluate_parser.add_argument("--api-key-env", metavar="ENV_NAME", help="Key variable for direct mode (explicit for custom endpoints)")
+    evaluate_parser.add_argument("--allow-unreviewed", action="store_true", help="Explicit exploratory evaluation; results remain provisional")
+    evaluate_parser.add_argument("--failures", type=int, default=10, help="Number of failure pairs to print in the terminal")
     evaluate_parser.set_defaults(func=cmd_evaluate)
     
     # workflow command
@@ -1939,8 +1990,63 @@ def main(argv: Optional[List[str]] = None):
     workflow_parser.add_argument("--skip-distortion", action="store_true", help="Skip distortion stage")
     workflow_parser.add_argument("--skip-evaluation", action="store_true", help="Skip evaluation stage")
     workflow_parser.add_argument("--skip-analysis", action="store_true", help="Skip analysis stage")
+    workflow_parser.add_argument("--allow-unreviewed", action="store_true", help="Explicit exploratory evaluation after generation; otherwise review is required")
     workflow_parser.set_defaults(func=cmd_workflow)
     
+    from chameleon.cli.parity import cmd_settings, cmd_review, cmd_report, cmd_connect, cmd_modules
+    modules_parser = add_command("modules", "List executable modality modules")
+    modules_parser.add_argument("--json", action="store_true", help="Machine-readable output")
+    modules_parser.set_defaults(func=cmd_modules)
+
+    settings_parser = add_command("settings", "Show or update the exact shared experiment settings")
+    settings_parser.add_argument("--project", "-p", required=True)
+    settings_parser.add_argument("--mu", "--miu", dest="miu", help="μ grid, for example 0,0.25,0.5,1 or 0-1:0.1")
+    settings_parser.add_argument("--distortions-per-question", type=int)
+    settings_parser.add_argument("--axis", choices=("question", "media", "joint"))
+    settings_parser.add_argument("--transform")
+    settings_parser.add_argument("--parameters", help="Transform parameters as a JSON object")
+    settings_parser.add_argument("--transport", help="Media transport limits/settings as a JSON object, including max_asset_bytes, max_table_chars, video_fps, units")
+    settings_parser.add_argument("--seed", type=int)
+    settings_parser.add_argument("--reset-variants", action="store_true", help="Archive current variants when changing the distortion design; saved reports remain")
+    for role in ("generator", "target"):
+        settings_parser.add_argument(f"--{role}-provider", choices=(["mistral", *providers] if role == "generator" else providers), type=(distortion_provider_id if role == "generator" else provider_name))
+        settings_parser.add_argument(f"--{role}-model")
+        settings_parser.add_argument(f"--{role}-base-url")
+        settings_parser.add_argument(f"--{role}-api-key-env", help="Environment variable name, never a secret value")
+    settings_parser.add_argument("--json", action="store_true")
+    settings_parser.set_defaults(func=cmd_settings)
+
+    review_parser = add_command("review", "Inspect, export, edit, and approve variants with shared review checks")
+    review_parser.add_argument("--project", "-p", required=True)
+    review_parser.add_argument("--export", type=Path, help="Export review CSV")
+    review_parser.add_argument("--import", dest="import_file", type=Path, help="Import edited review CSV; changed content loses approval")
+    review_decision = review_parser.add_mutually_exclusive_group()
+    review_decision.add_argument("--approve", action="store_true")
+    review_decision.add_argument("--reject", action="store_true")
+    review_parser.add_argument("--question-id", action="append", help="Select all variants of a question; repeatable")
+    review_parser.add_argument("--distortion-id", action="append", help="Select an individual variant; repeatable")
+    review_parser.add_argument("--all", action="store_true", help="Explicitly select every variant")
+    review_parser.add_argument("--reviewer", help="Name or identifier of the human reviewer")
+    review_parser.add_argument("--reason", help="Why the transformation preserves the task, or why it does not")
+    review_parser.add_argument("--json", action="store_true")
+    review_parser.set_defaults(func=cmd_review)
+
+    report_parser = add_command("report", "Show score, uncertainty, μ curve, and failures in the terminal")
+    report_parser.add_argument("--project", "-p", required=True)
+    report_parser.add_argument("--run", help="Saved run name; defaults to latest")
+    report_parser.add_argument("--failures", type=int, default=10, help="Number of failure pairs to print")
+    report_parser.add_argument("--json", action="store_true", help="Complete machine-readable report, including all failures")
+    report_parser.set_defaults(func=cmd_report)
+
+    connect_parser = add_command("connect", "Send one explicit diagnostic request to the configured model")
+    connect_parser.add_argument("--project", "-p", required=True)
+    connect_parser.add_argument("--role", choices=("target", "generator"), default="target")
+    connect_parser.add_argument("--provider", choices=["mistral", *providers], type=distortion_provider_id)
+    connect_parser.add_argument("--model")
+    connect_parser.add_argument("--base-url")
+    connect_parser.add_argument("--api-key-env")
+    connect_parser.set_defaults(func=cmd_connect)
+
     # delete command
     delete_parser = add_command("delete", "Delete a project")
     delete_parser.add_argument("--project", "-p", required=True, help="Project name")
@@ -1955,6 +2061,7 @@ def main(argv: Optional[List[str]] = None):
     # config command
     config_parser = add_command("config", "Show or update global configuration")
     config_parser.add_argument("--show", "-s", action="store_true", help="Show configuration")
+    config_parser.add_argument("--project", "-p", help="Show this project's actual shared settings")
     config_parser.set_defaults(func=cmd_config)
     
     # help command

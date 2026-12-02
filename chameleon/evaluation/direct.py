@@ -89,6 +89,31 @@ def validate_benchmark_data(df: pd.DataFrame) -> pd.DataFrame:
         json.dumps(_options(value, f"Row {i + 2}"), ensure_ascii=False, sort_keys=True)
         for i, value in enumerate(result["options_json"])
     ]
+    modality_column = "modality" if "modality" in result else "benchmark_module" if "benchmark_module" in result else None
+    modalities = set(result[modality_column].map(_text)) if modality_column else {"text"}
+    if len(modalities) != 1 or not modalities <= {"text", "image", "audio", "video", "time_series", "sensor"}:
+        raise ValueError("Each benchmark table must contain one supported modality.")
+    media = modalities != {"text"}
+    if media:
+        media_columns = {"question_mu", "media_mu", "axis", "asset_sha256", "original_asset_sha256"}
+        if not media_columns <= set(result):
+            raise ValueError("Media benchmarks require columns: " + ", ".join(sorted(media_columns)))
+        for column in ("question_mu", "media_mu"):
+            result[column] = pd.to_numeric(result[column], errors="coerce")
+            if not (np.isfinite(result[column]) & result[column].between(0, 1)).all():
+                raise ValueError(f"Every {column} must be a finite number between 0 and 1.")
+        for column in ("asset_sha256", "original_asset_sha256"):
+            if not result[column].map(lambda value: bool(re.fullmatch(r"[0-9a-f]{64}", str(value)))).all():
+                raise ValueError(f"Every {column} must be a SHA-256 content hash.")
+        for _, row in result.iterrows():
+            qmu, mmu, mu = row.question_mu, row.media_mu, row.miu
+            expected_axis = "joint" if qmu and mmu else "question" if qmu else "media" if mmu else "baseline"
+            if row.axis != expected_axis or max(qmu, mmu) != mu or (qmu and qmu != mu) or (mmu and mmu != mu):
+                raise ValueError("Media axis and strengths must follow the configured common μ sweep.")
+            if (row.distorted_question != row.question_text) != bool(qmu):
+                raise ValueError("Question wording changes must match question_mu.")
+            if (row.asset_sha256 != row.original_asset_sha256) != bool(mmu):
+                raise ValueError("Media content changes must match media_mu; μ=0 preserves the original bytes.")
     for _, row in result.iterrows():
         if row["answer"] not in json.loads(row["options_json"]):
             raise ValueError(
@@ -106,9 +131,12 @@ def validate_benchmark_data(df: pd.DataFrame) -> pd.DataFrame:
         if baseline.iloc[0]["distorted_question"] != baseline.iloc[0]["question_text"]:
             raise ValueError(f"Question {qid}: μ=0 wording must equal the original question.")
         variants = group[group["miu"].ne(0)]
-        if variants["distorted_question"].eq(group.iloc[0]["question_text"]).any():
+        if not media and variants["distorted_question"].eq(group.iloc[0]["question_text"]).any():
             raise ValueError(f"Question {qid}: nonzero μ must change the question wording.")
-        if variants.duplicated(["miu", "distorted_question"]).any():
+        identity = ["miu", "distorted_question"] + (["asset_sha256"] if media else [])
+        if media and group.original_asset_sha256.nunique(dropna=False) != 1:
+            raise ValueError(f"Question {qid}: original asset changed between variants.")
+        if variants.duplicated(identity).any():
             raise ValueError(f"Question {qid}: duplicate rewrites at one μ level would bias the score.")
     if "distortion_id" not in result:
         indexes = result.groupby(["question_id", "miu"], sort=False).cumcount()
@@ -145,6 +173,7 @@ def run_direct_project(
     api_key: Optional[str] = None,
     progress_callback: Optional[Callable[[int, int], None]] = None,
     provider: str = "openai",
+    require_review: bool = False,
 ):
     """Compatibility entry point; orchestration lives in the shared kernel."""
     from pathlib import Path
@@ -155,7 +184,7 @@ def run_direct_project(
     project = Project.load(Path(project_dir))
     return BenchmarkKernel(project.project_dir.parent).evaluate(
         project, model=model, provider=provider, base_url=base_url, api_key=api_key,
-        progress_callback=progress_callback, require_review=False,
+        progress_callback=progress_callback, require_review=require_review,
     )
 
 
@@ -185,6 +214,9 @@ def evaluate_dataframe(
     identified from transport failures. Credentials are never put into results.
     """
     result = validate_benchmark_data(df)
+    for column in ("modality", "benchmark_module"):
+        if column in result and result[column].ne("text").any():
+            raise ValueError("Use BenchmarkKernel.evaluate for media input so assets reach the model.")
     if result["semantic_review"].eq("rejected").any():
         raise ValueError("Remove or repair rejected paraphrases before evaluation.")
     model = _text(model)

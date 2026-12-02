@@ -10,6 +10,8 @@ ENV PYTHONUNBUFFERED=1 \
 
 COPY pyproject.toml README.md LICENSE cli.py ./
 COPY chameleon ./chameleon
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 RUN python -m pip install --no-cache-dir ".[all,ui,providers]" \
     && mkdir -p /app/Projects
 

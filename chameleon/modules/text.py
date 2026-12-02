@@ -19,12 +19,14 @@ class TextModule:
         return data
 
     def create_project(
-        self, data, *, name, model, projects_dir, levels, variants=1, provider="openai", base_url=None
+        self, data, *, name, model, projects_dir, levels, variants=1, provider="openai", base_url=None,
+        experiment=None,
     ):
         from chameleon.core.project import Project
         from chameleon.core.schemas import BackendType, DistortionEngineConfig, Modality
         from chameleon.evaluation.direct import validate_endpoint
-        from chameleon.models.providers import normalize_provider
+        from chameleon.models.providers import normalize_provider, PROVIDER_SPECS
+        from chameleon.core.experiment import normalize_experiment
 
         data = self.validate_input(data)
         levels = sorted(set(levels))
@@ -34,11 +36,14 @@ class TextModule:
             raise ValueError("Enter the target model name.")
         base_url = validate_endpoint(base_url)
         provider = normalize_provider(provider, base_url)
+        experiment = normalize_experiment("text", experiment)
+        engine = {"vendor": provider, "provider": provider, "model_name": model.strip(),
+                  "api_base_url": base_url, "api_key_env_var": PROVIDER_SPECS[provider]["api_key_env"]}
         backend = {"anthropic": BackendType.ANTHROPIC, "gemini": BackendType.GOOGLE}.get(provider, BackendType.OPENAI)
         project = Project.create(
             name, Modality.TEXT, model.strip(), backend, base_dir=projects_dir,
             distortion_levels=levels, distortions_per_question=variants,
-            distortion_engine=DistortionEngineConfig(model_name="mistral-small-latest", api_key_env_var="MISTRAL_API_KEY"),
+            distortion_engine=DistortionEngineConfig(**engine),
         )
         try:
             data.to_csv(project.original_data_dir / "questions.csv", index=False)
@@ -48,8 +53,9 @@ class TextModule:
             project.create_user_config({
                 "project": {"name": name, "modality": self.module_id},
                 "target_model": target,
+                "experiment": experiment,
                 "distortion": {"miu_values": levels, "distortions_per_question": variants,
-                               "engine": {"vendor": "mistral", "model_name": "mistral-small-latest"}},
+                               "engine": engine},
             })
         except Exception:
             shutil.rmtree(project.project_dir)
@@ -179,5 +185,7 @@ class TextModule:
             api_key=api_key, answer_fn=answer_fn, progress_callback=progress_callback,
         )
         results["benchmark_module"] = self.module_id
+        from chameleon.core.experiment import get_experiment_settings
+        results.attrs["experiment_settings"] = get_experiment_settings(project)
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]
         return write_benchmark_report(results, project.results_dir / "direct" / run_id)

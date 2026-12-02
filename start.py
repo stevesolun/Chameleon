@@ -6,6 +6,7 @@ Docker Compose installation, otherwise installs the app in a local environment.
 """
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -89,6 +90,42 @@ def port_available(port):
         return False
 
 
+def owns_docker_port(port):
+    """Reuse only this checkout's running Compose service and loopback mapping.
+
+    Inspect selected public metadata, never the container environment or secrets.
+    """
+    try:
+        listing = subprocess.run(
+            ["docker", "ps", "--filter", "label=com.docker.compose.service=chameleon", "--format", "{{.ID}}"],
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        template = "\t".join([
+            '{{json (index .Config.Labels "com.docker.compose.project.working_dir")}}',
+            '{{json (index .Config.Labels "com.docker.compose.service")}}',
+            '{{json .NetworkSettings.Ports}}',
+            '{{json .State.Running}}',
+        ])
+        for container in listing.stdout.splitlines():
+            if not container.strip():
+                continue
+            inspected = subprocess.run(
+                ["docker", "inspect", "--format", template, container.strip()],
+                capture_output=True, text=True, timeout=10, check=True,
+            )
+            working_dir, service, ports, running = [json.loads(field) for field in inspected.stdout.strip().split("\t")]
+            if not running or service != "chameleon" or not isinstance(working_dir, str):
+                continue
+            if Path(working_dir).resolve() != ROOT.resolve() or not isinstance(ports, dict):
+                continue
+            for mapping in ports.get("8501/tcp") or []:
+                if mapping.get("HostIp") == "127.0.0.1" and mapping.get("HostPort") == str(port):
+                    return True
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
+    return False
+
+
 def wait_until_ready(process, port, timeout=600):
     """A successful process spawn is not proof that a browser URL works."""
     deadline = time.monotonic() + timeout
@@ -124,12 +161,15 @@ def main(argv=None):
         return 1
 
     docker_ready, docker_message = docker_status() if args.mode != "python" else (False, "Docker was not selected.")
+    using_docker = docker_ready and args.mode != "python"
+    free_port = port_available(args.port)
+    own_port = not free_port and using_docker and owns_docker_port(args.port)
     if args.check:
         print(docker_message)
         print("Local Python environment: " + ("ready" if python_ready(environment_python()) else "needs installation"))
-        print(f"Port {args.port}: " + ("available" if port_available(args.port) else "unavailable"))
-        return 0 if (docker_ready or python_ready(environment_python())) and port_available(args.port) else 1
-    if not port_available(args.port):
+        print(f"Port {args.port}: " + ("available" if free_port else "this checkout's Docker dashboard is running" if own_port else "unavailable"))
+        return 0 if (docker_ready or python_ready(environment_python())) and (free_port or own_port) else 1
+    if not free_port and not own_port:
         print(f"Cannot use port {args.port}. Another process is using it, or this environment cannot bind a local server. Stop the existing server or run: python start.py --port {args.port + 1 if args.port < 65535 else 8501}", file=sys.stderr)
         return 1
     if args.mode == "docker" and not docker_ready:
@@ -137,7 +177,6 @@ def main(argv=None):
         return 1
 
     process = None
-    using_docker = docker_ready and args.mode != "python"
     if args.detach and not using_docker:
         print("--detach requires a working Docker installation. Use --mode docker, or omit --detach and keep the terminal open.", file=sys.stderr)
         return 1
@@ -147,8 +186,7 @@ def main(argv=None):
     environment["CHAMELEON_PORT"] = str(args.port)
     try:
         if using_docker:
-            command = ["docker", "compose", "up", "--build"]
-            command += ["--detach"] if args.detach else ["--abort-on-container-exit"]
+            command = ["docker", "compose", "up", "--build", "--detach"]
         else:
             if args.mode == "auto":
                 print(docker_message + " Using the local Python installation.", flush=True)
@@ -160,9 +198,13 @@ def main(argv=None):
                 "--", "--projects-dir", str(ROOT / "Projects"),
             ]
         print("Starting Chameleon." + (" Docker will keep it running in the background." if args.detach else " Keep this terminal open; Ctrl+C stops the dashboard."), flush=True)
-        if args.detach:
+        if using_docker:
+            if own_port:
+                print("Updating this checkout's running Docker dashboard...", flush=True)
             subprocess.run(command, cwd=ROOT, env=environment, check=True)
             compose_started = True
+            if not args.detach:
+                process = subprocess.Popen(["docker", "compose", "logs", "--follow", "chameleon"], cwd=ROOT, env=environment)
         else:
             process = subprocess.Popen(command, cwd=ROOT, env=environment)
             compose_started = using_docker

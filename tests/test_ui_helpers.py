@@ -2,11 +2,81 @@
 
 import tempfile
 import unittest
+import io
+import zipfile
 from pathlib import Path
 
 import pandas as pd
 
 from chameleon.ui import create_benchmark_project, validate_reviewed_variants
+
+
+class TestUIInputs(unittest.TestCase):
+    def upload(self, name, value):
+        stream = io.BytesIO(value)
+        stream.name = name
+        return stream
+
+    def test_mu_editor_uses_shared_parser_and_requires_baseline(self):
+        from chameleon.ui import parse_mu_grid
+        self.assertEqual(parse_mu_grid("0-1:0.25"), [0, .25, .5, .75, 1])
+        with self.assertRaisesRegex(ValueError, "μ=0"):
+            parse_mu_grid("0.25,1")
+
+    def test_stage_uploaded_assets_resolves_only_uploaded_references(self):
+        from chameleon.ui import stage_uploaded_assets
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("images/cats.png", b"image-content")
+        frame = pd.DataFrame({"asset_path": ["images/cats.png"]})
+        with tempfile.TemporaryDirectory() as directory:
+            result = stage_uploaded_assets(frame, [self.upload("media.zip", archive.getvalue())], directory)
+            self.assertEqual(Path(result.asset_path.iloc[0]).read_bytes(), b"image-content")
+            self.assertEqual(frame.asset_path.iloc[0], "images/cats.png")
+            with self.assertRaisesRegex(ValueError, "Upload the referenced"):
+                stage_uploaded_assets(pd.DataFrame({"asset_path": ["/etc/passwd"]}), [], directory)
+
+    def test_archive_cannot_escape_or_expand_past_limit(self):
+        from chameleon.ui import stage_uploaded_assets
+        for name, payload, limit in [("../escape", b"x", 50), ("huge", b"x" * 100, 10)]:
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr(name, payload)
+            with tempfile.TemporaryDirectory() as directory:
+                with self.assertRaises(ValueError):
+                    stage_uploaded_assets(pd.DataFrame({"asset_path": [name]}), [self.upload("media.zip", archive.getvalue())], directory, max_bytes=limit)
+
+    def test_archive_symlinks_and_duplicate_names_are_rejected(self):
+        from chameleon.ui import stage_uploaded_assets
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            entry = zipfile.ZipInfo("link")
+            entry.create_system = 3
+            entry.external_attr = 0o120777 << 16
+            bundle.writestr(entry, "/etc/passwd")
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "symbolic links"):
+                stage_uploaded_assets(pd.DataFrame({"asset_path": ["link"]}), [self.upload("media.zip", archive.getvalue())], directory)
+            with self.assertRaisesRegex(ValueError, "Duplicate uploaded"):
+                stage_uploaded_assets(pd.DataFrame({"asset_path": ["a.png"]}), [self.upload("a.png", b"x"), self.upload("a.png", b"y")], directory)
+
+    def test_preview_cannot_read_outside_the_project(self):
+        from types import SimpleNamespace
+        from chameleon.ui import resolve_project_asset
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "project"
+            root.mkdir()
+            outside = Path(directory) / "outside"
+            outside.write_text("private")
+            with self.assertRaisesRegex(ValueError, "inside the selected project"):
+                resolve_project_asset(SimpleNamespace(project_dir=root), outside)
+
+    def test_transform_parameters_must_be_an_object(self):
+        from chameleon.ui import parse_transform_parameters
+        self.assertEqual(parse_transform_parameters('{"max_radius": 2}'), {"max_radius": 2})
+        for value in ["[]", "null", "not-json"]:
+            with self.assertRaises(ValueError):
+                parse_transform_parameters(value)
 
 
 class TestUIReviewHelpers(unittest.TestCase):
@@ -109,3 +179,17 @@ class TestUIConnections(unittest.TestCase):
         with patch("chameleon.models.providers.create_target_adapter", return_value=TargetAdapter({}, complete_fn=lambda messages: "")):
             with self.assertRaisesRegex(ValueError, "returned no text"):
                 check_model_connection("test-model", "openai")
+
+    def test_media_connection_check_uses_question_asset_and_transport_settings(self):
+        from unittest.mock import MagicMock, patch
+        from chameleon.ui import check_model_connection
+        adapter = MagicMock(return_value="B")
+        adapter.__enter__.return_value = adapter
+        sample = {"question": "How many cats?", "choices": {"A": "One", "B": "Two"},
+                  "assets": [{"path": "/project/cats.png", "sha256": "a" * 64}]}
+        transport = {"max_asset_bytes": 12345}
+        with patch("chameleon.models.multimodal.create_multimodal_adapter", return_value=adapter) as create:
+            self.assertTrue(check_model_connection("vision-model", "openai", modality="image", sample=sample, transport=transport))
+        create.assert_called_once_with("vision-model", provider="openai", modality="image", base_url=None, api_key=None, settings=transport)
+        adapter.assert_called_once_with(sample["question"], sample["choices"], sample["assets"])
+        self.assertNotIn("correct_answer", str(adapter.call_args))

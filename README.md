@@ -1,59 +1,78 @@
 # Chameleon
 
-Chameleon measures how a language model’s multiple-choice accuracy changes when a question is rephrased. Starting with a question, its choices and a known answer, Chameleon changes only the question wording. It scores the original and the rewrites against the same key and pairs their responses by question ID. The **Chameleon Score (0–100)** summarizes accuracy across the requested distortion levels. The per-level curve and the individual answers show where performance changes.
+Chameleon benchmarks whether a model keeps answering correctly when the presentation of the same task changes. Start with your questions, fixed answer choices and known answers. Vary the wording, the accompanying media, or both. Review that each variant still has the same correct answer, then evaluate your model and inspect one **Chameleon Score from 0 to 100**, its uncertainty and the individual failures.
 
-The experiment is inspired by the Chameleon Benchmark Overfit Detector (C-BOD). In the paper, μ controls the rephrasing model’s sampling temperature. In this package, μ selects a rewrite instruction on a normalized 0–1 scale, and the generator sets temperature separately as a function of μ. The weighting and Chameleon Score are specific to this package. [C-BOD methodology, §3.1](https://arxiv.org/html/2502.07445v2#S3.SS1)
+The same kernel powers the **browser dashboard, CLI and Python API**. Executable modules cover **text, images, audio, video, time series and sensor tables**. Model connections reuse OpenAI and LiteLLM clients or an existing local server. Chameleon does not download or run a local model for you.
 
-## Start the benchmark dashboard
+## Start the dashboard
 
-A localhost link works only while Chameleon is running on your computer. Clone the repository, then use the launcher from a normal terminal:
+These changes are on the development branch linked from [PR #1](https://github.com/stevesolun/Chameleon/pull/1). Until merged, check out that branch explicitly:
 
 ```bash
-git clone https://github.com/stevesolun/Chameleon.git
+git clone --branch codex/chameleon-benchmark-workbench \
+  https://github.com/stevesolun/Chameleon.git
 cd Chameleon
 python3 start.py
 ```
 
-On Windows, use `py -3 start.py`. You can also double-click **Start Chameleon.command** on macOS or **Start Chameleon.cmd** on Windows. Python 3.9 or newer is required for the launcher; Python 3.11 or newer is recommended.
+The launcher uses Docker when its engine is available. Otherwise, it installs the application in the checkout's `.venv`. It opens the browser only after the dashboard responds. First startup needs internet access to download dependencies. Projects and reports persist in `Projects/`.
 
-The launcher checks whether Docker and Compose can run. If they are ready, it builds and starts the container. Otherwise, it creates or reuses this checkout’s `.venv` and installs the dashboard and model adapters there. First startup needs internet access to download dependencies. It opens the browser only after the dashboard responds to a health check. Keep the terminal open while working; Ctrl+C stops the server. Projects and reports persist in `Projects/`.
+On Windows, use `py -3 start.py`. The checkout also includes **Start Chameleon.command** for macOS and **Start Chameleon.cmd** for Windows. Python 3.9 or newer is required for the launcher; Python 3.11 or newer is recommended.
 
-In the dashboard, **upload your questions, connect a model, generate and review the rewrites, then run the benchmark**. Hosted models require your provider’s API key; local models require a running compatible server. The application does not download or start a local model itself.
-
-If startup fails, the terminal shows the reason. Run diagnostics without installing or launching anything:
+To keep Docker running after the terminal closes:
 
 ```bash
-python3 start.py --check
+python3 start.py --mode docker --detach
 ```
 
-Use `--mode docker` to require Docker, `--mode python` to use the local environment, or `--port 8502` when port 8501 is occupied. If an editor or agent sandbox blocks local sockets, run the launcher from your operating system’s regular Terminal or PowerShell.
+Use `--mode python` for native Python, `--port 8502` for another port, or `--check` for diagnostics. Run the launcher in your operating system's Terminal or PowerShell if an editor's sandbox blocks Docker or local ports. A localhost link only works while the server is running. Stop a detached Docker instance with `docker compose stop chameleon` from this checkout.
 
-To keep the Docker dashboard running after closing the terminal, use `python3 start.py --mode docker --detach`. The launcher still waits for the health check before opening the browser. Stop it later with `docker compose stop chameleon` from the checkout.
+## Where the settings are
 
-**Direct Docker startup** also works:
+**Create a project:** choose the modality, add your questions and any media files, select the target connection, and set the experiment's μ grid, variants per level, axis, transform, parameters and seed.
 
-```bash
-docker compose up --build
-```
+**Settings · μ & models:** inspect the saved configuration and edit it after creation. The same values are available through `chameleon settings`. Changes that invalidate existing variants require an explicit reset so old approvals cannot silently apply to a different experiment. Completed run reports retain their own evidence.
 
-Wait for the dashboard’s startup message, then open [localhost:8501](http://localhost:8501). Docker must remain running. You can stop it with Ctrl+C and resume with `docker compose up`.
+| Setting | Meaning |
+| --- | --- |
+| μ grid | Values from 0 to 1, including the unchanged baseline at 0. Use a preset or enter a custom grid. |
+| Variants per level | Rewrites or transformed assets per question at each nonzero μ. Baseline runs once per question. |
+| Axis | `question` changes wording; `media` changes the asset; `joint` changes both at the same μ. Text uses `question`. |
+| Transform and parameters | The modality-specific operation and its maximum severity. A μ of 1 means that configured maximum. |
+| Seed | Reproducibility for local random media transformations. Hosted model generation is not made deterministic by this seed. |
+| Generator | The model used to rewrite questions. Media-only transformations do not need it. |
+| Target | The model being evaluated. It must support the selected modality. |
+| Transport settings | Media byte limits, numeric-table character limits, unit metadata, and optional Gemini video sampling rate. Oversized inputs are rejected rather than truncated. |
 
-**Python installation without the launcher:**
+In **Distortion & review**, generate variants or import prepared ones, compare each question and asset with its original, then record a named review decision. In **Evaluate**, check the model connection and run the reviewed benchmark. In **Results**, inspect the score, accuracy by μ, coverage and failure pairs, or download the report bundle.
+
+## Install the CLI
+
+The dashboard and CLI operate on the same project directories. To install the CLI and all dashboard/provider dependencies from this checkout:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[all,ui,providers]'
-chameleon ui
+chameleon --help
 ```
 
-On Windows PowerShell, activate with `.\.venv\Scripts\Activate.ps1`. The optional `chameleon demo` command produces a synthetic example report without model requests. It is separate from the real benchmark workflow above.
+On Windows PowerShell, activate with `.\.venv\Scripts\Activate.ps1`. Video transformations also need `ffmpeg` and `ffprobe` on `PATH`; the Docker image includes them.
 
-## Run a benchmark from the command line
+With the Docker dashboard running, invoke the same commands inside its container:
 
-### 1. Prepare the CSV
+```bash
+docker compose exec chameleon chameleon --help
+docker compose exec chameleon chameleon list
+```
 
-Save a UTF-8 CSV with one row per original question. Here is a complete two-question example you can save as `questions.csv`.
+The mounted `/app/Projects` is the checkout's `Projects/`. To import a new dataset inside Docker, place its manifest and assets under that mounted directory, and pass their `/app/Projects/...` paths.
+
+## Run a text benchmark in the terminal
+
+### 1. Prepare your questions
+
+Save a UTF-8 file named `questions.csv`:
 
 ```csv
 question_id,subject,question,answer_options,correct_answer
@@ -61,155 +80,150 @@ math_01,Arithmetic,What is half of eighteen?,"{""A"":""Six"",""B"":""Nine"",""C"
 math_02,Arithmetic,Which number is the smallest prime?,"{""A"":""One"",""B"":""Two"",""C"":""Three""}",B
 ```
 
-| Column | What to enter |
-| --- | --- |
-| `question` | The question text. |
-| `answer_options` | A JSON object mapping two to eight option letters A–H to answer text. Double the inner quotation marks in CSV as shown above. |
-| `correct_answer` | Use one option letter for a single-answer benchmark. The OpenAI Batch path also supports comma-separated answer keys such as `"A, C"` and scores them as unordered sets. |
-| `question_id` | Optional. Supply a unique ID across all source files to track a question across runs. Import generates an ID when omitted. |
-| `subject` | Optional. A category such as Arithmetic for per-subject summaries. |
+`question`, `answer_options` and `correct_answer` are required. Choices are a JSON object mapping two to eight labels A–H to answer text. Use one correct label for a direct benchmark. A supplied `question_id` must be unique; otherwise import generates one. `subject` is optional. The importer also accepts TSV, JSON, JSONL and Excel files; repeat `--data` to import several manifests.
 
-### 2. Validate and create a project
+### 2. Create and inspect the experiment
 
-The example uses direct evaluation with `gpt-4o-mini`. For another target, use the model ID supplied by your provider or local server and follow the endpoint instructions below. These setup commands run locally.
+Set `MODEL_ID` to the exact model ID available in your account. The example uses OpenAI; other providers are listed below. Keep credentials in your environment or the project's local `.env`, not in the manifest or command history.
 
 ```bash
 chameleon validate --data questions.csv
-chameleon init --name first-run --model gpt-4o-mini --data questions.csv --preset quick --yes
-chameleon validate -p first-run
-```
-
-Repeat `--data` to import several files. The importer also accepts TSV, JSON, JSONL and Excel workbooks. The quick preset evaluates each original once, then one rewrite at each of μ = 0.3, 0.6 and 1.0. The two sample questions therefore produce eight target evaluations. For a complete sweep, use `--preset full`, which requests ten rewrites at each of ten nonzero levels (μ = 0.1 through 1.0), or 101 evaluations per question including baseline. To choose settings interactively, run `chameleon init`. Use `chameleon init --help` to see preset and override options.
-
-### 3. Check credentials and run each stage
-
-This example uses OpenAI for both roles, so it needs only `OPENAI_API_KEY` in your environment or `Projects/first-run/.env`. The generator receives original stems. The target receives each presented stem and its answer choices. Hosted providers can charge for both stages.
-
-```bash
+chameleon init --name first-run --modality text --data questions.csv \
+  --provider openai --model "$MODEL_ID" --mu 0,0.25,0.5,0.75,1 \
+  --distortions-per-question 2 --yes
+chameleon settings -p first-run
 chameleon doctor -p first-run
-chameleon distort -p first-run --provider openai --model gpt-4o-mini
 ```
 
-`doctor` reports the configured generator and target separately, including credential presence. Before the first override it shows the default Mistral generator. Running `chameleon distort -p first-run` with the default configuration uses that generator and requires `MISTRAL_API_KEY`. The explicit OpenAI command above uses the OpenAI credential. Account access and quotas are checked when a live stage contacts the provider. Before submitting evaluation, compare some entries in `Projects/first-run/distorted_data/distortions_complete.csv` with their originals. Check whether any quantities, qualifiers, or negations changed and whether the same choices still answer the question.
+`--mu` and the original `--miu` spelling are aliases. A range such as `0-1:0.1` is also accepted. The two questions above with two variants at four nonzero levels produce 18 target requests: two baselines and sixteen variants. The quick preset uses μ = 0, 0.3, 0.6, 1; the full preset uses 0 through 1 in steps of 0.1.
+
+Inspect or change the same settings used by the dashboard:
 
 ```bash
-chameleon evaluate -p first-run
+chameleon settings -p first-run --json
+chameleon settings -p first-run --mu 0,0.25,0.5,0.75,1 --seed 42
 ```
 
-Open the printed **`REPORT.md`** in the run directory under `Projects/first-run/results/direct/`. Alongside it, `results.csv` contains the scored rows, `score.json` the exact score and uncertainty, and `failures.csv` the original and rewritten prompts for each failure.
+If variants already exist, a change to their experimental design requires `--reset-variants`. Inspect the current configuration before resetting it. For media projects, the Settings tab also exposes **Transport settings JSON**; the equivalent CLI flag is `settings --transport JSON`. See [transport settings](docs/modalities.md#transport-settings).
 
-For the OpenAI Batch workflow, initialize the project with `--evaluation-mode batch` or select `--mode batch` at evaluation. Once that job finishes, `chameleon analyze -p first-run` reads `results/results.csv` locally and writes the charts, tables and executive report under `results/analysis/`. For project status, run `chameleon status -p first-run`. Projects are relative to the working directory by default. Pass the same `--projects-dir` to each command to use another location.
+### 3. Generate and review
 
-## Choose a target model
+`connect` makes an actual diagnostic request. `distort` makes model requests when the selected axis changes question wording. Hosted providers may charge for both operations.
 
-The generator and target can use the same model or different models. The provider names below work for both `distort` and direct `evaluate`. For native Claude, Gemini, Grok and OpenRouter access from a Python installation, install the provider adapters with `python -m pip install -e '.[providers]'`. The Docker image includes these adapters. Use the exact model ID available in your account or on your server.
+```bash
+chameleon connect -p first-run --role generator
+chameleon distort -p first-run --yes
+chameleon review -p first-run --export review.csv
+```
 
-| Target | CLI `--provider` | Default key variable | Model ID |
-| --- | --- | --- | --- |
-| OpenAI | `openai` | `OPENAI_API_KEY` | An OpenAI model ID |
-| Anthropic Claude | `anthropic` | `ANTHROPIC_API_KEY` | An Anthropic Claude model ID |
-| Google Gemini | `gemini` | `GEMINI_API_KEY` | A Gemini API model ID |
-| xAI Grok | `xai` (alias `grok`) | `XAI_API_KEY` | An xAI Grok model ID |
-| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | The model slug from OpenRouter, including its publisher |
-| Local or hosted OpenAI-compatible chat server | `openai-compatible` | Use `--api-key-env NAME` if the endpoint requires a key | The model ID exposed by that server |
+Read every generated variant alongside its original and fixed choices. Correct ambiguous wording or changed facts in the review file, then import the edited file. After checking every variant, record the approval:
 
-To compare targets, evaluate the **same saved variants** for each run. Here `CLAUDE_MODEL` and `GEMINI_MODEL` are shell variables you set to provider model IDs. Chameleon saves a separate report for each direct run. Compare its dataset fingerprint, score version, μ grid and review coverage with the other run before interpreting score differences.
+```bash
+chameleon review -p first-run --import review.csv
+chameleon review -p first-run --approve --all \
+  --reviewer "Your name" --reason "Checked each variant against the original facts, choices and answer."
+```
+
+Use `--question-id ID` instead of `--all` to select questions, or `--reject` to record a rejection. Approval is tied to the exact reviewed content. Editing a question or replacing an asset requires another review. The target never receives the answer key or review explanation.
+
+### 4. Evaluate and read the report
+
+```bash
+chameleon connect -p first-run --role target
+chameleon evaluate -p first-run
+chameleon report -p first-run --failures 10
+chameleon report -p first-run --json > report.json
+```
+
+Evaluation prints its report in the terminal. `report` reopens the latest saved run; use `--run RUN_ID` for an earlier one. The terminal report includes the Chameleon Score, confidence interval, baseline accuracy, response/review coverage, per-μ results and paired failures. It reads the same output as the dashboard. JSON output contains `run_directory`, `summary` and `failures`.
+
+Each run under `Projects/first-run/results/direct/` also contains `REPORT.md`, `score.json`, `results.csv` and `failures.csv`. Incomplete evaluations withhold the headline score. An explicit `--allow-unreviewed` run is exploratory and reports its provisional status.
+
+## Run a media benchmark
+
+Add `asset_path` and a nonblank `invariants` description to each question row. Relative paths resolve against the manifest's directory. The importer copies each asset into the project and records its content hash. See the [media manifest example and format requirements](docs/modalities.md#input-manifest).
+
+For a reviewed image dataset in `image_questions.csv`, this experiment changes the images while keeping question wording unchanged:
+
+```bash
+chameleon init --name image-run --modality image --data image_questions.csv \
+  --provider openai --model "$VISION_MODEL" --mu 0,0.25,0.5,0.75,1 \
+  --axis media --transform blur --parameters '{"max_radius":2}' --seed 42 --yes
+chameleon settings -p image-run
+chameleon distort -p image-run --yes
+chameleon review -p image-run --export image-review.csv
+```
+
+Review the original and transformed assets in the dashboard or open the asset paths listed in the exported CSV. Record approvals, then use the same `evaluate` and `report` commands as for text. Use `--axis question` to change wording while preserving the asset, or `--axis joint` to change both at the same μ.
+
+| Modality | Built-in media transforms | Main input requirement |
+| --- | --- | --- |
+| `image` | Blur, brightness | PNG, JPEG or WebP |
+| `audio` | Gain, bounded noise | Uncompressed PCM WAV |
+| `video` | Blur, brightness | MP4, MOV or WebM; FFmpeg required |
+| `time_series` | Bounded jitter | Numeric CSV with an unchanged first time/index column |
+| `sensor` | Bounded jitter | Recorded sensor CSV with an unchanged first time/index column |
+
+The [modality guide](docs/modalities.md) lists exact transform IDs, parameter names, invariants, format limits and model transport support. The sensor module handles recorded measurements; it does not control physical hardware.
+
+## Connect hosted or local models
+
+The generator and target can use the same or different models. Text connectivity is implemented for the providers below. Media support depends on both the provider transport and selected model; consult the [transport matrix](docs/modalities.md#provider-transport-matrix).
+
+| Provider | CLI value | Default credential variable |
+| --- | --- | --- |
+| OpenAI | `openai` | `OPENAI_API_KEY` |
+| Anthropic Claude | `anthropic` | `ANTHROPIC_API_KEY` |
+| Google Gemini | `gemini` | `GEMINI_API_KEY` |
+| xAI Grok | `xai` or `grok` | `XAI_API_KEY` |
+| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` |
+| Existing compatible server | `openai-compatible` | Explicit `--api-key-env NAME` if needed |
+
+The Docker image includes the provider adapters. An existing Python installation can add them with `python -m pip install -e '.[providers]'`. Use provider model IDs exactly, including publisher prefixes when required by OpenRouter.
+
+For a local model, start LM Studio, llama.cpp, vLLM or another server with the required compatible API, then use its served model ID and address:
+
+```bash
+chameleon init --name local-run --data questions.csv --yes \
+  --provider openai-compatible --model "$LOCAL_MODEL" \
+  --base-url http://localhost:1234/v1
+chameleon connect -p local-run
+```
+
+A server without authentication needs no key. From the Docker container, a model on the host is reached through `http://host.docker.internal:1234/v1`; the server must listen on an interface reachable from the container. Chameleon does not borrow an unrelated cloud key for a custom server.
+
+To compare targets, evaluate the same saved, reviewed variants rather than generating a different benchmark for each model:
 
 ```bash
 chameleon evaluate -p first-run --provider anthropic --model "$CLAUDE_MODEL"
 chameleon evaluate -p first-run --provider gemini --model "$GEMINI_MODEL"
 ```
 
-For a fully local run, start a server exposing OpenAI-compatible chat completions, set `LOCAL_MODEL` to its served model ID and create a fresh project. The following example uses port 1234. Generate the rewrites, review them in the dashboard, then evaluate the target. A server without authentication needs no API key.
+Compare score versions and experiment fingerprints before interpreting score differences.
 
-```bash
-chameleon init --name local-run --data questions.csv --yes --model "$LOCAL_MODEL" \
-  --provider openai-compatible --base-url http://localhost:1234/v1
-chameleon distort -p local-run --provider openai-compatible --model "$LOCAL_MODEL" \
-  --base-url http://localhost:1234/v1
-# After reviewing the rewrites
-chameleon evaluate -p local-run
-```
+## Interpret the score
 
-To save a provider choice, supply `--provider` and `--model` during scripted `init`. A compatible endpoint also needs `--base-url`. `--api-key-env` takes the **name** of an environment variable. Use the same flags with `distort` to select the generator. Project configuration stores provider settings and credential variable names. You can also import externally prepared rewrites in the review interface. From the Docker dashboard, a model on the host at port 1234 is reached via `http://host.docker.internal:1234/v1`. The host server must listen on an interface reachable from the container.
+At each μ, Chameleon averages correctness across a question's variants, then averages questions. The headline score is 100 times the level accuracies weighted by `exp(2μ)`. Higher μ levels receive more weight. The 95% bootstrap interval resamples whole questions with their variants, rather than treating correlated rewrites as independent observations.
 
-### Use a Python model adapter
+Read the score with baseline accuracy, response coverage, review coverage and the accuracy curve. A model that answers half of the questions correctly at every level scores 50/100 despite having no degradation. Baseline agreement includes consistently wrong answers; correctness retention describes questions that were answered correctly at baseline.
 
-If your target uses another protocol, supply a Python function that accepts a question and a dictionary of choices and returns one option letter. The function receives the rewritten stem and choices only. This runnable example scores a first-choice baseline against the offline demo questions. Replace `first_choice` with your inference function to evaluate your model.
+A transport failure leaves the run incomplete. An invalid answer format counts as incorrect. A review rejection means the transformation needs repair, not that the target failed the original task. The report exposes original/variant pairs, media hashes and transformation provenance so those cases can be inspected.
 
-```python
-from chameleon.kernel import BenchmarkKernel
+One modality's μ schedule is not calibrated to another's. Image blur and audio noise can use the same numerical range without being equally difficult. Compare matched experiments and keep separate modality results visible. Robustness under tested changes is evidence about those tasks, not proof of general understanding.
 
-def first_choice(question, choices):
-    return next(iter(choices))
+## Existing CLI and batch workflows
 
-kernel = BenchmarkKernel(projects_dir="Projects")
-project = kernel.load_project("demo")
-outputs = kernel.evaluate(
-    project,
-    model="first-choice",
-    provider="python",
-    answer_fn=first_choice,
-    require_review=False,  # The bundled example has no recorded human review.
-)
-print(outputs["report"])
-```
+The existing CLI remains available. `list`, `status`, `doctor`, `edit`, `config`, `delete` and `workflow` continue to manage projects. A normal `workflow` run that generates new variants pauses for review before evaluation. Use `--allow-unreviewed` only for an explicit exploratory run; its report remains provisional. `chameleon modules` lists the executable modules; add `--json` for machine-readable output. `settings` controls one experiment's saved design; `config` is the existing global configuration command. Use `chameleon COMMAND --help` for all flags.
 
-## Review questions in the browser
+The OpenAI Batch path is for text projects. Select `--evaluation-mode batch` during initialization or `--mode batch` during evaluation. After the job completes, `chameleon analyze -p NAME` writes the legacy charts and `EXECUTIVE_REPORT.md` under `results/analysis/`. Batch CRI weights response rows within each μ; the direct Chameleon Score balances original questions. Batch intervals resample rows, and its McNemar comparisons use one variant per question with unadjusted p-values. Treat those analyses as exploratory when repeated variants or multiple comparisons matter.
 
-```bash
-python -m pip install -e '.[all,ui,providers]'
-chameleon ui --projects-dir Projects --port 8501
-```
+The optional `chameleon demo` command is an explicitly synthetic offline fixture for installation checks. It is separate from the real benchmark workflow.
 
-Open the local URL printed by the command. Upload your questions and select a grid, then choose a generator or import rewrites. The generator and target selectors each accept hosted providers or a local compatible endpoint. Keys entered in the dashboard apply to the browser session. In the review table, compare each rewrite with the original, verify the fixed choices and key, and edit or approve the text. Select your target endpoint to evaluate the reviewed questions. The results view includes the score, accuracy by μ, coverage and downloadable reports.
+## Architecture, research and license
 
-To supply prepared rewrites, use the demo’s `distorted_data/distortions_complete.csv` as a column template. Supply `question_id`, `question_text` (the original), `distorted_question` (the presented version), `options_json`, `answer` and `miu`. Include one exact original at μ = 0 per question and cover the project’s configured levels for every ID. Import the CSV in the review tab, then approve the rewrites there.
+See [kernel and module architecture](docs/architecture.md), [modality details](docs/modalities.md) and [contributing](CONTRIBUTING.md).
 
-## Read the results
-
-For **direct evaluations**, open `REPORT.md` and `score.json` in the run’s output directory. The report pairs each original with its variants. Per level, it averages correctness across each question’s variants before averaging questions. The headline score weights these level accuracies by `exp(2μ)`. Baseline agreement measures how often the same answer recurs, including when the original answer was wrong. The separate retention metric measures how often the model stays correct on questions it originally answered correctly. The 95% interval resamples whole questions with all their variants together. It describes uncertainty across the sampled questions, conditional on the chosen prompts, evaluator and reviewed variants. A small or unrepresentative dataset limits what that interval can establish.
-
-Check response coverage and review status alongside the headline. A transport failure leaves the run incomplete. A response in an invalid format counts as incorrect. Inspect `failures.csv` against the corresponding row in `results.csv`; a changed negation or shifted quantity can explain an apparent model error. With unreviewed paraphrases, the score is provisional. Structural validation checks IDs, levels, fixed choices and answer keys. Human review checks whether each rewrite still expresses the intended question.
-
-For **OpenAI Batch results and the bundled demo**, use the files listed below in `results/analysis/`.
-
-Start with **accuracy at μ = 0** and the **accuracy curve**. Here μ (stored as `miu`) selects the rewrite instruction. At 0 the question is unchanged. At 0.1–0.3 the generator asks for small vocabulary changes. At 0.7–0.9 it permits extensive restructuring. At 1.0 it requests the strongest readable rewrite and permits a minor, unambiguous typo in an ordinary word. All levels aim to preserve the same correct answer. Actual rewrites can differ in difficulty or meaning even at the same μ. Review the texts before attributing a change to model behavior.
-
-| Question | File in `results/analysis/` | How to read it |
-| --- | --- | --- |
-| Does accuracy change? | `01_accuracy_by_miu.csv` and `.png` | Compare the fraction of correct responses at each level with baseline. A move from 80% to 70% is a 10 percentage point decrease. |
-| Which subjects change most? | `02_accuracy_by_subject_miu.csv`, `02_subject_miu_heatmap.png`, `09_delta_accuracy_heatmap.csv` | Inspect each subject’s baseline, sample size and change. The delta CSV stores differences in accuracy fractions. |
-| How does a model score across levels? | `03_chameleon_robustness_index.csv`, `05_model_comparison.csv` | Compare the Chameleon Robustness Index (CRI) on matched items, variants and μ levels. Read it alongside baseline accuracy. |
-| How steep is the trend? | `04_elasticity.csv` and `.png` | A fitted slope of −0.05 means −0.5 percentage points in accuracy per 0.1 increase in μ. A flat slope can occur at any accuracy level. |
-| Which errors deserve review? | `06_error_taxonomy.json`, `07_confusion_clusters.json`, `10_question_difficulty_tiers.json` | Inspect response formats, groups of similar failed questions and examples with pronounced accuracy changes. |
-| How uncertain are the estimates? | `08_bootstrap_intervals.csv`, `11_mcnemar_distortion.csv`, `12_mcnemar_subject.csv` | Read the number of paired questions and the direction of the accuracy change alongside each p-value. McNemar tables appear when enough pairs are available. |
-| Where is the overview? | `EXECUTIVE_REPORT.md`, `13_key_insights.png` | Read the report alongside the scored rows to investigate individual cases. |
-
-**Score.** In the batch and demo reports, the Chameleon Score equals `100 × CRI`. CRI is a weighted mean of the per-level accuracies. For the observed levels in a group, the weight at μ is `exp(2μ) / sum(exp(2μ))`. With both endpoints present, μ = 1.0 receives about 7.39 times the weight of baseline. CRI measures absolute accuracy under that weighting. A model with 50% accuracy at every level scores 50/100 and shows zero change from baseline. Batch CRI weights response rows equally within μ. Direct scoring weights original questions equally within μ. Compare score versions and the dataset fingerprint when comparing runs, especially when question counts or variants differ. A low score can therefore reflect weak baseline performance, sensitivity to rewriting, or both.
-
-**Question tiers** compare each question’s mean correctness at the lowest and highest observed μ. The “Chameleon Breaker” label flags baseline accuracy ≥70% and high-μ accuracy <30%. With one response at each level, even a single correct-to-incorrect switch meets the rule. Inspect the rewrite and response before drawing conclusions about how the model reasoned.
-
-**Statistical scope of the batch analysis.** The `chameleon analyze` report bootstraps response rows within each model and μ level. Multiple paraphrases of one original can be correlated, which can make these intervals too narrow. This report’s McNemar tests pair each original with the first available variant at each comparison level and report unadjusted p-values. The global test needs at least 10 paired questions and the per-subject test needs at least 5. Use the paired results for exploratory comparisons and account for repeated variants and multiple testing in formal studies.
-
-## Run CLI commands in Docker
-
-The `chameleon` Compose service publishes the dashboard on the loopback interface and mounts `./Projects` as `/app/Projects`. To use another host port, set `CHAMELEON_PORT=8502` in the checkout’s Compose `.env` file and open `http://localhost:8502`. From the checkout, you can also run CLI commands against those projects.
-
-```bash
-docker compose run --rm chameleon chameleon demo --project docker-demo
-docker compose run --rm chameleon chameleon status -p docker-demo
-```
-
-For hosted runs, supply the provider’s key through the shell or Compose environment. Use a compatible endpoint to connect a model already running on your host or a remote machine.
-
-## How modules fit together
-
-The kernel selects the benchmark module for each project's modality. The text module runs today. It validates the questions, creates and reviews variants, then sends each question and its fixed choices through the selected target adapter. See the [kernel and text module guide](docs/architecture.md) for the Python extension points.
-
-The [modality design](docs/modalities.md) describes the proposed image, audio, video, time-series and sensor modules, including separate strengths for changes to the question and changes to the media. Each module needs a way to verify that the evidence for the original answer survives the transformation.
-
-## Citation and license
+The project is inspired by [Cohen-Inger et al., *Forget What You Know about LLMs Evaluations – LLMs are Like a Chameleon* (2025)](https://arxiv.org/abs/2502.07445). In this package, μ is a normalized rewrite/transform strength, not an API temperature setting. The Chameleon Score and its weighting are package-specific choices.
 
 ```bibtex
 @software{chameleon2025,
@@ -220,6 +234,4 @@ The [modality design](docs/modalities.md) describes the proposed image, audio, v
 }
 ```
 
-For the research motivation, see [Cohen-Inger et al., *Forget What You Know about LLMs Evaluations – LLMs are Like a Chameleon* (2025)](https://arxiv.org/abs/2502.07445).
-
-See the [contributor guide](CONTRIBUTING.md) and [MIT license](LICENSE).
+[MIT license](LICENSE).

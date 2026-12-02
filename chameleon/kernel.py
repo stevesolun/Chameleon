@@ -25,9 +25,8 @@ class BenchmarkModule(Protocol):
 class BenchmarkKernel:
     """Coordinate registered benchmark modules without coupling callers to them.
 
-    `modules=None` installs the working text module. An explicit iterable supplies
-    a custom registry, useful for independent plugins and isolated tests. Planned
-    modalities are never registered as though they were implemented.
+    `modules=None` installs the executable text and media modules. An explicit
+    iterable supplies a custom registry for independent plugins and isolated tests.
     """
 
     def __init__(self, projects_dir="Projects", modules: Optional[Iterable[BenchmarkModule]] = None):
@@ -35,7 +34,8 @@ class BenchmarkKernel:
         self._modules = {}
         if modules is None:
             from chameleon.modules.text import TextModule
-            modules = [TextModule()]
+            from chameleon.modules.media import MediaModule
+            modules = [TextModule(), *(MediaModule(kind) for kind in ("image", "audio", "video", "time_series", "sensor"))]
         for module in modules:
             self.register_module(module)
 
@@ -83,20 +83,184 @@ class BenchmarkKernel:
         return self._module(modality).validate_input(data)
 
     def create_project(
-        self, data, name, model, levels, variants=1, *, modality="text", provider="openai", base_url=None
+        self, data, name, model, levels, variants=1, *, modality="text", provider="openai", base_url=None,
+        experiment=None,
     ):
+        from chameleon.core.experiment import normalize_experiment, validate_design
+        levels, variants = validate_design(levels, variants)
+        extra = {}
+        if modality in ("text", "image", "audio", "video", "time_series", "sensor"):
+            extra["experiment"] = normalize_experiment(modality, experiment)
+        elif experiment is not None:
+            extra["experiment"] = experiment
         return self._module(modality).create_project(
             data, name=name, model=model, projects_dir=self.projects_dir,
-            levels=levels, variants=variants, provider=provider, base_url=base_url,
+            levels=levels, variants=variants, provider=provider, base_url=base_url, **extra,
         )
+
+    def get_settings(self, project):
+        from chameleon.core.experiment import get_experiment_settings
+        return get_experiment_settings(project)
+
+    def configure(self, project, *, levels=None, variants=None, axis=None, transform=None,
+                  seed=None, parameters=None, generator=None, target=None, transport=None, reset_variants=False):
+        """Validate settings before changing files; archive drafts when design changes."""
+        import shutil
+        from datetime import datetime, timezone
+        from uuid import uuid4
+        from chameleon.core.experiment import normalize_connection, normalize_experiment, validate_design
+        from chameleon.models.multimodal import normalize_transport_settings
+
+        current = self.get_settings(project)
+        new_levels, new_variants = validate_design(
+            current["levels"] if levels is None else levels,
+            current["variants"] if variants is None else variants,
+        )
+        settings = {key: current[key] for key in ("axis", "transform", "seed", "parameters")}
+        if transform is not None and transform != current["transform"] and parameters is None:
+            settings["parameters"] = {}
+        for key, value in {"axis": axis, "transform": transform, "seed": seed, "parameters": parameters}.items():
+            if value is not None:
+                settings[key] = value
+        settings = normalize_experiment(current["modality"], settings)
+        generator = normalize_connection(generator, current["generator"], generator=True)
+        target = normalize_connection(target, current["target"])
+        transport = normalize_transport_settings(current["transport"] if transport is None else transport)
+        changed = (new_levels != current["levels"] or new_variants != current["variants"]
+                   or any(settings[k] != current[k] for k in settings))
+        drafts = [path for path in project.distorted_data_dir.iterdir() if path.name != ".gitkeep"]
+        if changed and drafts and not reset_variants:
+            raise ValueError("Changing μ, variants or transforms requires resetting generated variants. Use reset_variants=True / --reset-variants; previous results remain available.")
+        archive = None
+        if changed and drafts:
+            archive = project.project_dir / "variant_history" / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid4().hex[:8])
+            archive.mkdir(parents=True)
+        engine = {"vendor": generator["provider"], "provider": generator["provider"],
+                  "model_name": generator["model"], "api_base_url": generator["base_url"],
+                  "base_url": generator["base_url"], "api_key_env_var": generator["api_key_env"],
+                  "api_key_env": generator["api_key_env"]}
+        try:
+            if archive is not None:
+                for path in drafts:
+                    shutil.move(str(path), archive / path.name)
+            project.update_user_config({
+                "experiment": settings,
+                "transport": transport,
+                "distortion": {"miu_values": new_levels, "distortions_per_question": new_variants, "engine": engine},
+                "target_model": {"provider": target["provider"], "vendor": target["provider"],
+                                 "name": target["model"], "base_url": target["base_url"],
+                                 "api_key_env": target["api_key_env"]},
+            })
+        except Exception:
+            if archive is not None:
+                for path in archive.iterdir():
+                    shutil.move(str(path), project.distorted_data_dir / path.name)
+                archive.rmdir()
+            raise
+        return self.load_project(project.config.project_name)
+
+    def load_variants(self, project):
+        import pandas as pd
+        path = project.distorted_data_dir / "distortions_complete.csv"
+        if not path.is_file():
+            raise FileNotFoundError("Generate or import variants before review or evaluation.")
+        return pd.read_csv(path, keep_default_na=False, dtype={"question_id": str, "distortion_id": str})
+
+    def save_variants(self, project, data, question_ids=None):
+        """Save edits without trusting approval labels imported from another file."""
+        import pandas as pd
+        from chameleon.core.experiment import REVIEW_FIELDS, variant_fingerprint, validate_review_bindings, write_variants_atomic
+        candidate = self.validate_variants(project, data, question_ids)
+        path = project.distorted_data_dir / "distortions_complete.csv"
+        old = self.load_variants(project) if path.is_file() else pd.DataFrame()
+        decisions = {}
+        if not old.empty:
+            for _, row in validate_review_bindings(old).iterrows():
+                if row.semantic_review in ("approved", "rejected"):
+                    decisions[variant_fingerprint(row)] = {key: row.get(key, "") for key in REVIEW_FIELDS}
+        for field in REVIEW_FIELDS:
+            candidate[field] = "unreviewed" if field == "semantic_review" else ""
+        for index, row in candidate.iterrows():
+            if row.miu == 0:
+                candidate.at[index, "semantic_review"] = "baseline"
+            else:
+                for field, value in decisions.get(variant_fingerprint(row), {}).items():
+                    candidate.at[index, field] = value
+        if question_ids is not None and not old.empty:
+            candidate = pd.concat([old.loc[~old.question_id.isin(question_ids)], candidate], ignore_index=True)
+        write_variants_atomic(path, candidate)
+        return candidate
+
+    def review_variants(self, project, data=None, *, reviewer, reason, approved=True,
+                        question_ids=None, distortion_ids=None):
+        """Record explicit review of exact rows; no other pending row is approved."""
+        from datetime import datetime, timezone
+        from chameleon.core.experiment import REVIEW_FIELDS, variant_fingerprint, validate_review_bindings, write_variants_atomic
+        if not isinstance(reviewer, str) or not reviewer.strip() or not isinstance(reason, str) or not reason.strip():
+            raise ValueError("Provide a reviewer name and a reason for the decision.")
+        if not isinstance(approved, bool):
+            raise ValueError("approved must be a boolean.")
+        if data is not None:
+            self.save_variants(project, data, question_ids=question_ids)
+        frame = self.load_variants(project)
+        mask = frame.miu.ne(0)
+        if question_ids is not None:
+            if not set(question_ids) <= set(frame.question_id):
+                raise ValueError("Review selection contains unknown question IDs.")
+            mask &= frame.question_id.isin(question_ids)
+        if distortion_ids is not None:
+            if not set(map(str, distortion_ids)) <= set(frame.distortion_id.astype(str)):
+                raise ValueError("Review selection contains unknown distortion IDs.")
+            mask &= frame.distortion_id.astype(str).isin(list(map(str, distortion_ids)))
+        if not mask.any():
+            raise ValueError("Select at least one nonbaseline variant to review.")
+        selected_questions = frame.loc[mask, "question_id"].unique().tolist()
+        validated = self.validate_variants(project, frame.loc[frame.question_id.isin(selected_questions)], selected_questions)
+        # Copy canonical representations back before hashing, retaining other unfinished questions.
+        frame = frame.loc[~frame.question_id.isin(selected_questions)]
+        import pandas as pd
+        frame = pd.concat([frame, validated], ignore_index=True)
+        frame = validate_review_bindings(frame)
+        for field in REVIEW_FIELDS:
+            if field not in frame:
+                frame[field] = ""
+        mask = frame.question_id.isin(selected_questions) & frame.miu.ne(0)
+        if distortion_ids is not None:
+            mask &= frame.distortion_id.astype(str).isin(list(map(str, distortion_ids)))
+        for index, row in frame.loc[mask].iterrows():
+            frame.at[index, "semantic_review"] = "approved" if approved else "rejected"
+            frame.at[index, "review_fingerprint"] = variant_fingerprint(row)
+            frame.at[index, "reviewer"] = reviewer.strip()
+            frame.at[index, "review_reason"] = reason.strip()
+            frame.at[index, "reviewed_at"] = datetime.now(timezone.utc).isoformat()
+        write_variants_atomic(project.distorted_data_dir / "distortions_complete.csv", frame)
+        return frame
+
+    def latest_report(self, project, run=None):
+        """Return one report directory inside this project, never an arbitrary path."""
+        candidates = [path.parent for path in project.results_dir.rglob("score.json") if (path.parent / "REPORT.md").is_file()]
+        if run is not None:
+            if not isinstance(run, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", run):
+                raise ValueError("Pass a saved run name, not a filesystem path.")
+            candidates = [path for path in candidates if path.name == run]
+        if not candidates:
+            raise FileNotFoundError("No saved benchmark report found. Run an evaluation first.")
+        return max(candidates, key=lambda path: (path / "score.json").stat().st_mtime_ns)
 
     def validate_variants(self, project, data, question_ids=None):
         return self._module(project.config.modality).validate_variants(project, data, question_ids)
 
     def generate_variants(
-        self, project, model="mistral-small-latest", api_key=None, *, provider="mistral", base_url=None,
+        self, project, model=None, api_key=None, *, provider=None, base_url=None,
         progress_callback=None,
     ):
+        if hasattr(project, "get_user_config"):
+            saved = self.get_settings(project)["generator"]
+            model = model or saved["model"]
+            if provider is None:
+                provider, base_url = saved["provider"], base_url or saved["base_url"]
+        else:
+            model, provider = model or "mistral-small-latest", provider or "mistral"
         return self._module(project.config.modality).generate_variants(
             project, model=model, api_key=api_key, provider=provider, base_url=base_url,
             progress_callback=progress_callback,
@@ -112,6 +276,10 @@ class BenchmarkKernel:
         may set `require_review=False` for exploratory work; the score report still
         exposes the review coverage and its interpretation limits.
         """
+        if hasattr(project, "get_user_config"):
+            from chameleon.core.experiment import validate_review_bindings
+            data = self.load_variants(project) if data is None else data
+            data = validate_review_bindings(self.validate_variants(project, data), strict=require_review)
         return self._module(project.config.modality).evaluate(
             project, data=data, model=model, provider=provider, base_url=base_url,
             api_key=api_key, answer_fn=answer_fn, progress_callback=progress_callback,

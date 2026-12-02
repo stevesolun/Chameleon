@@ -12,6 +12,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 import pandas as pd
+from uuid import uuid4
 
 from chameleon.core.schemas import (
     ProjectConfig, 
@@ -232,8 +233,12 @@ __pycache__/
         """Create user config.yaml file."""
         config_path = self.project_dir / self.USER_CONFIG_FILE
         
-        with open(config_path, 'w', encoding='utf-8') as f:
-            yaml.dump(config, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+        temporary = config_path.with_name(config_path.name + "." + uuid4().hex + ".tmp")
+        try:
+            temporary.write_text(yaml.safe_dump(config, default_flow_style=False, allow_unicode=True, sort_keys=False), encoding="utf-8")
+            temporary.replace(config_path)
+        finally:
+            temporary.unlink(missing_ok=True)
     
     @classmethod
     def load(cls, project_path: Path) -> "Project":
