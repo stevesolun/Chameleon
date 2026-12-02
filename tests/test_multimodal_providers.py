@@ -127,7 +127,7 @@ class MultimodalProviderTests(unittest.TestCase):
                 adapter = create_multimodal_adapter("model", modality=modality, settings={"units": {"temperature": "C"}})
                 adapter("Which is warmer?", self.options, [self.csv])
             prompt = delegate.complete.call_args.args[0][1]["content"]
-            self.assertIn(self.csv.read_text(), prompt)
+            self.assertIn(self.csv.read_bytes().decode("utf-8"), prompt)
             self.assertIn('"temperature": "C"', prompt)
             self.assertIn("2 rows", prompt)
 

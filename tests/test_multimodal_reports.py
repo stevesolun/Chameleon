@@ -143,7 +143,7 @@ class MultimodalReportTests(unittest.TestCase):
                                        "transport": "python-callable", "api_key": "DO-NOT-EXPORT"}
         with tempfile.TemporaryDirectory() as directory:
             paths = write_benchmark_report(data, directory)
-            score = json.loads(paths["score"].read_text())
+            score = json.loads(paths["score"].read_text(encoding="utf-8"))
             exported = pd.read_csv(paths["results"], keep_default_na=False)
             restored = summarize_results(exported, bootstrap_samples=100)
             self.assertEqual(score["experiment_sha256"], restored["experiment_sha256"])
@@ -154,11 +154,11 @@ class MultimodalReportTests(unittest.TestCase):
             failures = pd.read_csv(paths["failures"])
             self.assertEqual(failures.iloc[0].asset_sha256, data.loc[1, "asset_sha256"])
             self.assertEqual(failures.iloc[0].failure_type, "correct_at_baseline_wrong_after_perturbation")
-            report = paths["report"].read_text()
+            report = paths["report"].read_text(encoding="utf-8")
             self.assertIn("Question μ", report)
             self.assertIn(data.loc[1, "original_asset_sha256"], report)
             for path in paths.values():
-                self.assertNotIn("DO-NOT-EXPORT", Path(path).read_text())
+                self.assertNotIn("DO-NOT-EXPORT", Path(path).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

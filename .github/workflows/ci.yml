@@ -39,9 +39,6 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install package and offline test dependencies
         run: python -m pip install -e ".[dev,analysis,ui,media]"
-      - name: Install full video transform runtime
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install native provider adapters for offline SDK integration tests
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
         run: python -m pip install -e ".[providers]"
@@ -122,6 +119,12 @@ jobs:
           docker compose exec -T --workdir /tmp chameleon \
             chameleon demo --project docker-demo --projects-dir /app/Projects
           test -f Projects/docker-demo/results/analysis/EXECUTIVE_REPORT.md
+      - name: Exercise installed media modules including full video
+        run: |
+          docker compose exec -T chameleon ffmpeg -version
+          docker compose exec -T chameleon ffprobe -version
+          docker compose cp tests/test_media_modules.py chameleon:/tmp/test_media_modules.py
+          docker compose exec -T chameleon python -m unittest discover -s /tmp -p test_media_modules.py -v
       - name: Collect dashboard logs
         if: always()
         run: docker compose logs chameleon
