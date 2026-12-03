@@ -6,6 +6,7 @@ is written to disk. Losing the passphrase means losing access to saved keys.
 """
 
 import base64
+import errno
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -125,24 +126,35 @@ def _atomic(path, content):
         temporary.unlink(missing_ok=True)
 
 
+def _acquire_windows_lock(stream):
+    """Inspect metadata, never read a byte that another writer may have locked."""
+    import msvcrt
+    try:
+        if os.fstat(stream.fileno()).st_size == 0:
+            stream.write(b"0")
+            stream.flush()
+        stream.seek(0)
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as error:
+        if isinstance(error, PermissionError) or error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or getattr(error, "winerror", None) in (5, 32, 33):
+            raise StorageBusyError("Storage is being updated by another session. Retry shortly.") from None
+        raise StorageError("The storage lock could not be acquired safely.") from None
+
+
 @contextmanager
 def _lock(root, name):
     _directory(root)
     path = root / name
     _check_file(path)
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    stream = os.fdopen(descriptor, "r+b")
+    # Unbuffered writes ensure an initialization error cannot be repeated by
+    # close() and replace the safe busy/error raised during acquisition.
+    stream = os.fdopen(descriptor, "r+b", buffering=0)
     acquired = False
     try:
         if os.name == "nt":
             import msvcrt
-            if not stream.read(1):
-                stream.write(b"0"); stream.flush()
-            stream.seek(0)
-            try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError:
-                raise StorageBusyError("Storage is being updated by another session. Retry shortly.") from None
+            _acquire_windows_lock(stream)
         else:
             import fcntl
             os.fchmod(stream.fileno(), 0o600)

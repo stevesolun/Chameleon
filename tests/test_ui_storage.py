@@ -27,6 +27,14 @@ def start(directory, monkeypatch):
     return app
 
 
+def vault_unlock(app):
+    return next(item for item in app.button if item.label in ("Unlock saved keys", "Create encrypted key vault"))
+
+
+def vault_save(app):
+    return next(item for item in app.button if item.label in ("Save API key", "Replace saved API key"))
+
+
 def test_setup_draft_survives_new_session_and_discard_clears_saved_inputs(tmp_path, monkeypatch):
     app = start(tmp_path, monkeypatch)
     app.radio(key="setup_input_method").set_value("Paste CSV").run(timeout=30)
@@ -64,7 +72,7 @@ def test_stale_ui_draft_does_not_overwrite_another_session(tmp_path, monkeypatch
     app.text_input(key="new_project_name").set_value("first").run(timeout=30)
     store = DraftStore(tmp_path)
     saved = store.load()
-    changed = dict(saved["state"], new_project_name="other-session")
+    changed = dict(saved["state"], new_project_name="other-session", setup_input_method="Paste CSV", questions_csv=source().to_csv(index=False))
     store.save(changed, expected_revision=saved["revision"])
     app.number_input(key="new_variants").set_value(2).run(timeout=30)
     assert any("another session" in item.value for item in app.error)
@@ -72,6 +80,8 @@ def test_stale_ui_draft_does_not_overwrite_another_session(tmp_path, monkeypatch
     app.button(key="draft_reload").click().run(timeout=30)
     assert not app.exception
     assert app.text_input(key="new_project_name").value == "other-session"
+    assert next(item for item in app.text_area if item.label == "Paste your questions CSV").value == source().to_csv(index=False)
+    assert store.load()["state"]["questions_csv"] == source().to_csv(index=False)
 
 
 @pytest.mark.parametrize("state", [{"setup_step": "oops"}, {"setup_step": 99}, {"new_variants": 0},
@@ -142,19 +152,20 @@ def test_vault_ui_confirmation_scope_key_use_lock_replace_and_delete(tmp_path, m
     passphrase, secret = "fixture vault passphrase 123", "fixture-saved-api-key"
     app.text_input(key="vault_passphrase").set_value(passphrase).run(timeout=30)
     app.text_input(key="vault_passphrase_confirm").set_value("different phrase 123").run(timeout=30)
-    app.button(key="vault_unlock").click().run(timeout=30)
+    vault_unlock(app).click().run(timeout=30)
     assert any("do not match" in item.value for item in app.error)
     assert not CredentialVault(tmp_path).exists()
     app.text_input(key="vault_passphrase_confirm").set_value(passphrase).run(timeout=30)
-    app.button(key="vault_unlock").click().run(timeout=30)
+    vault_unlock(app).click().run(timeout=30)
     assert app.session_state["vault_passphrase"] == ""
     next(item for item in app.text_input if item.label == "API key to save").set_value("unsaved-native-key").run(timeout=30)
     app.selectbox(key="vault_provider").select("anthropic").run(timeout=30)
     assert next(item for item in app.text_input if item.label == "API key to save").value == ""
-    assert app.button(key="vault_save").disabled
+    vault_save(app).click().run(timeout=30)
+    assert any("nonempty API key" in item.value for item in app.error)
     app.selectbox(key="vault_provider").select("openai").run(timeout=30)
     next(item for item in app.text_input if item.label == "API key to save").set_value(secret).run(timeout=30)
-    app.button(key="vault_save").click().run(timeout=30)
+    vault_save(app).click().run(timeout=30)
     assert next(item for item in app.text_input if item.label == "API key to save").value == ""
     app.button(key="test_connection").click().run(timeout=30)
     assert calls[-1]["api_key"] == secret
@@ -169,17 +180,17 @@ def test_vault_ui_confirmation_scope_key_use_lock_replace_and_delete(tmp_path, m
     assert not app.checkbox(key="evaluation_consent_vault-project_openai_None_fixture-model_reset1").value
     assert "_vault_session" not in app.session_state
     app = start(tmp_path, monkeypatch)
-    assert app.button(key="vault_unlock").label == "Unlock saved keys"
+    assert vault_unlock(app).label == "Unlock saved keys"
     app.text_input(key="vault_passphrase").set_value("wrong passphrase 123").run(timeout=30)
-    app.button(key="vault_unlock").click().run(timeout=30)
+    vault_unlock(app).click().run(timeout=30)
     assert any("Unable to unlock" in item.value for item in app.error)
     app.text_input(key="vault_passphrase").set_value(passphrase).run(timeout=30)
-    app.button(key="vault_unlock").click().run(timeout=30)
+    vault_unlock(app).click().run(timeout=30)
     app.selectbox(key="vault_provider").select("anthropic").run(timeout=30)
     assert app.button(key="vault_delete").disabled
     app.selectbox(key="vault_provider").select("openai").run(timeout=30)
     next(item for item in app.text_input if item.label == "API key to save").set_value("replacement-key").run(timeout=30)
-    app.button(key="vault_save").click().run(timeout=30)
+    vault_save(app).click().run(timeout=30)
     app.button(key="vault_delete").click().run(timeout=30)
     assert app.button(key="vault_delete").disabled
     with pytest.raises(KeyError):

@@ -1,5 +1,6 @@
 """Restart, isolation, confidentiality and interrupted-write storage checks."""
 import base64
+import errno
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from chameleon.storage import (CredentialVault, DraftStore, DraftConflictError,
                                StorageBusyError, StorageError, VaultLockedError, _lock)
@@ -18,6 +20,46 @@ from chameleon.storage import (CredentialVault, DraftStore, DraftConflictError,
 
 PASSPHRASE = "release fixture passphrase only"
 SECRET = "secret-fixture-DO-NOT-PERSIST-PLAINTEXT-1928"
+
+
+class WindowsLockTests(unittest.TestCase):
+    def test_existing_locked_byte_is_never_read_and_contention_is_safe(self):
+        from chameleon.storage import _acquire_windows_lock
+        stream = Mock()
+        stream.fileno.return_value = 123
+        stream.read.side_effect = AssertionError("Windows forbids reading another writer's locked byte")
+        runtime = SimpleNamespace(LK_NBLCK=2, locking=Mock(side_effect=PermissionError(errno.EACCES, "fixture lock contention")))
+        with patch.dict(sys.modules, {"msvcrt": runtime}), patch("chameleon.storage.os.fstat", return_value=SimpleNamespace(st_size=1)):
+            with self.assertRaises(StorageBusyError):
+                _acquire_windows_lock(stream)
+        stream.read.assert_not_called()
+        stream.write.assert_not_called()
+        stream.seek.assert_called_once_with(0)
+        runtime.locking.assert_called_once_with(123, 2, 1)
+
+    def test_empty_lock_initialization_race_is_reported_as_busy(self):
+        from chameleon.storage import _acquire_windows_lock
+        stream = Mock()
+        stream.fileno.return_value = 456
+        stream.write.side_effect = PermissionError(errno.EACCES, "fixture other writer acquired empty lock first")
+        runtime = SimpleNamespace(LK_NBLCK=2, locking=Mock())
+        with patch.dict(sys.modules, {"msvcrt": runtime}), patch("chameleon.storage.os.fstat", return_value=SimpleNamespace(st_size=0)):
+            with self.assertRaises(StorageBusyError):
+                _acquire_windows_lock(stream)
+        stream.read.assert_not_called()
+        runtime.locking.assert_not_called()
+
+    def test_empty_lock_initializes_once_and_acquires(self):
+        from chameleon.storage import _acquire_windows_lock
+        stream = Mock()
+        stream.fileno.return_value = 789
+        runtime = SimpleNamespace(LK_NBLCK=2, locking=Mock())
+        with patch.dict(sys.modules, {"msvcrt": runtime}), patch("chameleon.storage.os.fstat", return_value=SimpleNamespace(st_size=0)):
+            _acquire_windows_lock(stream)
+        stream.read.assert_not_called()
+        stream.write.assert_called_once_with(b"0")
+        stream.flush.assert_called_once()
+        runtime.locking.assert_called_once_with(789, 2, 1)
 
 
 class DraftStorageTests(unittest.TestCase):

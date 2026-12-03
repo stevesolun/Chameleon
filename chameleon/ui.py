@@ -338,9 +338,8 @@ def _initialize_draft(st, store):
     if st.session_state.pop("_reset_setup", False):
         st.session_state["_setup_epoch"] = int(st.session_state.get("_setup_epoch", 0)) + 1
         for key in list(st.session_state):
-            if _draft_field(key) or key.startswith(("_draft_", "new_assets_", "setup_questions_upload", "cost_setup_")):
+            if _draft_field(key) or key.startswith(("_draft_", "new_assets_", "setup_questions_upload", "questions_csv_reset", "cost_setup_")):
                 del st.session_state[key]
-        st.session_state["questions_csv"] = ""
     if not st.session_state.get("_draft_initialized"):
         try:
             draft = store.load()
@@ -407,6 +406,8 @@ def _save_setup_draft(st, store, uploaded=None, assets=None):
             st.session_state["_draft_blocked"] = True
         st.session_state["_draft_error"] = str(exc)
         st.error("Setup draft was not saved: " + str(exc))
+        if isinstance(exc, DraftConflictError):
+            st.rerun()
 
 
 def _vault_key(st, provider, base_url):
@@ -437,14 +438,15 @@ def _credential_controls(st, projects_dir, providers):
         session = st.session_state.get("_vault_session")
         if session is None:
             exists = vault.exists()
-            st.text_input("Vault passphrase", type="password", key="vault_passphrase", help="Use at least 12 characters. Keep this passphrase: it cannot be recovered from the encrypted file.")
-            if not exists:
-                st.text_input("Confirm vault passphrase", type="password", key="vault_passphrase_confirm")
-            if st.button("Unlock saved keys" if exists else "Create encrypted key vault", key="vault_unlock"):
+            with st.form("vault_unlock_form"):
+                passphrase = st.text_input("Vault passphrase", type="password", key="vault_passphrase", help="Use at least 12 characters. Keep this passphrase: it cannot be recovered from the encrypted file.")
+                confirmation = st.text_input("Confirm vault passphrase", type="password", key="vault_passphrase_confirm") if not exists else None
+                unlock = st.form_submit_button("Unlock saved keys" if exists else "Create encrypted key vault")
+            if unlock:
                 try:
-                    if not exists and st.session_state["vault_passphrase"] != st.session_state["vault_passphrase_confirm"]:
+                    if not exists and passphrase != confirmation:
                         raise ValueError("The passphrases do not match. Re-enter them before creating the vault.")
-                    st.session_state["_vault_session"] = vault.unlock(st.session_state["vault_passphrase"], create=not exists)
+                    st.session_state["_vault_session"] = vault.unlock(passphrase, create=not exists)
                     st.session_state["_vault_clear_fields"] = True
                     st.rerun()
                 except (ValueError, OSError, ImportError) as exc:
@@ -473,9 +475,11 @@ def _credential_controls(st, projects_dir, providers):
                 st.caption("A key is saved for this exact provider and endpoint." if existing else "No saved key for this provider and endpoint.")
                 destination = hashlib.sha256(json.dumps([provider, url]).encode()).hexdigest()[:16]
                 entry_key = f"vault_entry_secret_{st.session_state.get('_vault_entry_epoch', 0)}_{destination}"
-                st.text_input("API key to save", type="password", key=entry_key)
-                if st.button("Replace saved API key" if existing else "Save API key", key="vault_save", disabled=not st.session_state[entry_key].strip()):
-                    session.set(provider, st.session_state[entry_key], base_url=url)
+                with st.form("vault_entry_form_" + entry_key):
+                    entered_key = st.text_input("API key to save", type="password", key=entry_key)
+                    save_key = st.form_submit_button("Replace saved API key" if existing else "Save API key")
+                if save_key:
+                    session.set(provider, entered_key, base_url=url)
                     st.session_state["_vault_entry_epoch"] = st.session_state.get("_vault_entry_epoch", 0) + 1
                     st.session_state["_vault_clear_fields"] = True
                     st.rerun()
@@ -855,8 +859,11 @@ def main():
                         st.session_state["_questions_upload_epoch"] = st.session_state.get("_questions_upload_epoch", 0) + 1
                         st.rerun()
             else:
-                pasted = st.text_area("Paste your questions CSV", height=180, key="questions_csv",
+                pasted_key = f"questions_csv_reset{setup_epoch}" if setup_epoch else "questions_csv"
+                pasted = st.text_area("Paste your questions CSV", value=st.session_state.get("questions_csv", ""), height=180, key=pasted_key,
                     help="Use the same columns as the downloadable template. Your data stays local until you run generation or evaluation.")
+                if setup_epoch:
+                    st.session_state["questions_csv"] = pasted
                 uploaded = io.StringIO(pasted) if pasted.strip() else None
             assets = st.file_uploader("Assets referenced by asset_path (files or ZIP)", accept_multiple_files=True,
                 key=f"new_assets_{modality}_{setup_epoch}_{st.session_state.get('_assets_upload_epoch', 0)}", help="Paths in the CSV must match uploaded file names or relative paths inside the ZIP.") if modality != "text" else []
@@ -1377,7 +1384,7 @@ def main():
                             st.dataframe(pd.DataFrame([{key: event.get(key) for key in columns} for event in event_rows]), hide_index=True, use_container_width=True)
                             st.caption("Showing the last 200 events. The download contains the complete persisted event log.")
                             with st.expander("Event details"):
-                                st.json(events, expanded=False)
+                                st.json(events, expanded=2)
                         else:
                             st.info("No persisted events are available for this run yet.")
                     if (directory / "events.jsonl").is_file():
@@ -1419,7 +1426,7 @@ def main():
                     if (chosen.parent / "estimate.json").is_file():
                         with st.expander("Estimate saved before this run"):
                             st.caption("These are the token and rate assumptions used before execution, not a provider invoice.")
-                            st.json(json.loads((chosen.parent / "estimate.json").read_text(encoding="utf-8")), expanded=False)
+                            st.json(json.loads((chosen.parent / "estimate.json").read_text(encoding="utf-8")), expanded=True)
                     interval = summary.get("confidence_interval_95")
                     if interval:
                         st.caption(f"95% question-bootstrap interval: {interval[0]:.1f}–{interval[1]:.1f}. Conditional on this dataset and these variants.")
