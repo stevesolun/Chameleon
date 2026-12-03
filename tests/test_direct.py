@@ -207,7 +207,7 @@ def test_report_roundtrip_preserves_failed_requests_and_pairs(tmp_path):
 
     results = evaluate_dataframe(benchmark_rows(), "model", answer_fn=answer)
     paths = write_benchmark_report(results, tmp_path)
-    assert set(paths) == {"results", "score", "report", "failures"}
+    assert set(paths) == {"results", "score", "report", "failures", "final_report", "final_score"}
     summary = json.loads(paths["score"].read_text())
     assert summary["chameleon_score"] is None
     report = paths["report"].read_text()

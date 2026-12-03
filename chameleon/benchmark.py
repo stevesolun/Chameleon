@@ -14,10 +14,11 @@ import numpy as np
 import pandas as pd
 
 from chameleon.evaluation.direct import validate_benchmark_data
+from chameleon.models.answers import parse_answer, answer_is_correct, REFERENCE_MATCH_RULE
 
 SCORE_VERSION = "chameleon-balanced-v1"
 REPEATED_SCORE_VERSION = "chameleon-repeated-v2"
-FINGERPRINT_VERSION = "chameleon-inputs-v2"
+FINGERPRINT_VERSION = "chameleon-inputs-v3"
 DESIGN_VERSION = "chameleon-experiment-v1"
 MEDIA_COLUMNS = [
     "asset_path", "asset_sha256", "original_asset_path", "original_asset_sha256",
@@ -274,6 +275,8 @@ def _level_details(data, levels, weights, scoring, matrices):
 
 
 def _format_summary(data):
+    if "question_type" in data:
+        data = data[data.question_type.eq("multiple_choice")]
     if "answer_format_valid" not in data:
         return {"compliant": None, "completed": int(data.is_correct.notna().sum()),
                 "fraction": None, "scored_correct_noncompliant": None}
@@ -332,17 +335,17 @@ def _results(df):
     data.loc[~scored, "is_correct"] = pd.NA
     if "answer_format_valid" in data and _scoring_settings(data)[0]["answer_policy"] == "strict":
         format_valid = data.answer_format_valid.map(_correctness)
-        if (data.evaluation_status.eq("completed") & format_valid.eq(False)).any():
+        if (data.question_type.eq("multiple_choice") & data.evaluation_status.eq("completed") & format_valid.eq(False)).any():
             raise ValueError("Strict answer policy cannot mark a noncompliant answer format as completed; use invalid_answer.")
     for _, row in data[data["is_correct"].notna()].iterrows():
         if row["evaluation_status"] == "invalid_answer":
             if bool(row["is_correct"]):
                 raise ValueError("An invalid model response cannot be marked correct.")
         elif row["evaluation_status"] == "completed":
-            label = row["target_model_answer"].strip().upper()
-            if label not in json.loads(row["options_json"]):
-                raise ValueError("Completed rows need one valid target_model_answer; use invalid_answer for format failures.")
-            if bool(row["is_correct"]) != (label == row["answer"]):
+            parsed = parse_answer(row["target_model_answer"], json.loads(row["options_json"]), row["question_type"])
+            if not parsed.valid:
+                raise ValueError("Completed rows need a valid target_model_answer; use invalid_answer for invalid or empty responses.")
+            if bool(row["is_correct"]) != answer_is_correct(parsed, row["answer"], row["question_type"]):
                 raise ValueError("is_correct disagrees with the supplied model answer and fixed answer key.")
     return data
 
@@ -357,7 +360,7 @@ def _failure_rows(data):
         if pd.isna(row["is_correct"]):
             kind = "request_failed_or_missing"
         elif row["evaluation_status"] == "invalid_answer":
-            kind = "invalid_answer_format"
+            kind = "empty_reference_response" if row.question_type == "reference_answer" else "invalid_answer_format"
         elif row["miu"] == 0:
             kind = "baseline_wrong"
         elif pd.isna(base["is_correct"]):
@@ -370,14 +373,19 @@ def _failure_rows(data):
             kind = kind.replace("rewrite", "perturbation")
         record = {
             "question_id": row["question_id"],
+            "question_type": row["question_type"],
             "subject": row["subject"],
             "miu": float(row["miu"]),
+            "mu": float(row["miu"]),
             "distortion_id": row["distortion_id"],
+            "is_correct": row["is_correct"],
+            "evaluation_status": row["evaluation_status"],
             "failure_type": kind,
             "original_question": row["question_text"],
             "distorted_question": row["distorted_question"],
             "options_json": row["options_json"],
             "correct_answer": row["answer"],
+            "expected_answer": row["answer"],
             "baseline_model_answer": base["target_model_answer"],
             "model_answer": row["target_model_answer"],
             "raw_model_answer": row["raw_model_answer"],
@@ -391,8 +399,8 @@ def _failure_rows(data):
                 record[column] = row[column]
         records.append(record)
     columns = [
-        "question_id", "subject", "miu", "distortion_id", "failure_type",
-        "original_question", "distorted_question", "options_json", "correct_answer",
+        "question_id", "question_type", "subject", "miu", "mu", "distortion_id", "is_correct", "evaluation_status", "failure_type",
+        "original_question", "distorted_question", "options_json", "correct_answer", "expected_answer",
         "baseline_model_answer", "model_answer", "raw_model_answer", "evaluation_error",
         "semantic_review", "modality", "axis", "question_mu", "media_mu",
     ]
@@ -446,7 +454,7 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
     approved = int(variants["semantic_review"].eq("approved").sum())
     rejected = int(variants["semantic_review"].eq("rejected").sum())
     fingerprint_columns = [
-        "question_id", "question_text", "options_json", "answer",
+        "question_id", "question_type", "question_text", "options_json", "answer",
         "distorted_question", "distortion_id", "miu",
     ]
     if data.modality.iloc[0] != "text":
@@ -466,6 +474,9 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
     design = _experimental_design(data)
     design["scoring"] = scoring
     design["fingerprint_version"] = FINGERPRINT_VERSION
+    design["question_types"] = sorted(data.question_type.unique())
+    if data.question_type.eq("reference_answer").any():
+        design["reference_answer_match_rule"] = REFERENCE_MATCH_RULE
     if "trial_index_source" in data:
         design["trial_assignments"] = sorted(str(value) for value in data.trial_index_source.dropna().unique())
     if "answer_parser_version" in data:
@@ -481,6 +492,8 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
         "Compare runs only with matching dataset and experiment fingerprints, scoring version, aggregation, answer policy, prompt, and model generation settings.",
         "μ is requested distortion intensity within this transform configuration; equal μ does not mean equal difficulty across modalities or transforms.",
     ]
+    if data.question_type.eq("reference_answer").any():
+        warnings.append("Reference answers use normalized exact text matching, not semantic grading; equivalent wording, units or explanations can be marked incorrect.")
     if design["modality"] != "text":
         warnings += [
             "Media transformations may alter answer-relevant evidence. Task-aware semantic review is required; structural validation does not prove semantic equivalence.",
@@ -536,6 +549,8 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
         "coverage": {"completed": completed, "expected": count, "fraction": completed / count},
         "semantic_review": {"approved": approved, "expected": len(variants), "rejected": rejected},
         "answer_format": _format_summary(data),
+        "question_types": {str(kind): int(rows.question_id.nunique()) for kind, rows in data.groupby("question_type")},
+        "answer_rules": {"multiple_choice": scoring["answer_policy"], "reference_answer": REFERENCE_MATCH_RULE},
         "status": "incomplete" if completed != count else ("rejected_paraphrases" if rejected else "complete"),
         "baseline_accuracy": level_details[0]["mean_accuracy"],
         "answer_retention_on_baseline_correct": None, "answer_agreement_with_baseline": None,
@@ -666,11 +681,16 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         f"N = {plan['variants_per_nonzero_mu'] if plan['variants_per_nonzero_mu'] is not None else 'varies by question or level'}.",
         f"The baseline runs once per question: {plan['baseline_requests']} baseline requests and {plan['distorted_requests']} distorted requests.", "",
         f"Aggregation: `{summary['scoring']['aggregation']}`. Level weighting: `{summary['scoring']['weighting']}`. "
-        f"Answer policy: `{summary['scoring']['answer_policy']}`.", "",
+        f"Multiple-choice answer policy: `{summary['scoring']['answer_policy']}`.", "",
     ]
     formats = summary["answer_format"]
+    if summary["question_types"].get("reference_answer", 0):
+        lines += [f"Reference-answer questions: {summary['question_types']['reference_answer']}. "
+                  f"Matching rule: {REFERENCE_MATCH_RULE}",
+                  "The literal reference is used only after inference. Equivalent wording, alternative units and explanations can fail this exact-match rule. "
+                  "Label-format compliance applies only to multiple-choice questions.", ""]
     if formats["fraction"] is not None:
-        lines += [f"Strict label-format compliance: {formats['compliant']} / {formats['completed']} ({formats['fraction']:.1%}). "
+        lines += [f"Strict label-format compliance: {formats['compliant']} / {formats['completed']} multiple-choice responses ({formats['fraction']:.1%}). "
                   f"Correct answers accepted despite extra answer text: {formats['scored_correct_noncompliant']}. "
                   "Content correctness and strict output-format compliance are reported separately.", ""]
     if summary["synthetic_demo"]:
@@ -771,7 +791,7 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
                 f"- Failure: {_md(item['failure_type'])}",
                 f"- Original: {_md(item['original_question'])}",
                 f"- {presented_label}: {_md(item['distorted_question'])}",
-                f"- Choices: {_md(item['options_json'])}",
+                (f"- Choices: {_md(item['options_json'])}" if item["question_type"] == "multiple_choice" else "- Question type: reference answer (normalized exact match)."),
                 f"- Correct answer: {_md(item['correct_answer'])}",
                 f"- Baseline model answer: {_md(item['baseline_model_answer']) or '(missing)'}",
                 f"- {presented_label} model answer: {_md(item['model_answer']) or '(missing/invalid)'}",
@@ -793,13 +813,39 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         "- `results.csv`: every question, variant, answer, request status, and recorded media provenance.",
         "- `score.json`: precise score, weights, coverage, confidence interval, and provenance.",
         "- `failures.csv`: all failed or missing responses with their baseline pair.", "",
+        "Results contain one row per μ × question × distortion. `mu` is the distortion level "
+        "(`miu` is retained for compatibility), `question_id` identifies the source question, "
+        "and `distortion_id` / `trial_index` identify the variation. The baseline uses μ=0 and trial 0.", "",
+        "`expected_answer` is the fixed answer key; `model_answer` is the parsed response. "
+        "`is_correct` is **1 for correct**, **0 for incorrect**, and **blank for unanswered or failed requests**. "
+        "Always inspect `evaluation_status` and `evaluation_error` alongside correctness. "
+        "The full response is retained as `raw_model_answer`.", "",
     ]
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     paths = {"results": output_dir / "results.csv", "score": output_dir / "score.json",
              "report": output_dir / "REPORT.md", "failures": output_dir / "failures.csv"}
-    data.to_csv(paths["results"], index=False, encoding="utf-8")
+    # Keep nullable booleans for scoring, but expose a portable binary CSV contract.
+    exported = data.copy()
+    exported["mu"] = exported["miu"]
+    exported["expected_answer"] = exported["answer"]
+    exported["model_answer"] = exported["target_model_answer"]
+    exported["is_correct"] = pd.array(exported["is_correct"], dtype="Int64")
+    failures["is_correct"] = pd.array(failures["is_correct"], dtype="Int64")
+    exported.to_csv(paths["results"], index=False, encoding="utf-8")
     failures.to_csv(paths["failures"], index=False, encoding="utf-8")
-    paths["score"].write_text(json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
-    paths["report"].write_text("\n".join(lines), encoding="utf-8")
+    score_json = json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False)
+    paths["score"].write_text(score_json, encoding="utf-8")
+    paths["report"].write_text("\n".join(lines) + "\n", encoding="utf-8")
+    final_report = output_dir / "final_report"
+    final_report.mkdir(exist_ok=True)
+    paths["final_report"] = final_report / "REPORT.md"
+    paths["final_score"] = final_report / "score.json"
+    # Relative links work when the complete run folder is moved or downloaded.
+    report_text = "\n".join(lines) + "\n"
+    for name in ("results.csv", "failures.csv", "events.jsonl", "inputs.csv"):
+        report_text = report_text.replace(f"`{name}`", f"[{name}](../{name})")
+    report_text = report_text.replace("`score.json`", "[score.json](score.json)")
+    paths["final_report"].write_text(report_text, encoding="utf-8")
+    paths["final_score"].write_text(score_json, encoding="utf-8")
     return paths

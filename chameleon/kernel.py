@@ -8,6 +8,7 @@ Provider credentials are passed to a single operation, never retained here.
 import re
 from pathlib import Path
 from typing import Any, Iterable, Optional, Protocol
+from chameleon.operations import guarded_project_method
 
 
 class BenchmarkModule(Protocol):
@@ -133,6 +134,7 @@ class BenchmarkKernel:
         from chameleon.core.experiment import get_experiment_settings
         return get_experiment_settings(project)
 
+    @guarded_project_method
     def configure(self, project, *, levels=None, variants=None, axis=None, transform=None,
                   seed=None, parameters=None, generator=None, target=None, transport=None, reset_variants=False,
                   mu_generation=None, scoring=None):
@@ -236,8 +238,11 @@ class BenchmarkKernel:
         path = project.distorted_data_dir / "distortions_complete.csv"
         if not path.is_file():
             raise FileNotFoundError("Generate or import variants before review or evaluation.")
-        return pd.read_csv(path, keep_default_na=False, dtype={"question_id": str, "distortion_id": str}, float_precision="round_trip")
+        return pd.read_csv(path, keep_default_na=False, dtype={key: str for key in (
+            "question_id", "distortion_id", "answer", "options_json", "question_type",
+            "raw_model_answer", "target_model_answer")}, float_precision="round_trip")
 
+    @guarded_project_method
     def save_variants(self, project, data, question_ids=None, *, allow_incomplete=False):
         """Save edits without trusting imported approvals.
 
@@ -307,6 +312,7 @@ class BenchmarkKernel:
         write_variants_atomic(path, candidate)
         return candidate
 
+    @guarded_project_method
     def review_variants(self, project, data=None, *, reviewer, reason, approved=True,
                         question_ids=None, distortion_ids=None):
         """Record explicit review of exact rows; no other pending row is approved."""
@@ -354,7 +360,8 @@ class BenchmarkKernel:
 
     def latest_report(self, project, run=None):
         """Return one report directory inside this project, never an arbitrary path."""
-        candidates = [path.parent for path in project.results_dir.rglob("score.json") if (path.parent / "REPORT.md").is_file()]
+        candidates = [path.parent for path in project.results_dir.rglob("score.json")
+                      if path.parent.name != "final_report" and (path.parent / "REPORT.md").is_file()]
         if run is not None:
             if not isinstance(run, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", run):
                 raise ValueError("Pass a saved run name, not a filesystem path.")
@@ -366,6 +373,7 @@ class BenchmarkKernel:
     def validate_variants(self, project, data, question_ids=None):
         return self._module(project.config.modality).validate_variants(project, data, question_ids)
 
+    @guarded_project_method
     def generate_variants(
         self, project, model=None, api_key=None, *, provider=None, base_url=None,
         progress_callback=None, event_callback=None,
@@ -382,6 +390,7 @@ class BenchmarkKernel:
             progress_callback=progress_callback, **({"event_callback": event_callback} if event_callback is not None else {}),
         )
 
+    @guarded_project_method
     def evaluate(
         self, project, data=None, model=None, *, provider=None, base_url=None,
         api_key=None, answer_fn=None, progress_callback=None, require_review=True,

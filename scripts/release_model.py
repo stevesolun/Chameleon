@@ -17,6 +17,7 @@ import subprocess
 from statistics import median
 import sys
 import tarfile
+import unicodedata
 import urllib.request
 
 
@@ -329,16 +330,110 @@ def journey(root, reviewed=None):
     resume_evidence = verify_durable_resume(kernel, project, evidence, cli)
     estimates = verify_cost_estimates(cli)
     (evidence / "cost-estimates.json").write_text(json.dumps(estimates, indent=2, ensure_ascii=False), encoding="utf-8")
+    reference_evidence = verify_reference_answer_journey(kernel, evidence, cli)
     summary = {"generation_complete": bool(complete), "generated_semantics_reviewed": True,
                "review_repair_run": True, "retained_model_variants": retained, "reviewer_authored_repairs": repairs,
                "model": MODEL_ALIAS, "question_count": len(QUESTIONS),
                "mu": list(LEVELS), "variants_per_question_per_mu": VARIANTS,
                "expected_target_requests": len(QUESTIONS) * (1 + (len(LEVELS) - 1) * VARIANTS),
                "live_requests": True, "mocked": False,
-               "durable_resume": resume_evidence, "cost_estimates_verified": True}
+               "durable_resume": resume_evidence, "cost_estimates_verified": True,
+               "reference_answer_journey": reference_evidence}
     (evidence / "journey.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print("REAL_MODEL_JOURNEY=" + json.dumps(summary), flush=True)
     assert retained > 0, "This journey must retain at least one inspected actual model paraphrase"
+
+
+def verify_reference_answer_journey(kernel, evidence, cli):
+    """Two real target requests; reviewed authored rewrite, exact-text grading."""
+    import pandas as pd
+    from chameleon.core.datasets import load_project_questions
+    from chameleon.distortion.generator import _new_rows
+    from chameleon.models.providers import answer_prompt
+
+    question = "What is the capital of France?"
+    rewrite = "Which city serves as France's capital?"
+    reference = "Paris"
+    source = evidence / "reference-questions.json"
+    source.write_text(json.dumps({"schema_version": "chameleon-questions-v1", "questions": [{
+        "question_id": "reference-capital", "question_type": "reference_answer",
+        "question_text": question, "answer_options": {}, "correct_answer": reference,
+    }]}, indent=2), encoding="utf-8")
+    cli("validate", "--data", source)
+    cli("init", "--name", "real-reference", "--data", source, "--model", MODEL_ALIAS,
+        "--provider", "openai-compatible", "--base-url", BASE_URL,
+        "--mu", "0,1", "--distortions-per-question", "1", "--yes")
+    project = kernel.load_project("real-reference")
+    variants = _new_rows(load_project_questions(project), [0.0, 1.0], 1)
+    variants.loc[variants.miu.ne(0), "distorted_question"] = rewrite
+    variants["question_origin"] = variants.miu.map(lambda level: "baseline" if not level else "reviewer_authored_fixture")
+    imported = evidence / "reference-reviewed-variants.csv"
+    variants.to_csv(imported, index=False)
+    cli("review", "-p", "real-reference", "--import", imported)
+    cli("review", "-p", "real-reference", "--approve", "--all", "--reviewer", "Codex release review",
+        "--reason", "Authored equivalent asks the same France capital question; literal reference is unchanged. No generated text is claimed.")
+    # Record the exact production message builder's outputs. The real SDK HTTP
+    # contract separately checks these messages at the serialized request layer.
+    prompts = []
+    for _, row in variants.iterrows():
+        options = json.loads(row.options_json)
+        assert options == {}
+        system, user = answer_prompt(row.distorted_question, options)
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        assert reference.casefold() not in json.dumps(messages).casefold(), "Reference leaked into target prompt"
+        assert "option labels" not in system
+        prompts.append({"distortion_id": row.distortion_id, "messages": messages})
+    (evidence / "reference-target-prompts.json").write_text(json.dumps({
+        "source": "production answer_prompt builder; not a captured network trace", "prompts": prompts,
+        "ground_truth_absent": True,
+    }, indent=2), encoding="utf-8")
+    cli("evaluate", "-p", "real-reference")
+    terminal = cli("report", "-p", "real-reference")
+    (evidence / "reference-terminal-report.txt").write_text(terminal.stdout, encoding="utf-8")
+    report = kernel.latest_report(project)
+    report = Path(report["score"]).parent if isinstance(report, dict) else Path(report)
+    if report.is_file():
+        report = report.parent
+    destination = evidence / "reference-report"
+    shutil.copytree(report, destination, dirs_exist_ok=True)
+    score = json.loads((destination / "score.json").read_text(encoding="utf-8"))
+    rows = pd.read_csv(destination / "results.csv", dtype=str, keep_default_na=False)
+    assert len(rows) == 2 and rows.question_type.eq("reference_answer").all()
+    assert rows.options_json.eq("{}").all() and rows.answer.eq(reference).all()
+    assert rows.answer_format_valid.eq("").all(), "References must not be measured as MC label compliance"
+    assert rows.response_source.eq("target_evaluation").all()
+    assert rows.evaluation_status.isin(["completed", "invalid_answer"]).all()
+    assert score["question_types"] == {"reference_answer": 1}
+    assert score["coverage"] == {"completed": 2, "expected": 2, "fraction": 1.0}
+    assert score["semantic_review"]["approved"] == 1
+    assert "NFC" in score["answer_rules"]["reference_answer"]
+    assert "No semantic or LLM grading" in (destination / "REPORT.md").read_text(encoding="utf-8")
+
+    def independently_normalize(value):
+        return unicodedata.normalize("NFC", " ".join(unicodedata.normalize("NFC", value).split()).casefold())
+
+    observations = []
+    for _, row in rows.iterrows():
+        normalized = independently_normalize(row.raw_model_answer)
+        correct = bool(normalized) and normalized == independently_normalize(reference)
+        assert (row.is_correct.lower() in ("true", "1")) == correct
+        assert row.evaluation_status == ("completed" if normalized else "invalid_answer")
+        observations.append({"distortion_id": row.distortion_id, "mu": float(row.miu),
+                             "raw_model_answer": row.raw_model_answer, "normalized_response": normalized,
+                             "reference_answer": reference, "correct": correct,
+                             "question_origin": row.question_origin})
+    independent_score = 100 * sum(row["correct"] for row in observations) / len(observations)
+    assert math.isclose(score["chameleon_score"], independent_score, rel_tol=1e-12, abs_tol=1e-12)
+    result = {"model": MODEL_ALIAS, "question_count": 1, "mu": [0.0, 1.0],
+              "variants_per_question_per_mu": 1, "actual_target_responses": len(rows),
+              "live_requests": True, "mocked": False, "generated_rewrite_claimed": False,
+              "ground_truth_absent_from_production_prompts": True,
+              "match_rule": score["answer_rules"]["reference_answer"],
+              "independently_calculated_score": independent_score, "quality_threshold_required": False,
+              "rows": observations, "report": "reference-report/REPORT.md"}
+    (evidence / "reference-answer-result.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    print("REAL_REFERENCE_ANSWER_JOURNEY=" + json.dumps(result, ensure_ascii=False), flush=True)
+    return result
 
 
 def verify_durable_resume(kernel, project, evidence, cli):
@@ -454,7 +549,7 @@ def verify_report(kernel, project, destination, approved):
     assert rows.loc[rows.miu.ne(0)].groupby(["question_id", "miu"]).size().eq(VARIANTS).all()
     assert set(rows.loc[rows.miu.ne(0), "trial_index"]) == set(range(1, VARIANTS + 1))
     assert score["scoring"] == {"aggregation": "trial_median", "weighting": "uniform", "answer_policy": "choice"}
-    correctness = rows.is_correct.map(lambda value: str(value).lower() == "true")
+    correctness = rows.is_correct.map(lambda value: str(value).lower() in ("true", "1"))
     level_scores = []
     for level in LEVELS:
         condition = rows.loc[rows.miu.eq(level)].copy()

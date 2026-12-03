@@ -25,7 +25,7 @@ import time
 import wave
 
 from chameleon.models.providers import (
-    PROMPT_VERSION, SYSTEM_PROMPT, create_target_adapter, get_provider_api_key,
+    PROMPT_VERSION, answer_prompt, create_target_adapter, get_provider_api_key,
     normalize_provider, provider_name,
 )
 from chameleon.models.usage import response_telemetry, validate_call_options
@@ -264,8 +264,8 @@ class MultimodalAdapter:
             self.last_call["latency_seconds"] = time.perf_counter() - started
 
     def _answer(self, question, choices, assets=None):
-        if not isinstance(question, str) or not question.strip() or not isinstance(choices, dict) or not 2 <= len(choices) <= 8:
-            raise ValueError("Provide a question and 2 to 8 answer choices.")
+        if not isinstance(question, str) or not question.strip() or not isinstance(choices, dict) or (choices and not 2 <= len(choices) <= 8):
+            raise ValueError("Provide a question with 2 to 8 answer choices, or no choices for a reference-answer question.")
         if any(not re.fullmatch(r"[A-H]", str(key)) or not isinstance(value, str) or not value.strip() for key, value in choices.items()):
             raise ValueError("Choices need labels A-H and nonempty text.")
         if self.modality == "text":
@@ -276,10 +276,10 @@ class MultimodalAdapter:
         table = _table_text(data, self.settings) if self.modality in ("time_series", "sensor") else None
         if self.answer_fn is not None:
             return self.answer_fn(question, dict(choices), [path])
-        prompt = question + "\n\n" + "\n".join(f"{key}: {value}" for key, value in choices.items())
+        system, prompt = answer_prompt(question, choices)
         if self.modality in ("time_series", "sensor"):
             prompt += "\n\n" + table
-            return self.delegate.complete([{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}])
+            return self.delegate.complete([{"role": "system", "content": system}, {"role": "user", "content": prompt}])
         encoded = base64.b64encode(data).decode("ascii")
         data_url = f"data:{mime};base64,{encoded}"
         if self.client is not None:
@@ -287,7 +287,7 @@ class MultimodalAdapter:
                      {"type": "input_video", "video_url": data_url})
             options = {"max_output_tokens": self.call_options["max_output_tokens"]} if self.call_options["max_output_tokens"] is not None else {}
             response = self.client.responses.create(
-                model=self.model.removeprefix("openrouter/"), instructions=SYSTEM_PROMPT,
+                model=self.model.removeprefix("openrouter/"), instructions=system,
                 input=[{"role": "user", "content": [{"type": "input_text", "text": prompt}, media]}],
                 stream=False, store=False,
                 **options,
@@ -306,7 +306,7 @@ class MultimodalAdapter:
         else:
             media = {"type": "video_url", "video_url": {"url": data_url}}
         return self.delegate.complete([
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system},
             {"role": "user", "content": [{"type": "text", "text": prompt}, media]},
         ])
 

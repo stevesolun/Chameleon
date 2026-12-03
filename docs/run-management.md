@@ -4,6 +4,66 @@ The dashboard and CLI share the same projects and execution records. A completed
 
 Unfinished setup also persists across restarts. Provider keys can be stored separately in a passphrase-encrypted vault; see [saved setup, API keys and backups](storage.md). Unlock the vault before resuming a hosted run, or supply its configured environment variable as usual.
 
+## Review, check and launch
+
+```sh
+chameleon plan -p first-run --all-questions
+chameleon connect -p first-run --role generator --json
+chameleon connect -p first-run --role target --json
+chameleon launch -p first-run --yes
+```
+
+`plan` shows the saved dataset, question types, exact μ grid, N, model connections,
+transforms, scoring, request counts and cost assumptions. It makes no model
+request; `--json` exports the plan. Without `--all-questions`, the preview is
+limited and reports how many questions it shows.
+
+To carry explicit budget assumptions into execution, export a JSON plan or
+estimate and pass `launch --estimate-file FILE`. The saved quote is retained when
+continuing; changing cost assumptions must not silently change a recorded run.
+
+Connection checks send one bounded diagnostic request per checked connection.
+Their receipts show the request, actual reply, destination, time and available
+usage. A reply establishes that this model answered that request; it does not
+establish correctness or support for every input. Diagnostics are outside the
+benchmark's score and evaluation usage totals and can incur provider charges.
+CLI receipts are saved under the project's `connection_checks/` directory.
+
+`launch` checks the connections and starts generation. Generation ends at
+`needs_review`: inspect and approve each variant before continuing to evaluation.
+Reviewing the setup does not approve rewrites that have not yet been generated.
+The dashboard's Launch action follows the same review gate. Saving a project
+without launching it makes no model request.
+
+## Pause and continue an operation
+
+```sh
+chameleon operations -p first-run
+chameleon pause -p first-run
+chameleon continue -p first-run --yes
+chameleon operations -p first-run --operation OPERATION_ID --logs --json
+```
+
+The dashboard runs generation and evaluation in a background worker and exposes
+**Pause** and **Continue operation**. The CLI launch/continue command stays in
+the foreground; another terminal can issue `pause`. Supply `--operation ID` to
+select an earlier saved operation explicitly.
+In the foreground CLI, Ctrl-C also requests a cooperative pause and waits for the
+current request to settle.
+
+Pause is cooperative. An already running provider request is allowed to finish
+and save its response before the next request is stopped. The intermediate
+status is `pausing`, then `paused`; pressing Pause does not cancel a provider
+charge. Completed work is retained on Continue. Rate, quota and network failures
+pause the operation for an explicit retry after the endpoint or account is
+ready, rather than repeatedly sending requests in the background.
+
+Continuing after generation requires approved variants and begins target
+evaluation. Continuing a paused evaluation reuses its recorded run and completed
+responses. A server restart does not silently restart model calls: reconnect or
+unlock credentials and explicitly continue the saved operation. Runs History
+retains the per-request evidence; operation records describe the workflow stage.
+
 ## Inspect and resume
 
 ```sh

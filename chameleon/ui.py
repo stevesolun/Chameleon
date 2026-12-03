@@ -82,15 +82,25 @@ def validate_reviewed_variants(project, data, question_ids=None):
 
 def report_archive(directory):
     """Make a download of one run's public result files, never project credentials."""
+    directory = Path(directory)
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
         for name in ("REPORT.md", "score.json", "results.csv", "run_metadata.json", "failures.csv",
                      "run.json", "inputs.csv", "events.jsonl", "estimate.json",
-                     "generation_run.json", "generation_events.jsonl"):
-            path = Path(directory) / name
-            if path.is_file() and not path.is_symlink():
+                     "generation_run.json", "generation_events.jsonl", "generation_estimate.json",
+                     "connection_checks.json", "final_report/REPORT.md", "final_report/score.json"):
+            path = directory / name
+            # A nested allowlisted filename must not traverse a linked parent.
+            parents = [path, *list(path.parents)[:len(Path(name).parts) - 1]]
+            if path.is_file() and not any(part.is_symlink() for part in parents):
                 bundle.writestr(name, path.read_bytes())
     return archive.getvalue()
+
+
+def saved_report_paths(directory):
+    """Select each run root once, keeping its sibling data and evidence files."""
+    return sorted((path for path in Path(directory).rglob("REPORT.md") if path.parent.name != "final_report"),
+                  key=lambda path: path.stat().st_mtime_ns, reverse=True)
 
 
 def display_money(value, currency="USD"):
@@ -290,9 +300,12 @@ def _draft_field(key):
     """Allow only setup values; credentials, file widgets and sessions stay out."""
     exact = {"setup_mode", "setup_step", "setup_input_method", "questions_csv", "new_modality",
              "new_project_name", "new_variants", "new_axis", "new_transform", "new_seed",
-             "create_provider", "create_url", "create_same_generator", "create_generator_provider", "create_generator_url"}
+             "create_provider", "create_url", "create_same_generator", "create_generator_provider", "create_generator_url",
+             "create_target_preset", "create_generator_preset", "setup_builder_questions", "setup_builder_edit_id"}
     prefixes = ("new_mu", "new_scoring_", "new_parameters_", "create_model_", "create_generator_model_")
-    return key in exact or key.startswith(prefixes) or bool(re.fullmatch(
+    builder = {"builder_question_id", "builder_text", "builder_type", "builder_subject", "builder_reference",
+               "builder_asset", "builder_invariants", "builder_choice_count", "builder_correct_choice"}
+    return key in exact or key in builder or bool(re.fullmatch(r"builder_choice_[A-H]", key)) or key.startswith(prefixes) or bool(re.fullmatch(
         r"cost_setup_(target|generator)_(input_tokens|output_tokens|manual|input_rate|output_rate)", key))
 
 
@@ -304,7 +317,7 @@ def _draft_digest(state, files):
 def _validate_draft_values(values):
     from chameleon.models.providers import PROVIDER_SPECS
     enums = {
-        "setup_mode": {"Guided setup", "All settings"}, "setup_input_method": {"Upload CSV", "Paste CSV"},
+        "setup_mode": {"Guided setup", "All settings"}, "setup_input_method": {"Upload CSV", "Paste CSV", "Build questions manually"},
         "new_modality": {"text", "image", "audio", "video", "time_series", "sensor"},
         "new_mu_preset": {"Default: 10 nonzero μ levels", "Range μ grid", "Random μ grid", "Custom μ grid"},
         "new_axis": {"question", "media", "joint"}, "new_scoring_aggregation": {"trial_median", "mean", "question_median"},
@@ -314,6 +327,22 @@ def _validate_draft_values(values):
     for key, value in values.items():
         if key in enums:
             valid = isinstance(value, str) and value in enums[key]
+        elif key == "setup_builder_questions":
+            valid = isinstance(value, list) and all(isinstance(row, dict) for row in value)
+            if valid and value:
+                from chameleon.core.datasets import normalize_original_data
+                import pandas as pd
+                normalized = normalize_original_data(pd.DataFrame(value))
+                valid = all(row.question_type != "multiple_choice" or 2 <= len(json.loads(row.answer_options)) <= 8
+                            for row in normalized.itertuples())
+        elif key == "builder_choice_count":
+            valid = type(value) is int and 2 <= value <= 8
+        elif key == "builder_type":
+            valid = value in ("multiple_choice", "reference_answer")
+        elif key == "builder_correct_choice":
+            valid = isinstance(value, str) and value in "ABCDEFGH" and len(value) == 1
+        elif key in ("create_target_preset", "create_generator_preset"):
+            valid = value in ("custom", "lmstudio", "llama_cpp", "vllm", "ollama")
         elif key == "setup_step":
             valid = type(value) is int and 0 <= value <= 3
         elif key in ("new_variants", "new_mu_random_count"):
@@ -334,8 +363,21 @@ def _validate_draft_values(values):
             raise ValueError("Saved asset transform does not match the saved modality. Discard or repair this draft before resuming.")
 
 
+def _clear_launch_credentials(st):
+    """Reset browser widget identities as well as their server-side values."""
+    st.session_state["_launch_credentials_epoch"] = int(st.session_state.get("_launch_credentials_epoch", 0)) + 1
+    for key in list(st.session_state):
+        if key.startswith(("setup_session_key_", "operation_key_")):
+            st.session_state[key] = ""
+        elif key.startswith(("setup_launch_consent_", "operation_consent_")):
+            st.session_state[key] = False
+        elif key.startswith("setup_receipt_"):
+            del st.session_state[key]
+
+
 def _initialize_draft(st, store):
     if st.session_state.pop("_reset_setup", False):
+        _clear_launch_credentials(st)
         st.session_state["_setup_epoch"] = int(st.session_state.get("_setup_epoch", 0)) + 1
         for key in list(st.session_state):
             if _draft_field(key) or key.startswith(("_draft_", "new_assets_", "setup_questions_upload", "questions_csv_reset", "cost_setup_")):
@@ -419,6 +461,7 @@ def _vault_key(st, provider, base_url):
     except (ValueError, OSError) as exc:
         session.lock()
         st.session_state.pop("_vault_session", None)
+        st.session_state["_clear_launch_credentials_pending"] = True
         st.error("Saved keys could not be read safely. The vault was locked; unlock it again before retrying. " + str(exc))
         st.stop()
 
@@ -456,6 +499,7 @@ def _credential_controls(st, projects_dir, providers):
             if st.button("Lock saved keys", key="vault_lock"):
                 session.lock()
                 del st.session_state["_vault_session"]
+                _clear_launch_credentials(st)
                 for key in list(st.session_state):
                     if key.startswith(("target_key_", "generator_key_")):
                         st.session_state[key] = ""
@@ -711,6 +755,244 @@ def _connection_settings(st, name, providers, settings, prefix):
     return {"provider": provider, "model": model, "base_url": url, "api_key_env": env or None}
 
 
+def _question_builder(st, modality):
+    """Edit one canonical question at a time; all nonsecret edits are draftable."""
+    import pandas as pd
+    from chameleon.core.datasets import normalize_original_data
+
+    rows = list(st.session_state.get("setup_builder_questions", []))
+    identifiers = [str(row["question_id"]) for row in rows]
+    options = ["", *identifiers]
+    def new_question():
+        # Explicit defaults prevent draft hydration from restoring deleted
+        # editor values before the next widget render.
+        st.session_state.update({"setup_builder_edit_id": "", "builder_selection": "",
+            "builder_question_id": f"question_{len(st.session_state.get('setup_builder_questions', [])) + 1}",
+            "builder_text": "", "builder_type": "multiple_choice", "builder_subject": "General",
+            "builder_reference": "", "builder_choice_count": 2, "builder_correct_choice": "A",
+            "builder_asset": "", "builder_invariants": ""})
+        for letter in "ABCDEFGH":
+            st.session_state[f"builder_choice_{letter}"] = ""
+    st.button("Start another question", key="builder_new", on_click=new_question)
+    previous = st.session_state.get("setup_builder_edit_id", "")
+    selected = st.selectbox("Saved question to edit", options,
+        index=options.index(previous) if previous in options else 0,
+        format_func=lambda value: value or "Add a new question", key="builder_selection")
+    if selected != previous:
+        row = next((item for item in rows if str(item["question_id"]) == selected), {})
+        choices = row.get("answer_options", {})
+        if isinstance(choices, str):
+            choices = json.loads(choices)
+        st.session_state.update({"setup_builder_edit_id": selected,
+            "builder_question_id": selected or f"question_{len(rows) + 1}",
+            "builder_text": row.get("question", row.get("question_text", "")),
+            "builder_type": row.get("question_type", "multiple_choice"),
+            "builder_subject": row.get("subject", "General"),
+            "builder_reference": row.get("correct_answer", "") if row.get("question_type") == "reference_answer" else "",
+            "builder_choice_count": max(2, len(choices)),
+            "builder_correct_choice": row.get("correct_answer", "A") if choices else "A",
+            "builder_asset": row.get("asset_path", ""), "builder_invariants": row.get("invariants", "")})
+        for letter in "ABCDEFGH":
+            st.session_state[f"builder_choice_{letter}"] = choices.get(letter, "")
+    question_id = st.text_input("Question ID", value=f"question_{len(rows) + 1}", key="builder_question_id")
+    question = st.text_area("Question text", key="builder_text")
+    subject = st.text_input("Subject", value="General", key="builder_subject")
+    kind = st.selectbox("Question type", ["multiple_choice", "reference_answer"],
+        format_func=lambda value: "Multiple choice" if value == "multiple_choice" else "Reference answer", key="builder_type")
+    choices = {}
+    if kind == "multiple_choice":
+        count = st.number_input("Number of answer choices", min_value=2, max_value=8, value=2, step=1, key="builder_choice_count")
+        for letter in "ABCDEFGH"[:count]:
+            choices[letter] = st.text_input(f"Choice {letter}", key=f"builder_choice_{letter}")
+        letters = list(choices)
+        if st.session_state.get("builder_correct_choice", "A") not in letters:
+            st.session_state["builder_correct_choice"] = "A"
+        answer = st.selectbox("Correct choice", letters, key="builder_correct_choice")
+    else:
+        answer = st.text_input("Literal reference answer", key="builder_reference")
+        st.caption("Reference answers use Unicode NFC, case-insensitive and whitespace-normalized exact matching. Punctuation and mathematical symbols are preserved. Free-form semantic equivalence is not graded.")
+    asset, invariants = "", ""
+    if modality != "text":
+        asset = st.text_input("Asset file name or ZIP path", key="builder_asset")
+        invariants = st.text_area("What must the distortion preserve?", key="builder_invariants")
+    save, remove = st.columns(2)
+    if save.button("Update question" if selected else "Add question", key="builder_save"):
+        try:
+            candidate = {"question_id": question_id.strip(), "question": question,
+                "question_type": kind, "subject": subject, "answer_options": choices, "correct_answer": answer}
+            if not candidate["question_id"]:
+                raise ValueError("Enter a question ID.")
+            if modality != "text":
+                candidate.update(asset_path=asset, invariants=invariants)
+            others = [item for item in rows if str(item["question_id"]) != selected]
+            normalized = normalize_original_data(pd.DataFrame([*others, candidate]))
+            rows = normalized.to_dict("records")
+            for row in rows:
+                row["answer_options"] = json.loads(row["answer_options"]) if isinstance(row["answer_options"], str) else row["answer_options"]
+            st.session_state["setup_builder_questions"] = rows
+            st.success(f"Saved {candidate['question_id']}. Select a saved question to edit or remove it.")
+        except (ValueError, TypeError) as exc:
+            st.error(str(exc))
+    if remove.button("Remove question", key="builder_remove", disabled=not selected):
+        rows = [item for item in rows if str(item["question_id"]) != selected]
+        st.session_state["setup_builder_questions"] = rows
+        st.success("Question removed.")
+    st.caption(f"{len(rows):,} saved question(s). Add the current editor contents before continuing.")
+    return normalize_original_data(pd.DataFrame(rows)) if rows else None
+
+
+def _local_server_controls(st, role, url_key):
+    from chameleon.preflight import LOCAL_SERVER_PRESETS
+    key = f"create_{role}_preset"
+    preset = st.selectbox(f"{role.title()} local server preset", list(LOCAL_SERVER_PRESETS),
+        format_func=lambda value: LOCAL_SERVER_PRESETS[value]["label"], key=key)
+    marker = "_last_" + key
+    if preset != st.session_state.get(marker):
+        if preset != "custom" and (marker in st.session_state or url_key not in st.session_state):
+            st.session_state[url_key] = LOCAL_SERVER_PRESETS[preset]["base_url"]
+        st.session_state[marker] = preset
+    if st.button(f"Use Docker host for {role}", key=f"create_{role}_docker_host"):
+        from urllib.parse import urlsplit, urlunsplit
+        parsed = urlsplit(st.session_state.get(url_key, LOCAL_SERVER_PRESETS[preset].get("base_url") or "http://localhost:1234/v1"))
+        if parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+            st.session_state[url_key] = urlunsplit((parsed.scheme, "host.docker.internal" + (f":{parsed.port}" if parsed.port else ""), parsed.path, "", ""))
+        else:
+            st.info("The current endpoint is not a loopback address. Edit it explicitly if the model runs on your Docker host.")
+    st.caption("Presets fill an editable endpoint. Start your own server and use its exact loaded model ID. Docker host substitution is explicit.")
+
+
+def _setup_connection_check(st, role, connection, *, modality, data_fingerprint, sample_factory=None, transport=None, disabled=False):
+    from chameleon.preflight import check_connection, connection_signature
+    from chameleon.models.providers import PROVIDER_SPECS
+    scope = hashlib.sha256(json.dumps({key: connection.get(key) for key in ("provider", "base_url")}, sort_keys=True).encode()).hexdigest()[:16]
+    epoch = st.session_state.get("_launch_credentials_epoch", 0)
+    entered = st.text_input(f"Setup {role} API key", type="password", key=f"setup_session_key_{role}_{scope}_{epoch}",
+        help="Optional session-only key. An environment variable or unlocked encrypted key for this exact endpoint can also be used.")
+    env = connection.get("api_key_env") or PROVIDER_SPECS.get(connection.get("provider"), {}).get("api_key_env")
+    key = entered or (os.getenv(env) if env else None) or _vault_key(st, connection.get("provider"), connection.get("base_url"))
+    binding = None
+    if not disabled:
+        # The dataset fingerprint includes uploaded bytes. Bind credentials and
+        # destination without reopening large temporary media on every rerender.
+        binding = hashlib.sha256((connection_signature(connection, api_key=key, modality="text", transport=transport)
+            + json.dumps({"dataset": data_fingerprint, "modality": modality, "transport": transport}, sort_keys=True)).encode()).hexdigest()
+    st.caption(f"Checking the {role} sends one actual request to the displayed endpoint. Hosted charges may apply. The actual request and reply are shown below.")
+    if st.button(f"Check {role} connection", key=f"setup_check_{role}", disabled=disabled):
+        try:
+            with st.spinner(f"Checking {role} connection..."):
+                if sample_factory is None:
+                    receipt = check_connection(connection, api_key=key, modality=modality, transport=transport)
+                else:
+                    with sample_factory() as sample:
+                        receipt = check_connection(connection, api_key=key, modality=modality, sample=sample, transport=transport)
+            st.session_state[f"setup_receipt_{role}"] = {"binding": binding, "receipt": receipt}
+        except (ValueError, OSError, ImportError) as exc:
+            st.session_state.pop(f"setup_receipt_{role}", None)
+            st.error(str(exc))
+        except Exception:
+            st.session_state.pop(f"setup_receipt_{role}", None)
+            st.error(f"The {role} connection check failed. Verify its model, endpoint and credentials. No benchmark was launched.")
+    stored = st.session_state.get(f"setup_receipt_{role}", {})
+    valid = bool(binding and stored.get("binding") == binding and stored.get("receipt", {}).get("status") == "connected")
+    if valid:
+        receipt = stored["receipt"]
+        st.success(f"{role.title()} connection verified with an actual response.")
+        st.markdown("**Test message**")
+        st.code(receipt.get("request_message", ""), language=None)
+        st.markdown("**Actual model response**")
+        st.code(receipt.get("response", ""), language=None)
+        st.caption(f"Checked: {receipt.get('checked_at')} · Latency: {receipt.get('latency_seconds', 0):.2f}s")
+        with st.expander(f"{role.title()} connection evidence"):
+            st.json(receipt, expanded=True)
+    elif stored:
+        st.warning(f"The {role} check is stale. Recheck after changing a model, endpoint, key, or dataset.")
+    return valid, key, stored.get("receipt") if valid else None
+
+
+def _operation_panel(st, kernel, project):
+    from chameleon.operations import operation_status, request_pause, continue_operation
+    from dotenv import dotenv_values
+
+    @st.fragment(run_every=2)
+    def render():
+        try:
+            record = operation_status(project)
+        except (ValueError, OSError) as exc:
+            st.error("The saved operation cannot be read safely: " + str(exc))
+            return
+        if not record:
+            return
+        operation_id = record["operation_id"]
+        status, stage = record["status"], record["stage"]
+        marker = f"operation_seen_{project.config.project_name}"
+        previous = st.session_state.get(marker)
+        st.session_state[marker] = (operation_id, status)
+        if previous and previous != (operation_id, status) and status not in ("active", "pausing"):
+            st.rerun()
+        st.subheader("Live benchmark operation")
+        st.write(f"Operation status: **{status}** · Stage: **{stage}**")
+        st.caption("The operation runs in the background. Pause stops after the in-flight request is saved. Continue preserves completed work; interrupted network requests may still have been billed.")
+        progress = record.get("progress", {})
+        completed, total = int(progress.get("completed", 0) or 0), int(progress.get("total", 0) or 0)
+        if total:
+            st.progress(min(completed / total, 1.0), text=f"{completed:,} / {total:,} saved requests")
+        counters = st.columns(4)
+        for column, field, label in zip(counters, ("completed", "correct", "incorrect", "failed"), ("Completed", "Correct", "Incorrect", "Errors")):
+            column.metric("Live " + label.lower(), progress.get(field, 0))
+        if stage == "evaluation" and progress.get("provisional_score_lower_bound") is not None:
+            st.metric("Provisional running score lower bound", f"{progress['provisional_score_lower_bound']:.1f} / 100")
+            st.caption("Provisional only: unfinished responses count as incorrect until completed.")
+        _usage_cost(st, progress)
+        if status == "needs_review":
+            st.success("Variants generated. Review them before evaluation.")
+            st.info("Generation is saved. Review every variant in Distortion & review, then Continue to evaluate. Launch never approves semantic equivalence automatically.")
+        elif status == "paused" and stage == "generation":
+            st.warning("Some variants are missing. Fill them in below or continue generation.")
+        elif status == "paused" and stage == "evaluation":
+            st.warning("Run saved with incomplete or rejected data. The score is withheld; Results lists the failures.")
+        if record.get("error_type"):
+            st.warning("The operation stopped: " + record["error_type"] + ". Check the endpoint or quota, then continue when ready.")
+        if record.get("pause_reason"):
+            reason = str(record["pause_reason"]).replace("_", " ")
+            st.warning(f"Paused: {reason}. For provider rate, credit or token limits, wait for the reset or refill your quota, then Continue. Saved requests will not be repeated.")
+        if st.button("Pause", key=f"operation_pause_{project.config.project_name}", disabled=status != "active"):
+            try:
+                request_pause(project, operation_id)
+                st.rerun()
+            except (ValueError, OSError) as exc:
+                st.error(str(exc))
+        if status in ("paused", "failed", "needs_review"):
+            next_stage = "evaluation" if status == "needs_review" else stage
+            connection = kernel.get_settings(project)["target"] if next_stage == "evaluation" and status == "needs_review" else record.get("configuration", {})
+            st.caption(f"Continue destination: {connection.get('provider')} / {connection.get('model')} · {connection.get('base_url') or 'native provider endpoint'}")
+            scope = hashlib.sha256(json.dumps(connection, sort_keys=True).encode()).hexdigest()[:16]
+            epoch = st.session_state.get("_launch_credentials_epoch", 0)
+            supplied = st.text_input("Operation API key", type="password", key=f"operation_key_{operation_id}_{scope}_{epoch}")
+            env_name = connection.get("api_key_env")
+            env_values = dotenv_values(project.project_dir / ".env")
+            key = supplied or ((os.getenv(env_name) or env_values.get(env_name)) if env_name else None) or _vault_key(st, connection.get("provider"), connection.get("base_url"))
+            consent = st.checkbox("Continue requests to this saved connection. Provider charges may apply.", key=f"operation_consent_{operation_id}_{status}_{scope}_{epoch}")
+            ready = True
+            if next_stage == "evaluation":
+                try:
+                    from chameleon.core.experiment import validate_review_bindings
+                    data = validate_review_bindings(kernel.validate_variants(project, kernel.load_variants(project)), strict=True)
+                    ready = data.semantic_review.isin(["approved", "baseline"]).all()
+                except (ValueError, OSError, AttributeError):
+                    ready = False
+                if not ready:
+                    st.warning("Approve every generated variant before evaluation can continue.")
+            if st.button("Continue operation", type="primary", key=f"operation_continue_{project.config.project_name}", disabled=not consent or not ready):
+                try:
+                    continue_operation(kernel, project, operation_id, stage=next_stage, api_key=key)
+                    st.rerun()
+                except (ValueError, OSError) as exc:
+                    st.error(str(exc))
+        if status == "completed":
+            st.success("Run saved. Open Results for the score, coverage, and failures.")
+    render()
+
+
 def main():
     import pandas as pd
     import streamlit as st
@@ -729,11 +1011,13 @@ def main():
     kernel = BenchmarkKernel(projects_dir)
     ui_providers = [p for p in PROVIDER_SPECS if p != "python"]
     st.set_page_config(page_title="Chameleon | Robustness benchmark", page_icon="🦎", layout="wide")
+    if st.session_state.pop("_clear_launch_credentials_pending", False):
+        _clear_launch_credentials(st)
     draft_store = DraftStore(projects_dir)
     _initialize_draft(st, draft_store)
     st.title("🦎 Chameleon")
     st.markdown("**Same task. Controlled changes. How well does your model hold up?**")
-    st.caption("One correct answer • Fixed answer choices • Question and asset distortions • μ = 0 to 1")
+    st.caption("Fixed correct answers • Multiple choice or reference answers • Question and asset distortions • μ = 0 to 1")
     refresh = st.session_state.pop("refresh_connections", None)
     if refresh:
         prefixes = (f"generator_provider_{refresh}", f"generator_model_{refresh}_", f"generator_url_{refresh}",
@@ -757,6 +1041,7 @@ def main():
     restore = st.session_state.pop("restore_run_connection", None)
     if restore and project is not None and restore.get("project") == selection:
         try:
+            _clear_launch_credentials(st)
             restore_record = kernel.run_status(project, restore["run_id"])
             connection = _saved_run_connection(restore_record)
             if not connection.get("provider") or not connection.get("model"):
@@ -788,18 +1073,20 @@ def main():
         with st.expander("Saved μ values"):
             st.code(", ".join(format_mu(value) for value in settings["levels"]), language=None)
         try:
-            from chameleon.core.datasets import load_original_files
-            question_count = len(load_original_files(sorted(project.original_data_dir.glob("*.csv"))))
+            from chameleon.core.datasets import load_project_questions
+            question_count = len(load_project_questions(project))
             _request_plan(st, question_count, settings["levels"], settings["variants"])
         except (ValueError, OSError) as exc:
             st.warning(f"The request plan cannot be calculated from this project's source questions: {exc}")
+    if project is not None:
+        _operation_panel(st, kernel, project)
     create_tab, settings_tab, review_tab, run_tab, report_tab, history_tab = st.tabs([
         "1 · Questions", "Settings · μ & models", "2 · Distortion & review", "3 · Evaluate", "4 · Results", "Runs & activity"
     ])
 
     with create_tab:
         st.subheader("Create your benchmark")
-        st.write("Add your questions, connect models, and choose the experiment before creating a project. Creating it makes no model request.")
+        st.write("Add your questions, verify model connections, review the complete plan, then launch. Saving a project alone makes no model request.")
         if project is not None:
             st.success(f"{project.config.project_name} is selected. Continue in Distortion & review to generate variants, or create another project below.")
         if st.session_state.get("setup_completion_notice"):
@@ -824,7 +1111,7 @@ def main():
         mode = st.radio("Setup mode", ["Guided setup", "All settings"], horizontal=True, key="setup_mode")
         guided = mode == "Guided setup"
         step = int(st.session_state.get("setup_step", 0))
-        steps = ["Questions and modality", "Model connections", "Experiment settings", "Review and create"]
+        steps = ["Questions and modality", "Model connections", "Experiment settings", "Review and launch"]
         if guided:
             st.progress((step + 1) / len(steps), text=f"Step {step + 1} of 4 · {steps[step]}")
             st.caption("Use Back and Continue to move through setup. Drafts save locally as you edit, including uploaded questions and assets.")
@@ -843,7 +1130,7 @@ def main():
             st.download_button("Download CSV template", template, "questions.csv", "text/csv")
             setup_epoch = st.session_state.get("_setup_epoch", 0)
             method_key = f"setup_input_method_reset{setup_epoch}" if setup_epoch else "setup_input_method"
-            methods = ["Upload CSV", "Paste CSV"]
+            methods = ["Upload CSV", "Paste CSV", "Build questions manually"]
             input_method = st.radio("Add questions", methods, horizontal=True, key=method_key,
                 index=methods.index(st.session_state.get("setup_input_method", "Upload CSV")))
             if setup_epoch:
@@ -858,13 +1145,15 @@ def main():
                         st.session_state["_draft_files"] = [item for item in st.session_state["_draft_files"] if item["slot"] != "questions"]
                         st.session_state["_questions_upload_epoch"] = st.session_state.get("_questions_upload_epoch", 0) + 1
                         st.rerun()
-            else:
+            elif input_method == "Paste CSV":
                 pasted_key = f"questions_csv_reset{setup_epoch}" if setup_epoch else "questions_csv"
                 pasted = st.text_area("Paste your questions CSV", value=st.session_state.get("questions_csv", ""), height=180, key=pasted_key,
                     help="Use the same columns as the downloadable template. Your data stays local until you run generation or evaluation.")
                 if setup_epoch:
                     st.session_state["questions_csv"] = pasted
                 uploaded = io.StringIO(pasted) if pasted.strip() else None
+            else:
+                frame = _question_builder(st, modality)
             assets = st.file_uploader("Assets referenced by asset_path (files or ZIP)", accept_multiple_files=True,
                 key=f"new_assets_{modality}_{setup_epoch}_{st.session_state.get('_assets_upload_epoch', 0)}", help="Paths in the CSV must match uploaded file names or relative paths inside the ZIP.") if modality != "text" else []
             if modality != "text" and not assets:
@@ -888,12 +1177,20 @@ def main():
                     data_error = str(exc)
                     frame = None
                     st.error(data_error)
-            else:
-                st.info("Upload or paste a CSV to begin. The template shows the required columns.")
+            elif frame is None:
+                st.info("Upload or paste a CSV, or build your questions one at a time.")
+            if frame is not None:
+                from chameleon.core.datasets import questions_document
+                with st.expander("Structured questions preview", expanded=True):
+                    st.json(questions_document(frame), expanded=2)
+                    st.download_button("Download structured questions", json.dumps(questions_document(frame), indent=2, ensure_ascii=False),
+                        "questions.json", "application/json", key="setup_questions_json")
 
         with st.expander("2 · Model connections", expanded=not guided or step == 1):
             st.caption("Choose your target model and the model that rewrites question wording. Save API keys in the encrypted sidebar vault, enter them later for one session, or use environment variables. Setup drafts never contain secret values.")
             create_provider = st.selectbox("Target provider", ui_providers, format_func=lambda p: PROVIDER_SPECS[p]["label"], key="create_provider")
+            if create_provider == "openai-compatible":
+                _local_server_controls(st, "target", "create_url")
             create_url = st.text_input("Target API base URL", "http://localhost:1234/v1", key="create_url") if create_provider == "openai-compatible" else None
             model = st.text_input("Target model name", key=f"create_model_{create_provider}", help="Use the exact model ID served by your provider or local server.")
             same_generator = st.checkbox("Use the target connection for generation", value=True, key="create_same_generator")
@@ -903,6 +1200,8 @@ def main():
             else:
                 generator_provider_new = st.selectbox("Generator provider", ui_providers, format_func=lambda p: PROVIDER_SPECS[p]["label"], key="create_generator_provider")
                 generator_model_new = st.text_input("Generator model name", key=f"create_generator_model_{generator_provider_new}")
+                if generator_provider_new == "openai-compatible":
+                    _local_server_controls(st, "generator", "create_generator_url")
                 generator_url_new = st.text_input("Generator API base URL", "http://localhost:1234/v1", key="create_generator_url") if generator_provider_new == "openai-compatible" else None
                 new_generator = {"provider": generator_provider_new, "model": generator_model_new, "base_url": generator_url_new}
             connection_error = None
@@ -952,7 +1251,10 @@ def main():
                     staged = stage_uploaded_assets(frame, assets, directory)
                     kernel.validate_input(staged, modality=modality)
 
-        with st.expander("4 · Review and create", expanded=not guided or step == 3):
+        with st.expander("4 · Review and launch", expanded=not guided or step == 3):
+            launch_ready, launch_consent = False, False
+            setup_estimate, setup_generation_key = None, None
+            target_receipt, generator_receipt = None, None
             if frame is None or levels is None or experiment is None or connection_error:
                 st.info("Complete the questions, model connections and experiment settings to see the final plan.")
             else:
@@ -962,13 +1264,55 @@ def main():
                 st.caption(f"Scoring: {new_scoring['aggregation']} · μ weights: {new_scoring['weighting']} · answer matching: {new_scoring['answer_policy']}.")
                 generation_count = 0 if experiment["axis"] == "media" else plan["distorted_requests"]
                 st.caption(f"{generation_count:,} wording variants to generate; generator retries can add requests. {plan['target_requests']:,} target responses per model. Semantic review is required before evaluation.")
-                preview = {"question_count": len(frame), "settings": {"modality": modality, "axis": experiment["axis"],
-                    "levels": levels, "variants": int(variants), "target": new_target, "generator": new_generator}}
-                _cost_calculator(st, kernel, None, create_provider, model, create_url,
+                from chameleon.core.datasets import questions_document
+                document = questions_document(frame)
+                full_settings = {"modality": modality, **experiment, "levels": levels, "variants": int(variants),
+                    "mu_generation": mu_generation, "scoring": new_scoring, "target": new_target, "generator": new_generator}
+                preview = {"question_count": len(frame), "settings": full_settings}
+                full_plan = {"project": name, **preview, "questions": document,
+                    "review_policy": "Every generated variant requires semantic review before evaluation."}
+                with st.expander("Complete configuration and questions", expanded=True):
+                    st.json(full_plan, expanded=2)
+                    st.download_button("Download launch configuration", json.dumps(full_plan, indent=2, ensure_ascii=False),
+                        f"{name}_launch.json", "application/json", key="setup_plan_download")
+                setup_estimate = _cost_calculator(st, kernel, None, create_provider, model, create_url,
                     generator_connection={key: new_generator.get(key) for key in ("provider", "model", "base_url")}, design=preview)
-            submitted = st.button("Create project", type="primary", key="create_submit",
+                asset_hashes = [{"name": item.name, "sha256": hashlib.sha256(item.getvalue()).hexdigest()} for item in assets]
+                data_fingerprint = hashlib.sha256(json.dumps({"questions": document, "assets": asset_hashes, "modality": modality}, sort_keys=True).encode()).hexdigest()
+                from contextlib import contextmanager
+                @contextmanager
+                def uploaded_sample():
+                    with tempfile.TemporaryDirectory(prefix="chameleon-probe-") as directory:
+                        staged = kernel.validate_input(stage_uploaded_assets(frame, assets, directory), modality=modality)
+                        first = staged.iloc[0]
+                        yield {"question": first.question, "choices": json.loads(first.answer_options),
+                               "assets": [{"path": first.asset_path}]}
+                target_checked, setup_target_key, target_receipt = _setup_connection_check(st, "target", new_target,
+                    modality=modality, data_fingerprint=data_fingerprint,
+                    sample_factory=uploaded_sample if modality != "text" else None)
+                if generation_count == 0:
+                    generator_checked = True
+                    st.caption("This design transforms assets locally; no generator connection request is needed.")
+                elif same_generator and modality == "text":
+                    generator_checked, setup_generation_key = target_checked, setup_target_key
+                    st.caption("The target check also verifies the identical text generator connection.")
+                else:
+                    generator_checked, setup_generation_key, generator_receipt = _setup_connection_check(st, "generator", new_generator,
+                        modality="text", data_fingerprint=data_fingerprint)
+                consent_signature = hashlib.sha256(json.dumps({"plan": full_plan, "estimate": setup_estimate,
+                    "checks": [st.session_state.get("setup_receipt_target"), st.session_state.get("setup_receipt_generator")]}, sort_keys=True).encode()).hexdigest()[:16]
+                launch_consent = st.checkbox("I reviewed this configuration, the actual connection responses, token assumptions and estimated costs. Launch generation; I will review variants before evaluation.",
+                    key=f"setup_launch_consent_{consent_signature}_{st.session_state.get('_launch_credentials_epoch', 0)}")
+                launch_ready = target_checked and generator_checked and setup_estimate is not None
+                if setup_estimate is None:
+                    st.info("Calculate the current estimate before launching. An unavailable price is shown explicitly and must be accepted as unknown.")
+            st.markdown('<style>.st-key-launch_submit button {background-color:#b91c1c;color:white;min-height:3.4rem;font-size:1.2rem;font-weight:700;width:100%}</style>', unsafe_allow_html=True)
+            launch_clicked = st.button("Launch benchmark", type="primary", key="launch_submit",
+                disabled=not launch_ready or not launch_consent or (guided and step != 3), use_container_width=True)
+            st.caption("Advanced: save the configured project without sending model requests, then generate or evaluate from its tabs.")
+            submitted = st.button("Create project", key="create_submit",
                 disabled=(guided and step != 3) or frame is None or levels is None or experiment is None or bool(connection_error))
-            if submitted:
+            if submitted or launch_clicked:
                 try:
                     validate_setup_data()
                     with tempfile.TemporaryDirectory(prefix="chameleon-upload-") as directory:
@@ -977,6 +1321,15 @@ def main():
                             create_provider, create_url, modality=modality, experiment=experiment,
                             mu_generation=mu_generation, scoring=new_scoring, generator=new_generator)
                     st.session_state["pending_project"] = created.config.project_name
+                    from chameleon.preflight import save_connection_receipt
+                    for role, receipt in (("target", target_receipt), ("generator", generator_receipt)):
+                        if receipt is not None:
+                            save_connection_receipt(created, receipt, role=role)
+                    if launch_clicked:
+                        from chameleon.operations import start_operation
+                        start_operation(kernel, created, stage="generation", model=new_generator["model"],
+                            provider=new_generator["provider"], base_url=new_generator.get("base_url"), api_key=setup_generation_key,
+                            cost_estimate=setup_estimate)
                     try:
                         draft_store.clear(expected_revision=st.session_state.get("_draft_revision"))
                     except (ValueError, OSError):
@@ -1014,6 +1367,8 @@ def main():
             st.caption("These values are saved to the project and shared with the CLI. API key values are never stored here.")
             with st.expander("Saved settings as JSON"):
                 st.json(settings)
+                st.download_button("Download project configuration", json.dumps(project.configuration_document(), indent=2, ensure_ascii=False),
+                    f"{selection}_configuration.json", "application/json", key=f"saved_config_download_{selection}")
             settings_key = f"settings_{selection}"
             settings_variants = st.number_input("Variants per nonzero μ (N)", min_value=1,
                 value=int(settings["variants"]), step=1, key=f"{settings_key}_variants")
@@ -1096,29 +1451,24 @@ def main():
                     st.success("Saved generator connection loaded. Enable generator consent before continuing missing variants in Runs & activity.")
                 def generate_selected():
                     try:
+                        from chameleon.operations import start_operation
                         env_values = dotenv_values(project.project_dir / ".env")
                         key = generation_key or ((os.getenv(generator_env) or env_values.get(generator_env)) if generator_env else None) or _vault_key(st, generator_provider, generator_url)
-                        live = _runtime_progress(st, "Live generation progress", kind="generation")
-                        with st.spinner("Generating variants. Large runs may take several minutes..."):
-                            result = kernel.generate_variants(project, model=generator, api_key=key,
-                                provider=generator_provider, base_url=generator_url, event_callback=live)
-                        if result.get("incomplete") or result.get("status") != "complete":
-                            st.warning("Some variants are missing. Fill them in below or retry generation.")
-                        else:
-                            st.success("Variants generated. Review them before evaluation.")
-                        return result
+                        return start_operation(kernel, project, stage="generation", model=generator, api_key=key,
+                            provider=generator_provider, base_url=generator_url)
                     except (ValueError, ImportError, NotImplementedError) as exc:
                         st.error(str(exc))
                     except Exception:
                         st.error("Generation did not complete. Check the provider, model, and key, then retry. Existing files are retained.")
                     return None
                 if st.button("Generate missing variants", disabled=not generation_ok or (not asset_only and not generator.strip())):
-                    generate_selected()
+                    if generate_selected() is not None:
+                        st.rerun()
             imported = st.file_uploader("Or import a complete variants CSV", type=["csv"], key="variants_upload")
             if imported is not None and st.button("Import variants"):
                 try:
                     imported.seek(0)
-                    candidate = pd.read_csv(imported, keep_default_na=False, dtype={"question_id": str})
+                    candidate = pd.read_csv(imported, keep_default_na=False, dtype=str)
                     kernel.save_variants(project, candidate)
                     st.success("Imported. New or changed variants require review; imported approval labels are not trusted.")
                 except (ValueError, OSError) as exc:
@@ -1248,7 +1598,8 @@ def main():
                 compatible = capability["supported"]
                 (st.info if compatible else st.warning)(capability["note"])
                 try:
-                    source = pd.read_csv(project.original_data_dir / "questions.csv", dtype=str, keep_default_na=False).iloc[0]
+                    from chameleon.core.datasets import load_project_questions
+                    source = load_project_questions(project).iloc[0]
                     sample = {"question": source.question, "choices": json.loads(source.answer_options),
                               "assets": [{"path": str(resolve_project_asset(project, source.asset_path)), "sha256": source.asset_sha256}]}
                 except (ValueError, OSError, KeyError, IndexError, AttributeError) as exc:
@@ -1259,10 +1610,17 @@ def main():
                 st.caption("Test connection sends one small request to the selected model. Hosted provider charges may apply.")
             if st.button("Test model connection", key="test_connection", disabled=not target.strip() or not compatible):
                 try:
+                    from chameleon.preflight import check_connection, save_connection_receipt
                     with st.spinner("Contacting your model..."):
-                        check_model_connection(target, provider, base_url, selected_key, modality=settings["modality"], sample=sample,
-                                               transport=settings.get("transport"))
+                        receipt = check_connection({"model": target, "provider": provider, "base_url": base_url, "api_key_env": env_name},
+                            api_key=selected_key, modality=settings["modality"], sample=sample, transport=settings.get("transport"))
+                        save_connection_receipt(project, receipt, role="target")
                     st.success("Connection verified: the selected model returned a text response.")
+                    st.markdown("**Test message**")
+                    st.code(receipt["request_message"], language=None)
+                    st.markdown("**Actual model response**")
+                    st.code(receipt["response"], language=None)
+                    st.caption("Diagnostic usage is saved separately from benchmark usage and scores.")
                 except (ValueError, ImportError) as exc:
                     st.error(str(exc))
                 except Exception:
@@ -1284,17 +1642,10 @@ def main():
             run_ok = st.checkbox("Send the reviewed questions, answer choices, and any assets to this endpoint. Provider charges may apply.", key=f"evaluation_consent_{selection}_{provider}_{base_url}_{target}{target_suffix}")
             def evaluate_selected(resume_run_id=None):
                 try:
-                    live = _runtime_progress(st, "Live evaluation progress")
-                    with st.spinner("Evaluating each original and rewritten question..."):
-                        outputs = kernel.evaluate(project, data=approved_data, model=target, provider=provider,
-                            base_url=base_url, api_key=selected_key,
-                            resume_run_id=resume_run_id, event_callback=live, cost_estimate=cost_estimate)
-                    saved_summary = json.loads(Path(outputs["score"]).read_text(encoding="utf-8"))
-                    if saved_summary.get("chameleon_score") is None:
-                        st.warning("Run saved with incomplete or rejected data. The score is withheld; Results lists the failures.")
-                    else:
-                        st.success("Run saved. Open Results for the score, coverage, and failures.")
-                    return outputs
+                    from chameleon.operations import start_operation
+                    return start_operation(kernel, project, stage="evaluation", model=target,
+                        provider=provider, base_url=base_url, api_key=selected_key,
+                        resume_run_id=resume_run_id, cost_estimate=cost_estimate)
                 except (ValueError, ImportError, NotImplementedError) as exc:
                     st.error(str(exc))
                 except Exception:
@@ -1302,7 +1653,8 @@ def main():
                 return None
 
             if st.button("Run benchmark", type="primary", disabled=not run_ok or approved_data is None or not compatible or not target.strip()):
-                evaluate_selected()
+                if evaluate_selected() is not None:
+                    st.rerun()
 
     with history_tab:
         if project is None:
@@ -1375,7 +1727,7 @@ def main():
                             st.session_state[f"run_resumed_{selection}"] = True
                             st.rerun()
                     if st.session_state.pop(f"run_resumed_{selection}", False):
-                        st.success("Resume finished. Previously completed requests were preserved; the report and activity reflect the resumed run.")
+                        st.success("Resume started in the background. Previously completed requests are preserved. Follow live progress above.")
                     events = read_run_events(directory)
                     with st.expander("Run activity and events", expanded=True):
                         if events:
@@ -1399,7 +1751,7 @@ def main():
         if project is None:
             st.info("Select a project to explore its results.")
         else:
-            reports = sorted(project.results_dir.rglob("REPORT.md"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+            reports = saved_report_paths(project.results_dir)
             if not reports:
                 st.info("Run a benchmark to see results here.")
                 legacy = project.results_dir / "analysis" / "EXECUTIVE_REPORT.md"
@@ -1473,7 +1825,9 @@ def main():
                     st.markdown(chosen.read_text(encoding="utf-8"))
                 results_file = chosen.parent / "results.csv"
                 if results_file.is_file():
-                    results = pd.read_csv(results_file, keep_default_na=False)
+                    results = pd.read_csv(results_file, keep_default_na=False, dtype={key: str for key in
+                        ("question_id", "question_type", "answer", "correct_answer", "expected_answer", "raw_model_answer",
+                         "target_model_answer", "model_answer", "options_json", "question_text", "distorted_question")})
                     with st.expander("Every answer and failure"):
                         st.dataframe(results, hide_index=True, use_container_width=True)
 

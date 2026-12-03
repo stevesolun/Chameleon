@@ -17,6 +17,37 @@ class TestUIInputs(unittest.TestCase):
         stream.name = name
         return stream
 
+    def test_builder_draft_fields_preserve_literal_answers_and_reject_invalid_types(self):
+        from chameleon.ui import _draft_field, _validate_draft_values
+        rows = [{"question_id": "q1", "question": "Give the identifier.", "question_type": "reference_answer",
+                 "answer_options": {}, "correct_answer": "001"}]
+        values = {"setup_input_method": "Build questions manually", "setup_builder_questions": rows,
+                  "builder_type": "reference_answer", "builder_reference": "001", "builder_choice_count": 8}
+        self.assertTrue(all(_draft_field(key) for key in values))
+        _validate_draft_values(values)
+        self.assertEqual(rows[0]["correct_answer"], "001")
+        for key in ("setup_session_key_target_scope", "setup_receipt_target", "setup_launch_consent_binding", "operation_key_id"):
+            self.assertFalse(_draft_field(key))
+        with self.assertRaises(ValueError):
+            _validate_draft_values({"builder_choice_count": 9})
+        with self.assertRaises(ValueError):
+            _validate_draft_values({"builder_type": "ungraded"})
+
+    def test_launch_secret_reset_rotates_widgets_and_revokes_checks_and_consents(self):
+        from types import SimpleNamespace
+        from chameleon.ui import _clear_launch_credentials
+        state = {"setup_session_key_target_a_0": "secret", "operation_key_run_a_0": "secret",
+                 "setup_receipt_target": {"status": "connected"}, "setup_launch_consent_a": True,
+                 "operation_consent_a": True, "setup_builder_questions": [{"question_id": "q"}]}
+        _clear_launch_credentials(SimpleNamespace(session_state=state))
+        self.assertEqual(state["_launch_credentials_epoch"], 1)
+        self.assertEqual(state["setup_session_key_target_a_0"], "")
+        self.assertEqual(state["operation_key_run_a_0"], "")
+        self.assertFalse(state["setup_launch_consent_a"])
+        self.assertFalse(state["operation_consent_a"])
+        self.assertNotIn("setup_receipt_target", state)
+        self.assertEqual(state["setup_builder_questions"], [{"question_id": "q"}])
+
     def test_wizard_generator_save_failure_rolls_back_only_new_project(self):
         from unittest.mock import patch
         frame = pd.DataFrame([{"question_id": "q1", "question": "What is 2 plus 2?",
@@ -116,8 +147,10 @@ class TestUIInputs(unittest.TestCase):
         from chameleon.ui import report_archive
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            names = {"run.json", "inputs.csv", "events.jsonl", "estimate.json", "generation_run.json", "generation_events.jsonl"}
+            names = {"run.json", "inputs.csv", "events.jsonl", "estimate.json", "generation_run.json", "generation_events.jsonl",
+                     "generation_estimate.json", "connection_checks.json", "final_report/REPORT.md", "final_report/score.json"}
             for name in names:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text("public evidence", encoding="utf-8")
             (root / ".env").write_text("SECRET=private", encoding="utf-8")
             try:
@@ -127,6 +160,31 @@ class TestUIInputs(unittest.TestCase):
             with zipfile.ZipFile(io.BytesIO(report_archive(root))) as archive:
                 self.assertEqual(set(archive.namelist()), names)
                 self.assertNotIn(b"private", b"".join(archive.read(name) for name in archive.namelist()))
+
+    def test_archive_rejects_linked_final_report_parent_and_report_picker_uses_root(self):
+        from chameleon.ui import report_archive, saved_report_paths
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = root / "run"
+            final = run / "final_report"
+            final.mkdir(parents=True)
+            (run / "REPORT.md").write_text("root report", encoding="utf-8")
+            (final / "REPORT.md").write_text("nested report", encoding="utf-8")
+            (final / "score.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(saved_report_paths(root), [run / "REPORT.md"])
+            (final / "REPORT.md").unlink()
+            (final / "score.json").unlink()
+            final.rmdir()
+            secret = root / "private"
+            secret.mkdir()
+            (secret / "REPORT.md").write_text("secret", encoding="utf-8")
+            try:
+                final.symlink_to(secret, target_is_directory=True)
+            except OSError:
+                return
+            with zipfile.ZipFile(io.BytesIO(report_archive(run))) as archive:
+                self.assertEqual(archive.namelist(), ["REPORT.md"])
+                self.assertEqual(archive.read("REPORT.md"), b"root report")
 
 
 class TestUIReviewHelpers(unittest.TestCase):

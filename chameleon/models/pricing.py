@@ -156,9 +156,9 @@ def estimate_project(project, *, refresh_prices=False, token_assumptions=None, m
     requested. Multimodal tokens cannot be inferred reliably from asset bytes.
     """
     from chameleon.core.experiment import get_experiment_settings
-    from chameleon.core.datasets import load_original_files
+    from chameleon.core.datasets import load_project_questions
 
-    originals = load_original_files(sorted(project.original_data_dir.glob("*.csv")))
+    originals = load_project_questions(project)
     return estimate_design(len(originals), get_experiment_settings(project), refresh_prices=refresh_prices,
                            token_assumptions=token_assumptions, manual_rates=manual_rates,
                            connection_overrides=connection_overrides, cache_dir=project.project_dir / "pricing")
