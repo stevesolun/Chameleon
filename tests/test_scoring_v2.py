@@ -135,16 +135,22 @@ class RepeatedScoringTests(unittest.TestCase):
 
     def test_trial_identity_is_required_and_must_form_complete_slots(self):
         original = results()
-        invalids = [(original.drop(columns="trial_index"), "trial_index")]
-        for indices, value, message in [([1], 0, "start at 1"), ([0], 1, "Baseline"),
-                                        ([1], 2, "unique"), ([3, 7, 11], 4, "1..N"), ([1], 1.5, "integer")]:
+        invalids = [("missing_column", original.drop(columns="trial_index"), "trial_index")]
+        slots_message = "baseline trial_index=0.*1 through N exactly once"
+        for case, indices, value, message in [
+            ("nonzero_trial_zero", [1], 0, slots_message),
+            ("baseline_trial_one", [0], 1, slots_message),
+            ("duplicate_trial", [1], 2, slots_message),
+            ("gap_in_all_questions", [3, 7, 11], 4, slots_message),
+            ("fractional_trial", [1], 1.5, "integer"),
+        ]:
             changed = original.copy()
             changed["trial_index"] = changed.trial_index.astype(object)
             changed.loc[indices, "trial_index"] = value
-            invalids.append((changed, message))
-        invalids.append((original.drop(index=3), "1..N"))
-        for data, message in invalids:
-            with self.subTest(message=message):
+            invalids.append((case, changed, message))
+        invalids.append(("unequal_question_trial_counts", original.drop(index=3), "1..N"))
+        for case, data, message in invalids:
+            with self.subTest(case=case):
                 with self.assertRaisesRegex(ValueError, message):
                     self.summary(data)
 

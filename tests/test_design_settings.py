@@ -266,6 +266,20 @@ class DesignSettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nonnegative integer"):
             variant_fingerprint(malformed)
 
+    def test_string_extension_trial_column_normalizes_without_weakening_integer_checks(self):
+        rows = self.rows([0, 1], 2)
+        rows["trial_index"] = pd.Series(["0.0", "1", "2.0"], dtype=pd.StringDtype())
+        normalized = ensure_trial_indices(rows)
+        self.assertEqual(normalized.trial_index.tolist(), [0, 1, 2])
+        self.assertTrue(pd.api.types.is_integer_dtype(normalized.trial_index.dtype))
+        self.assertIsInstance(rows.trial_index.dtype, pd.StringDtype)
+        self.assertEqual(rows.trial_index.tolist(), ["0.0", "1", "2.0"])
+        for invalid in ("1.5", "NaN", pd.NA):
+            changed = rows.copy()
+            changed.loc[1, "trial_index"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "integer trial identifiers"):
+                ensure_trial_indices(changed)
+
     def test_scoring_validation_rejects_unknown_settings_and_preserves_defaults(self):
         self.assertEqual(normalize_scoring(), LEGACY_SCORING)
         self.assertEqual(normalize_scoring(new_project=True), DEFAULT_SCORING)

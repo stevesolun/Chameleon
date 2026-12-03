@@ -202,8 +202,13 @@ def ensure_trial_indices(data, *, previous=None, variants=None):
     if assign:
         result["trial_index"] = -1
         result["trial_index_source"] = "import_row_order_v1"
-    elif "trial_index_source" not in result:
-        result["trial_index_source"] = "explicit"
+    else:
+        # CSV imports may use pandas' strict StringDtype. Validate the exact
+        # values below, then assign normalized integers into an object column;
+        # assigning integers directly into a string extension array is invalid.
+        result["trial_index"] = result["trial_index"].astype(object)
+        if "trial_index_source" not in result:
+            result["trial_index_source"] = "explicit"
     for (_, level), group in result.assign(_level=levels).groupby(["question_id", "_level"], sort=False):
         expected = {0} if level == 0 else set(range(1, len(group) + 1))
         if variants is not None and level != 0 and len(group) != variants:
