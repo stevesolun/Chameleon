@@ -138,10 +138,21 @@ def _audio(path):
 
 
 def _series(path, time_column="time"):
-    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
-        header = next(csv.reader(stream), [])
-    if not header or len(set(header)) != len(header):
-        raise ValueError("Numeric asset column names must be nonempty and unique.")
+    # Check the raw CSV before pandas can invent missing column names or infer
+    # an index from over-wide rows. Both would silently change the supplied data.
+    try:
+        with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+            rows = csv.reader(stream, strict=True)
+            header = next(rows, [])
+            if not header or any(not name.strip() for name in header) or len(set(header)) != len(header):
+                raise ValueError("Numeric asset column names must be nonempty and unique.")
+            for row_number, row in enumerate(rows, 2):
+                if len(row) != len(header):
+                    raise ValueError(f"Numeric asset row {row_number} must contain exactly {len(header)} cells, matching its header.")
+                if row_number > 100_001:
+                    raise ValueError("Numeric assets need 1 to 100,000 rows.")
+    except csv.Error as exc:
+        raise ValueError("Numeric assets must contain valid CSV.") from exc
     data = pd.read_csv(path, dtype=str, keep_default_na=False)
     if data.empty or len(data) > 100_000 or data.columns.duplicated().any():
         raise ValueError("Numeric assets need 1 to 100,000 rows and unique column names.")
@@ -236,6 +247,8 @@ def transform_asset(source, destination, modality, transform, mu, seed, paramete
     parameters = settings["parameters"]
     source = local_asset(source)
     destination = Path(destination)
+    if destination.resolve() == source or (destination.exists() and destination.samefile(source)):
+        raise ValueError("Write transformed media to a different file; the original asset must remain unchanged.")
     destination.parent.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
     strength = float(mu) * float(rng.uniform(.75, 1.0))

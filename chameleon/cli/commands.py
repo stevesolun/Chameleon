@@ -1061,7 +1061,33 @@ def cmd_list(args):
         else:
             config = project.get("config", {})
             project_path = projects_dir / name
-            
+            if config.get("backend_type") != "dummy":
+                # The editable configuration is authoritative after settings changes.
+                # list_projects supplies discovery metadata, not the effective run design.
+                try:
+                    from chameleon.kernel import BenchmarkKernel
+                    kernel = BenchmarkKernel(projects_dir)
+                    settings = kernel.get_settings(kernel.load_project(name))
+                    config = {
+                        **config,
+                        "modality": settings["modality"],
+                        "target_model": {
+                            "vendor": settings["target"]["provider"],
+                            "name": settings["target"]["model"],
+                        },
+                        "distortion_config": {
+                            "miu_values": settings["levels"],
+                            "distortions_per_question": settings["variants"],
+                            "engine": {
+                                "vendor": settings["generator"]["provider"],
+                                "model_name": settings["generator"]["model"],
+                            },
+                        },
+                    }
+                except (OSError, ValueError, TypeError, NotImplementedError) as exc:
+                    print(f"   Could not load effective settings for {name}: {exc}")
+                    continue
+
             # Target model info (check both formats for backwards compatibility)
             target_model = config.get("target_model", {})
             target_vendor = target_model.get("vendor", config.get("backend_type", "unknown"))
@@ -2077,6 +2103,18 @@ def main(argv: Optional[List[str]] = None):
         args.projects_dir = str(Path(args.projects_dir).expanduser())
     except RuntimeError:
         parser.error("Could not resolve the home directory in --projects-dir.")
+    try:
+        project_name = getattr(args, "project", None)
+        if project_name is not None:
+            validate_project_name(project_name)
+            root = Path(args.projects_dir).resolve()
+            if (root / project_name).resolve().parent != root:
+                raise ValidationError("The project must be inside --projects-dir; external project symlinks are not supported.")
+        if getattr(args, "failures", 0) < 0:
+            raise ValidationError("--failures must be zero or greater.")
+    except (OSError, RuntimeError, ValueError, ValidationError) as exc:
+        print(f"Invalid command options. {exc}", file=sys.stderr)
+        return 1
     return args.func(args)
 
 

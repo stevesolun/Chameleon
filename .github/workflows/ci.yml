@@ -43,7 +43,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
         run: python -m pip install -e ".[providers]"
       - name: Check for syntax errors and undefined names
-        run: python -m ruff check start.py chameleon tests --select E9,F63,F7,F82
+        run: python -m ruff check start.py chameleon tests scripts --select E9,F63,F7,F82
       - name: Run offline regression tests
         run: python -m pytest tests --cov=chameleon --cov-report=xml
       - name: Upload coverage
@@ -124,7 +124,8 @@ jobs:
           docker compose exec -T chameleon ffmpeg -version
           docker compose exec -T chameleon ffprobe -version
           docker compose cp tests/test_media_modules.py chameleon:/tmp/test_media_modules.py
-          docker compose exec -T chameleon python -m unittest discover -s /tmp -p test_media_modules.py -v
+          docker compose cp tests/test_media_release.py chameleon:/tmp/test_media_release.py
+          docker compose exec -T chameleon python -m unittest discover -s /tmp -p 'test_media*.py' -v
       - name: Collect dashboard logs
         if: always()
         run: docker compose logs chameleon

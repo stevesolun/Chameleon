@@ -1,0 +1,200 @@
+"""Release regressions across source integrity, review, inference and reports.
+
+These deterministic checks complement the live-model journey. They never claim
+that a Python fixture is real model inference or semantic review automation.
+"""
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+import pandas as pd
+
+from chameleon.benchmark import summarize_results
+from chameleon.kernel import BenchmarkKernel
+from chameleon.media.assets import sha256_file
+from chameleon.media.transforms import transform_asset, validate_asset
+
+
+class ReleaseInvariantTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.kernel = BenchmarkKernel(self.root / "projects")
+
+    def numeric_asset(self):
+        path = self.root / "measurements.csv"
+        path.write_text("time,temperature\n0,20\n1,21\n2,22\n", encoding="utf-8")
+        return path
+
+    def numeric_project(self):
+        originals = pd.DataFrame([{
+            "question_id": "001", "question": "How many temperature samples are recorded?",
+            "answer_options": '{"A":"Three","B":"Four"}', "correct_answer": "A",
+            "asset_path": str(self.numeric_asset()), "subject": "Measurements",
+            "invariants": "There are exactly three samples; perturbations retain all rows.",
+        }])
+        project = self.kernel.create_project(
+            originals, "measurements", "fixture-target", [0, .5, 1], modality="time_series",
+            provider="python", experiment={"axis": "media", "transform": "jitter", "seed": 7},
+        )
+        self.assertEqual(self.kernel.generate_variants(project)["status"], "complete")
+        return project
+
+    def approve(self, project):
+        # This known fixture's task is a row count. Verify it before recording
+        # the test's explicit review decision, rather than trusting a status flag.
+        for path in self.kernel.load_variants(project).asset_path:
+            self.assertEqual(len(pd.read_csv(project.project_dir / path)), 3)
+        return self.kernel.review_variants(
+            project, reviewer="Release fixture row-count check",
+            reason="Opened every asset and verified exactly three retained sample rows.",
+        )
+
+    def test_numeric_import_rejects_blank_headers_before_pandas_renames_them(self):
+        source = self.root / "bad.csv"
+        for header in ("time,", "time, ", "time,temperature,"):
+            with self.subTest(header=header):
+                source.write_text(header + "\n0,1,2\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "nonempty and unique"):
+                    validate_asset(source, "time_series")
+
+    def test_numeric_import_rejects_ragged_rows_before_pandas_infers_an_index(self):
+        source = self.root / "bad.csv"
+        for row in ("0,20,999", "0", ""):
+            with self.subTest(row=row):
+                source.write_text("time,temperature\n" + row + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "matching its header"):
+                    validate_asset(source, "sensor")
+
+    def test_numeric_import_rejects_unclosed_csv_quoting(self):
+        source = self.root / "bad.csv"
+        source.write_text('time,temperature\n"0,20\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "valid CSV"):
+            validate_asset(source, "time_series")
+
+    def test_transform_cannot_overwrite_its_original_file(self):
+        source = self.numeric_asset()
+        original = source.read_bytes()
+        with self.assertRaisesRegex(ValueError, "original asset must remain unchanged"):
+            transform_asset(source, source, "time_series", "jitter", 1, 7)
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_transform_cannot_overwrite_original_through_a_hardlink(self):
+        source, alias = self.numeric_asset(), self.root / "alias.csv"
+        try:
+            os.link(source, alias)
+        except OSError as exc:
+            self.skipTest(f"Hard links unavailable: {type(exc).__name__}")
+        original = source.read_bytes()
+        with self.assertRaisesRegex(ValueError, "original asset must remain unchanged"):
+            transform_asset(source, alias, "sensor", "jitter", 1, 7)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(alias.read_bytes(), original)
+
+    def test_unreviewed_or_rejected_media_never_reaches_target(self):
+        project = self.numeric_project()
+        calls = []
+
+        def target(*args):
+            calls.append(args)
+            return "A"
+
+        with self.assertRaisesRegex(ValueError, "Approve"):
+            self.kernel.evaluate(project, answer_fn=target)
+        self.assertEqual(calls, [])
+        self.approve(project)
+        variant_id = self.kernel.load_variants(project).query("miu == 1").distortion_id.iloc[0]
+        self.kernel.review_variants(project, reviewer="Fixture reviewer", reason="Rejection path check",
+                                    approved=False, distortion_ids=[variant_id])
+        for require_review in (True, False):
+            with self.subTest(require_review=require_review), self.assertRaisesRegex(ValueError, "Approve"):
+                self.kernel.evaluate(project, answer_fn=target, require_review=require_review)
+        self.assertEqual(calls, [])
+
+    def test_stale_review_after_tampered_media_is_rejected_before_any_request(self):
+        project = self.numeric_project()
+        self.approve(project)
+        rows = self.kernel.load_variants(project)
+        index = rows.index[rows.miu.eq(1)][0]
+        asset = project.project_dir / rows.loc[index, "asset_path"]
+        changed = pd.read_csv(asset)
+        changed.loc[0, "temperature"] += 1
+        changed.to_csv(asset, index=False)
+        # Even an editor who updates the asset digest cannot reuse approval of
+        # different bytes. The reviewer fingerprint must bind to the new input.
+        rows.loc[index, "asset_sha256"] = sha256_file(asset)
+        rows.to_csv(project.distorted_data_dir / "distortions_complete.csv", index=False)
+        calls = []
+        with self.assertRaisesRegex(ValueError, "changed input"):
+            self.kernel.evaluate(project, answer_fn=lambda *args: calls.append(args) or "A")
+        self.assertEqual(calls, [])
+
+    def test_media_transport_failure_withholds_score_and_redacts_diagnostics(self):
+        project = self.numeric_project()
+        self.approve(project)
+        calls = []
+
+        def target(question, choices, assets):
+            self.assertEqual(question, "How many temperature samples are recorded?")
+            self.assertEqual(choices, {"A": "Three", "B": "Four"})
+            self.assertEqual(len(assets), 1)
+            self.assertEqual(len(pd.read_csv(assets[0])), 3)
+            calls.append(assets[0])
+            if len(calls) == 2:
+                raise TimeoutError("Authorization: SECRET-RELEASE-FIXTURE")
+            return "A"
+
+        output = self.kernel.evaluate(project, answer_fn=target)
+        score = json.loads(output["score"].read_text(encoding="utf-8"))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(score["coverage"]["completed"], 2)
+        self.assertEqual(score["status"], "incomplete")
+        self.assertIsNone(score["chameleon_score"])
+        failures = pd.read_csv(output["failures"])
+        self.assertEqual(failures.evaluation_error.tolist(), ["TimeoutError"])
+        self.assertEqual(failures.failure_type.tolist(), ["request_failed_or_missing"])
+        for path in output.values():
+            self.assertNotIn("SECRET-RELEASE-FIXTURE", path.read_text(encoding="utf-8"))
+
+    def test_each_media_run_makes_fresh_requests_and_retains_previous_evidence(self):
+        project = self.numeric_project()
+        self.approve(project)
+        calls = []
+
+        def target(*args):
+            calls.append(args)
+            return "A" if len(calls) <= 3 else "B"
+
+        first = self.kernel.evaluate(project, answer_fn=target)
+        first_bytes = {name: path.read_bytes() for name, path in first.items()}
+        second = self.kernel.evaluate(project, answer_fn=target)
+        self.assertEqual(len(calls), 6)
+        self.assertNotEqual(first["score"].parent, second["score"].parent)
+        self.assertEqual(json.loads(first["score"].read_text(encoding="utf-8"))["chameleon_score"], 100)
+        self.assertEqual(json.loads(second["score"].read_text(encoding="utf-8"))["chameleon_score"], 0)
+        self.assertEqual(first_bytes, {name: path.read_bytes() for name, path in first.items()})
+        self.assertEqual(self.kernel.latest_report(project), second["score"].parent)
+
+    def test_score_and_fingerprints_are_invariant_to_saved_row_order(self):
+        project = self.numeric_project()
+        self.approve(project)
+        count = 0
+
+        def target(*args):
+            nonlocal count
+            count += 1
+            return "B" if count == 2 else "A"
+
+        output = self.kernel.evaluate(project, answer_fn=target)
+        rows = pd.read_csv(output["results"], keep_default_na=False, dtype={"question_id": str})
+        expected = summarize_results(rows, bootstrap_samples=100)
+        actual = summarize_results(rows.sample(frac=1, random_state=13), bootstrap_samples=100)
+        self.assertEqual(actual, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
