@@ -4,7 +4,7 @@ Chameleon benchmarks whether a model keeps answering correctly when the presenta
 
 The same kernel powers the **browser dashboard, CLI and Python API**. Executable modules cover **text, images, audio, video, time series and sensor tables**. Model connections reuse OpenAI and LiteLLM clients or an existing local server. Chameleon does not download or run a local model for you.
 
-See a [real local-model report](docs/example-report.md), the [score calculation](docs/scoring.md), and [saved runs, resume and costs](docs/run-management.md). The release fixture uses an actual 0.49B Qwen model with a 676 MB download. Its evidence records failed generation slots and reviewer corrections as well as the final responses.
+See a [real local-model report](docs/example-report.md), the [score calculation](docs/scoring.md), and [saved runs, resume and costs](docs/run-management.md). The release fixture uses an actual 0.49B Qwen model with a 676 MB download. Its [source and verification record](docs/example-evidence.json) distinguishes the successful CLI run from pending browser fixes. Three inspected model rewrites were retained and nine slots were explicitly repaired before review; this small fixture checks integration, not model rankings.
 
 ## Start the dashboard
 

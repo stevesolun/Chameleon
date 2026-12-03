@@ -168,7 +168,11 @@ class NativeHTTPContracts(unittest.TestCase):
                     key = request.headers.get("x-goog-api-key") or parse_qs(request.url.query.decode()).get("key", [None])[0]
                     self.assertEqual(key, "selected-native-key")
                     self.assertIn(model, request.url.path)
-                    self.assertEqual(body["generationConfig"]["maxOutputTokens"], 16)
+                    # LiteLLM 1.112 uses the original proto field name. Google
+                    # ProtoJSON accepts both it and its lowerCamelCase alias:
+                    # https://protobuf.dev/programming-guides/json/#field-names-as-json-keys
+                    generation = body["generationConfig"]
+                    self.assertEqual(generation.get("maxOutputTokens", generation.get("max_output_tokens")), 16)
                 else:
                     self.assertEqual(request.headers["authorization"], "Bearer selected-native-key")
                     self.assertEqual(body["model"], model)

@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 import pandas as pd
 
 from chameleon.kernel import BenchmarkKernel
-from chameleon.models.pricing import CATALOGS, estimate_measured_usage, estimate_project, load_catalog, lookup_price, validate_estimate
+from chameleon.models.pricing import CATALOGS, estimate_design, estimate_measured_usage, estimate_project, load_catalog, lookup_price, validate_estimate
 from chameleon.models.providers import TargetAdapter, create_target_adapter
 from chameleon.models.usage import call_telemetry, response_telemetry
 
@@ -41,6 +41,32 @@ class UsageTests(unittest.TestCase):
         self.assertIsNone(result["cost"])
         self.assertEqual(result["cost_estimate"]["amount"], 0.003)
         self.assertEqual(result["usage_source"], "sdk_normalized_response")
+
+    def test_native_sdk_upstream_request_id_is_selected_without_exporting_headers(self):
+        response = SimpleNamespace(usage=None, _response_headers={"x-request-id": "native-request-42",
+                                                                 "authorization": "SECRET", "set-cookie": "SECRET"})
+        result = response_telemetry(response, source="sdk_normalized_response")
+        self.assertEqual(result["request_id"], "native-request-42")
+        self.assertNotIn("SECRET", json.dumps(result))
+        response._response_headers["x-request-id"] = "invalid\nheader"
+        self.assertIsNone(response_telemetry(response)["request_id"])
+
+    def test_synthesized_sdk_zero_usage_and_cost_are_unavailable(self):
+        response = {"usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                    "_hidden_params": {"response_cost": 0}}
+        result = response_telemetry(response, source="sdk_normalized_response")
+        self.assertEqual(result["usage"], {})
+        self.assertEqual(result["usage_source"], "unavailable")
+        self.assertIsNone(result["cost_estimate"])
+        self.assertIn("upstream provenance", result["usage_note"])
+        absent = response_telemetry({"_hidden_params": {"response_cost": 0}}, source="sdk_normalized_response")
+        self.assertIsNone(absent["cost_estimate"])
+        # Explicit counters from an untranslated native response are retained.
+        self.assertEqual(response_telemetry(response)["usage"]["input_tokens"], 0)
+        response["usage"]["prompt_tokens"] = 8
+        measured = response_telemetry(response, source="sdk_normalized_response")
+        self.assertEqual(measured["usage"]["input_tokens"], 8)
+        self.assertEqual(measured["usage"]["output_tokens"], 0)
 
     def test_absent_invalid_usage_and_unknown_currency_are_not_invented(self):
         empty = response_telemetry({"usage": {"prompt_tokens": -1, "completion_tokens": float("nan"), "total_tokens": True}})
@@ -165,6 +191,33 @@ class PricingTests(unittest.TestCase):
         self.assertAlmostEqual(quote["target"]["estimated_cost"], .0013)
         self.assertAlmostEqual(quote["generator"]["estimated_cost"], .00112)
         self.assertAlmostEqual(quote["total_estimated_cost"], .00242)
+
+    def test_unsaved_design_matches_project_quote_without_files_or_inference(self):
+        settings = self.kernel.get_settings(self.project)
+        before = set(self.root.rglob("*"))
+        with patch("urllib.request.urlopen") as network:
+            draft = estimate_design(1, settings, token_assumptions=self.assumptions(), manual_rates=self.rates())
+            saved = estimate_project(self.project, token_assumptions=self.assumptions(), manual_rates=self.rates())
+            network.assert_not_called()
+        self.assertEqual(draft["request_plan"], saved["request_plan"])
+        self.assertEqual(draft["total_estimated_cost"], saved["total_estimated_cost"])
+        self.assertEqual(set(self.root.rglob("*")), before)
+        settings["modality"], settings["axis"] = "image", "media"
+        media = estimate_design(1, settings, manual_rates=self.rates())
+        self.assertEqual(media["generator"]["requests"], 0)
+        self.assertEqual(media["generator"]["estimated_cost"], 0)
+
+    def test_unsaved_design_explicit_refresh_can_use_memory_only(self):
+        settings = self.kernel.get_settings(self.project)
+        settings["target"] = {"provider": "openrouter", "model": "lab/model", "base_url": None}
+        payload = {"data": [{"id": "lab/model", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}]}
+        before = set(self.root.rglob("*"))
+        with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as request:
+            quote = estimate_design(1, settings, refresh_prices=True)
+        request.assert_called_once()
+        self.assertEqual(quote["target"]["pricing"]["status"], "catalog")
+        self.assertIsNotNone(quote["target"]["pricing"]["retrieved_at"])
+        self.assertEqual(set(self.root.rglob("*")), before)
 
     def test_invalid_rates_and_assumptions_are_rejected(self):
         for value in (-1, float("nan"), float("inf"), True):

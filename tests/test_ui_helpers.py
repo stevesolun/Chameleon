@@ -17,6 +17,22 @@ class TestUIInputs(unittest.TestCase):
         stream.name = name
         return stream
 
+    def test_wizard_generator_save_failure_rolls_back_only_new_project(self):
+        from unittest.mock import patch
+        frame = pd.DataFrame([{"question_id": "q1", "question": "What is 2 plus 2?",
+            "answer_options": '{"A":"3","B":"4"}', "correct_answer": "B"}])
+        generator = {"provider": "anthropic", "model": "rewriter"}
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("chameleon.kernel.BenchmarkKernel.configure", side_effect=OSError("fixture settings failure")):
+                with self.assertRaisesRegex(OSError, "fixture settings failure"):
+                    create_benchmark_project(frame, "new", "target", directory, [0, 1], 1, generator=generator)
+            self.assertFalse((Path(directory) / "new").exists())
+            created = create_benchmark_project(frame, "new", "target", directory, [0, 1], 1, generator=generator)
+            self.assertTrue(created.project_dir.is_dir())
+            with self.assertRaises((ValueError, FileExistsError)):
+                create_benchmark_project(frame, "new", "target", directory, [0, 1], 1, generator=generator)
+            self.assertTrue(created.project_dir.is_dir())
+
     def test_mu_editor_uses_shared_parser_and_adds_baseline(self):
         from chameleon.ui import parse_mu_grid
         self.assertEqual(parse_mu_grid("0-1:0.25"), [0, .25, .5, .75, 1])

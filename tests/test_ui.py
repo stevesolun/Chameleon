@@ -92,6 +92,7 @@ def test_browser_create_real_project_selects_it_and_reuses_provider(tmp_path, mo
 
     monkeypatch.setattr(sys, "argv", ["ui.py", "--projects-dir", str(tmp_path)])
     app = AppTest.from_file(str(Path(chameleon.ui.__file__))).run(timeout=30)
+    app.radio(key="setup_mode").set_value("All settings").run(timeout=30)
     assert not any("demo" in button.label.lower() for button in app.button)
     next(r for r in app.radio if r.label == "Add questions").set_value("Paste CSV").run(timeout=30)
     csv_text = 'question_id,question,answer_options,correct_answer\nq1,What is 2 plus 2?,"{""A"":""3"",""B"":""4""}",B\n'

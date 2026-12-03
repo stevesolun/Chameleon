@@ -20,6 +20,7 @@ REPORTS = {
     "evidence/reviewed-report/score.json": "example-score.json",
 }
 SCREENSHOTS = {
+    "ui-setup-wizard.png": "images/setup-wizard.png",
     "ui-results.png": "images/dashboard-results.png",
     "ui-settings.png": "images/dashboard-settings.png",
     "cli-report.png": "images/cli-report.png",

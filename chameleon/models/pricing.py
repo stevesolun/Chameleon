@@ -54,10 +54,10 @@ def load_catalog(name, cache_dir, *, refresh=False):
     """Read a dated cache; only an explicit refresh makes a network request."""
     if name not in CATALOGS:
         raise ValueError("Unknown pricing catalog.")
-    path = Path(cache_dir) / (name + ".json")
+    path = Path(cache_dir) / (name + ".json") if cache_dir is not None else None
     cached = None
     try:
-        cached = json.loads(path.read_text(encoding="utf-8"))
+        cached = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
         if cached.get("source_url") != CATALOGS[name] or not isinstance(cached.get("data"), dict):
             cached = None
     except (OSError, ValueError, TypeError, AttributeError):
@@ -75,7 +75,8 @@ def load_catalog(name, cache_dir, *, refresh=False):
                 raise ValueError("Pricing catalog has an unsupported schema.")
             cached = {"source_url": CATALOGS[name], "retrieved_at": datetime.now(timezone.utc).isoformat(),
                       "currency": "USD", "data": data}
-            _write_json(path, cached)
+            if path is not None:
+                _write_json(path, cached)
         except (OSError, ValueError, TimeoutError) as exc:
             # A URL/SDK diagnostic can contain credentials. Only a safe class
             # name is surfaced; the fixed public source is supplied separately.
@@ -154,18 +155,38 @@ def estimate_project(project, *, refresh_prices=False, token_assumptions=None, m
     No model request is made. Public catalog fetches happen only when explicitly
     requested. Multimodal tokens cannot be inferred reliably from asset bytes.
     """
-    from chameleon.core.experiment import get_experiment_settings, normalize_connection
+    from chameleon.core.experiment import get_experiment_settings
     from chameleon.core.datasets import load_original_files
+
+    originals = load_original_files(sorted(project.original_data_dir.glob("*.csv")))
+    return estimate_design(len(originals), get_experiment_settings(project), refresh_prices=refresh_prices,
+                           token_assumptions=token_assumptions, manual_rates=manual_rates,
+                           connection_overrides=connection_overrides, cache_dir=project.project_dir / "pricing")
+
+
+def estimate_design(question_count, settings, *, refresh_prices=False, token_assumptions=None,
+                    manual_rates=None, cache_dir=None, connection_overrides=None):
+    """Quote an unsaved experiment without creating a project or model requests.
+
+    With no cache directory, an explicitly requested public catalog refresh is
+    kept in memory only. Settings use the same shape as kernel.get_settings().
+    """
+    from chameleon.core.experiment import normalize_connection
     from chameleon.core.design import benchmark_plan
     from chameleon.distortion.generator import MAX_ATTEMPTS
 
-    settings = get_experiment_settings(project)
+    required = {"levels", "variants", "modality", "axis", "target", "generator"}
+    if not isinstance(settings, dict) or required - settings.keys():
+        raise ValueError("Estimate settings require levels, variants, modality, axis, target and generator.")
+    if settings["modality"] not in {"text", "image", "audio", "video", "time_series", "sensor"}:
+        raise ValueError("Choose a supported modality before calculating costs.")
+    if settings["axis"] not in {"question", "media", "joint"} or (settings["modality"] == "text" and settings["axis"] != "question"):
+        raise ValueError("Choose a valid distortion axis for the selected modality.")
     assumptions, overrides, manual_rates = token_assumptions or {}, connection_overrides or {}, manual_rates or {}
     for value, label in ((assumptions, "Token assumptions"), (overrides, "Connection overrides"), (manual_rates, "Manual rates")):
         if not isinstance(value, dict) or set(value) - {"target", "generator"}:
             raise ValueError(f"{label} accepts target and generator entries.")
-    originals = load_original_files(sorted(project.original_data_dir.glob("*.csv")))
-    plan = benchmark_plan(len(originals), settings["levels"], settings["variants"])
+    plan = benchmark_plan(question_count, settings["levels"], settings["variants"])
     generator_requests = plan["distorted_requests"] if settings["modality"] == "text" or settings["axis"] in {"question", "joint"} else 0
     connections = {}
     for role in ("target", "generator"):
@@ -179,7 +200,7 @@ def estimate_project(project, *, refresh_prices=False, token_assumptions=None, m
         if provider not in {"openai-compatible", "python"} and role not in manual_rates:
             catalog_name = "openrouter" if provider == "openrouter" else "litellm"
             if catalog_name not in catalogs:
-                catalogs[catalog_name] = load_catalog(catalog_name, project.project_dir / "pricing", refresh=refresh_prices)
+                catalogs[catalog_name] = load_catalog(catalog_name, cache_dir, refresh=refresh_prices)
     result = {"estimated": True, "currency": "USD", "total_estimated_cost": None, "warnings": [], "request_plan": plan}
     for role, requests in (("target", plan["target_requests"]), ("generator", generator_requests)):
         supplied = assumptions.get(role, {})

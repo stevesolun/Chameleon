@@ -58,7 +58,7 @@ providers = [
 
 # Local browser UI and direct hosted/local endpoint evaluation
 ui = [
-    "streamlit>=1.32.0",
+    "streamlit>=1.46.0",
     "openai>=1.66,<3",
     "Pillow>=10",
 ]

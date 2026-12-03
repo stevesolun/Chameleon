@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,16 +30,30 @@ def launch(projects_dir="Projects", port=8501):
 
 
 def create_benchmark_project(data, name, model, projects_dir, levels, variants, provider="openai", base_url=None,
-                             modality="text", experiment=None, mu_generation=None, scoring=None):
+                             modality="text", experiment=None, mu_generation=None, scoring=None, generator=None):
     """Compatibility helper; lifecycle behavior lives in the shared kernel."""
     from chameleon.kernel import BenchmarkKernel
     kernel = BenchmarkKernel(projects_dir)
-    kernel.create_project(
+    existed = (kernel.projects_dir / name).exists()
+    if generator is not None:
+        from chameleon.core.experiment import normalize_connection
+        generator = normalize_connection(generator, generator=True)
+    created = kernel.create_project(
         data, name, model, levels, variants, provider=provider, base_url=base_url,
         modality=modality, experiment=experiment,
         mu_generation=mu_generation, scoring=scoring,
     )
-    return kernel.load_project(name)
+    try:
+        if generator is not None:
+            kernel.configure(created, generator=generator)
+        return kernel.load_project(name)
+    except Exception:
+        # Only this freshly reserved project can be rolled back. Never remove
+        # a pre-existing project if a settings write or reload fails.
+        if not existed and created.project_dir.parent.resolve() == kernel.projects_dir.resolve() and not created.project_dir.is_symlink():
+            import shutil
+            shutil.rmtree(created.project_dir)
+        raise
 
 
 def check_model_connection(model, provider, base_url=None, api_key=None, *, modality="text", sample=None, transport=None):
@@ -112,13 +127,13 @@ def read_run_events(directory, limit=200):
     return events
 
 
-def _cost_calculator(st, kernel, project, provider, model, base_url, *, generator_connection=None):
+def _cost_calculator(st, kernel, project, provider, model, base_url, *, generator_connection=None, design=None):
     from chameleon.models.pricing import DEFAULT_TOKEN_ASSUMPTIONS, estimate_project
 
-    selection = project.config.project_name
+    selection = project.config.project_name if project is not None else "setup"
     prefix = f"cost_{selection}"
     assumptions, rates, errors = {}, {}, []
-    with st.expander("Pre-run cost calculator"):
+    with st.expander("Pre-run cost calculator" if project is not None else "Pre-create cost calculator", expanded=True):
         st.caption("Full experiment estimate, including generation and target evaluation. Token counts below are assumptions, not measured usage or billed charges. Local endpoint cost remains unknown unless you enter rates.")
         for role in ("target", "generator"):
             title = role.title()
@@ -144,7 +159,7 @@ def _cost_calculator(st, kernel, project, provider, model, base_url, *, generato
         overrides = {"target": {"provider": provider, "model": model, "base_url": base_url}}
         if generator_connection is not None:
             overrides["generator"] = generator_connection
-        signature = hashlib.sha256(json.dumps({"settings": kernel.get_settings(project), "connections": overrides,
+        signature = hashlib.sha256(json.dumps({"settings": kernel.get_settings(project) if project is not None else design, "connections": overrides,
             "assumptions": assumptions, "manual_rates": rates}, sort_keys=True, allow_nan=False).encode()).hexdigest()
         calculate_column, refresh_column = st.columns(2)
         calculate = calculate_column.button("Calculate estimate", key=f"{prefix}_calculate", disabled=bool(errors) or not model.strip())
@@ -153,8 +168,14 @@ def _cost_calculator(st, kernel, project, provider, model, base_url, *, generato
         if calculate or refresh:
             try:
                 with st.spinner("Calculating from your assumptions and selected price source..."):
-                    estimate = estimate_project(project, refresh_prices=refresh, token_assumptions=assumptions,
-                                                manual_rates=rates, connection_overrides=overrides)
+                    options = dict(refresh_prices=refresh, token_assumptions=assumptions, manual_rates=rates,
+                                   connection_overrides=overrides)
+                    if project is not None:
+                        estimate = estimate_project(project, **options)
+                    else:
+                        from chameleon.models.pricing import estimate_design
+                        estimate = estimate_design(design["question_count"], design["settings"],
+                            cache_dir=kernel.projects_dir / ".pricing", **options)
                 st.session_state[f"{prefix}_result"] = {"signature": signature, "estimate": estimate}
                 if refresh:
                     st.info("Pricing refresh requested. Each source, retrieval time, and any unavailable price are shown below. Manual rates and custom endpoints do not trigger catalog lookups.")
@@ -534,7 +555,9 @@ def main():
             for key in list(st.session_state):
                 prefixes = (f"generator_key_{selection}_", f"generation_consent_{selection}_") if generation_restore else (f"target_key_{selection}_", f"evaluation_consent_{selection}_")
                 if key.startswith(prefixes):
-                    del st.session_state[key]
+                    # Deleting a mounted widget's state allows the browser to
+                    # restore its old value. Explicit values reset both sides.
+                    st.session_state[key] = "" if key.startswith(prefixes[0]) else False
             st.session_state[f"generator_provider_{selection}" if generation_restore else f"provider_{selection}"] = connection["provider"]
             role = "generator" if generation_restore else "target"
             st.session_state[f"{role}_model_{selection}_{connection['provider']}"] = connection["model"]
@@ -564,67 +587,159 @@ def main():
 
     with create_tab:
         st.subheader("Create your benchmark")
-        st.write("Add questions and assets, choose the distortion settings, and connect your model. The choices and correct answer stay fixed.")
+        st.write("Add your questions, connect models, and choose the experiment before creating a project. Creating it makes no model request.")
         if project is not None:
             st.success(f"{project.config.project_name} is selected. Continue in Distortion & review to generate variants, or create another project below.")
+        mode = st.radio("Setup mode", ["Guided setup", "All settings"], horizontal=True, key="setup_mode")
+        guided = mode == "Guided setup"
+        step = int(st.session_state.get("setup_step", 0))
+        steps = ["Questions and modality", "Model connections", "Experiment settings", "Review and create"]
+        if guided:
+            st.progress((step + 1) / len(steps), text=f"Step {step + 1} of 4 · {steps[step]}")
+            st.caption("Use Back and Continue to move through setup. Your uploaded files and choices stay in this browser session.")
         modules = {module["id"]: module for module in kernel.list_modules()}
-        modality_names = ["text", *[name for name in modules if name != "text"]]
-        modality = st.selectbox("Modality", modality_names, format_func=lambda name: modules[name]["title"], key="new_modality")
-        st.caption(modules[modality]["description"])
-        levels = None
-        mu_generation = None
-        experiment = None
-        try:
-            levels, mu_generation = _mu_controls(st, "new")
-            experiment = _experiment_controls(st, modality, "new")
-        except (ValueError, KeyError) as exc:
-            st.error(str(exc))
-        from chameleon.core.design import DEFAULT_VARIANTS
-        variants = st.number_input("Variants per question per nonzero μ (N)", min_value=1, value=DEFAULT_VARIANTS, step=1, key="new_variants")
-        st.caption("μ=0 is the unchanged baseline. Higher μ asks for a stronger change under the selected transform.")
-        with st.expander("Scoring settings", expanded=True):
-            new_scoring = _scoring_controls(st, "new_scoring", new_project=True)
-        template = 'question_id,subject,question,answer_options,correct_answer\nmath_1,Math,What is 2 plus 2?,"{""A"":""3"",""B"":""4""}",B\n'
-        if modality != "text":
-            suffix = {"image": "png", "audio": "wav", "video": "mp4", "time_series": "csv", "sensor": "csv"}[modality]
-            template = ('question_id,subject,question,answer_options,correct_answer,asset_path,invariants\n'
-                        f'item_1,My domain,Replace with your question,"{{""A"":""First answer"",""B"":""Second answer""}}",A,asset.{suffix},Describe what the distortion must preserve\n')
-        st.download_button("Download CSV template", template, "questions.csv", "text/csv")
-        input_method = st.radio("Add questions", ["Upload CSV", "Paste CSV"], horizontal=True)
-        if input_method == "Upload CSV":
-            uploaded = st.file_uploader("Questions CSV", type=["csv"])
-        else:
-            pasted = st.text_area("Paste your questions CSV", height=180, key="questions_csv",
-                help="Use the same columns as the downloadable template. Your data stays local until you run generation or evaluation.")
-            uploaded = io.StringIO(pasted) if pasted.strip() else None
-        assets = st.file_uploader("Assets referenced by asset_path (files or ZIP)", accept_multiple_files=True,
-            key=f"new_assets_{modality}", help="Paths in the CSV must match uploaded file names or relative paths inside the ZIP.") if modality != "text" else []
-        if uploaded is not None:
+        frame, uploaded, assets, data_error = None, None, [], None
+        with st.expander("1 · Questions and modality", expanded=not guided or step == 0):
+            modality_names = ["text", *[name for name in modules if name != "text"]]
+            modality = st.selectbox("Modality", modality_names, format_func=lambda name: modules[name]["title"], key="new_modality")
+            st.caption(modules[modality]["description"])
+            name = st.text_input("Project name", "my_benchmark", key="new_project_name")
+            template = 'question_id,subject,question,answer_options,correct_answer\nmath_1,Math,What is 2 plus 2?,"{""A"":""3"",""B"":""4""}",B\n'
+            if modality != "text":
+                suffix = {"image": "png", "audio": "wav", "video": "mp4", "time_series": "csv", "sensor": "csv"}[modality]
+                template = ('question_id,subject,question,answer_options,correct_answer,asset_path,invariants\n'
+                            f'item_1,My domain,Replace with your question,"{{""A"":""First answer"",""B"":""Second answer""}}",A,asset.{suffix},Describe what the distortion must preserve\n')
+            st.download_button("Download CSV template", template, "questions.csv", "text/csv")
+            input_method = st.radio("Add questions", ["Upload CSV", "Paste CSV"], horizontal=True)
+            if input_method == "Upload CSV":
+                uploaded = st.file_uploader("Questions CSV", type=["csv"])
+            else:
+                pasted = st.text_area("Paste your questions CSV", height=180, key="questions_csv",
+                    help="Use the same columns as the downloadable template. Your data stays local until you run generation or evaluation.")
+                uploaded = io.StringIO(pasted) if pasted.strip() else None
+            assets = st.file_uploader("Assets referenced by asset_path (files or ZIP)", accept_multiple_files=True,
+                key=f"new_assets_{modality}", help="Paths in the CSV must match uploaded file names or relative paths inside the ZIP.") if modality != "text" else []
+            if uploaded is not None:
+                try:
+                    uploaded.seek(0)
+                    frame = pd.read_csv(uploaded, dtype=str, keep_default_na=False)
+                    if modality == "text":
+                        frame = kernel.validate_input(frame, modality=modality)
+                    if frame.empty:
+                        raise ValueError("Add at least one question.")
+                    st.dataframe(frame, hide_index=True, use_container_width=True)
+                except (ValueError, OSError) as exc:
+                    data_error = str(exc)
+                    frame = None
+                    st.error(data_error)
+            else:
+                st.info("Upload or paste a CSV to begin. The template shows the required columns.")
+
+        with st.expander("2 · Model connections", expanded=not guided or step == 1):
+            st.caption("Choose your target model and the model that rewrites question wording. API keys are entered later or read from environment variables; setup never stores secret values.")
+            create_provider = st.selectbox("Target provider", ui_providers, format_func=lambda p: PROVIDER_SPECS[p]["label"], key="create_provider")
+            create_url = st.text_input("Target API base URL", "http://localhost:1234/v1", key="create_url") if create_provider == "openai-compatible" else None
+            model = st.text_input("Target model name", key=f"create_model_{create_provider}", help="Use the exact model ID served by your provider or local server.")
+            same_generator = st.checkbox("Use the target connection for generation", value=True, key="create_same_generator")
+            if same_generator:
+                new_generator = {"provider": create_provider, "model": model, "base_url": create_url}
+                st.caption("Generation and evaluation use the same connection. You can choose a separate generator here or change either connection later in Settings.")
+            else:
+                generator_provider_new = st.selectbox("Generator provider", ui_providers, format_func=lambda p: PROVIDER_SPECS[p]["label"], key="create_generator_provider")
+                generator_model_new = st.text_input("Generator model name", key=f"create_generator_model_{generator_provider_new}")
+                generator_url_new = st.text_input("Generator API base URL", "http://localhost:1234/v1", key="create_generator_url") if generator_provider_new == "openai-compatible" else None
+                new_generator = {"provider": generator_provider_new, "model": generator_model_new, "base_url": generator_url_new}
+            connection_error = None
             try:
-                uploaded.seek(0)
-                frame = pd.read_csv(uploaded, dtype=str, keep_default_na=False)
-                if modality == "text":
-                    frame = kernel.validate_input(frame, modality=modality)
-                st.dataframe(frame, hide_index=True, use_container_width=True)
-                with st.container():
-                    name = st.text_input("Project name", "my_benchmark", key="new_project_name")
-                    create_provider = st.selectbox("Target provider", ui_providers, format_func=lambda p: PROVIDER_SPECS[p]["label"], key="create_provider")
-                    create_url = st.text_input("Target API base URL", "http://localhost:1234/v1") if create_provider == "openai-compatible" else None
-                    model = st.text_input("Target model name", key=f"create_model_{create_provider}", help="Use the exact model ID served by your provider or local server. This connection is also the initial generator; you can change it later.")
-                    if levels is not None:
-                        _request_plan(st, len(frame), levels, variants)
-                        st.caption("Wording generation is a separate provider operation and may retry a slot; asset-only transforms run locally.")
-                    submitted = st.button("Create project", type="primary", key="create_submit", disabled=levels is None or experiment is None)
-                if submitted:
+                from chameleon.core.experiment import normalize_connection
+                new_target = normalize_connection({"provider": create_provider, "model": model, "base_url": create_url})
+                new_generator = normalize_connection(new_generator, generator=True)
+            except ValueError as exc:
+                connection_error = str(exc)
+                new_target = {"provider": create_provider, "model": model, "base_url": create_url}
+                if not guided or step == 1:
+                    st.info(connection_error)
+            if modality != "text":
+                from chameleon.models.multimodal import provider_capabilities
+                capability = provider_capabilities(create_provider)[modality]
+                (st.info if capability["supported"] else st.warning)(capability["note"])
+                if not capability["supported"]:
+                    connection_error = capability["note"]
+
+        with st.expander("3 · Experiment settings", expanded=not guided or step == 2):
+            levels, mu_generation, experiment, design_error = None, None, None, None
+            try:
+                levels, mu_generation = _mu_controls(st, "new")
+                experiment = _experiment_controls(st, modality, "new")
+            except (ValueError, KeyError) as exc:
+                design_error = str(exc)
+                st.error(design_error)
+            from chameleon.core.design import DEFAULT_VARIANTS
+            variants = st.number_input("Variants per question per nonzero μ (N)", min_value=1, value=DEFAULT_VARIANTS, step=1, key="new_variants")
+            st.caption("μ=0 is the unchanged baseline. Higher μ asks for a stronger change under the selected transform.")
+            with st.expander("Scoring settings", expanded=True):
+                new_scoring = _scoring_controls(st, "new_scoring", new_project=True)
+            if frame is not None and levels is not None:
+                _request_plan(st, len(frame), levels, variants)
+            if experiment and experiment["axis"] == "media":
+                st.info("Asset-only transforms run locally. The generator connection is saved for future wording experiments but is not called for this design.")
+
+        def validate_setup_data():
+            if frame is None:
+                raise ValueError(data_error or "Upload or paste a valid questions CSV before continuing.")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+                raise ValueError("Project name must start with a letter or number and contain only letters, numbers, underscores or hyphens.")
+            if (projects_dir / name).exists():
+                raise ValueError("That project name already exists. Choose a new name or select the existing project in the sidebar.")
+            if modality != "text":
+                with tempfile.TemporaryDirectory(prefix="chameleon-check-upload-") as directory:
+                    staged = stage_uploaded_assets(frame, assets, directory)
+                    kernel.validate_input(staged, modality=modality)
+
+        with st.expander("4 · Review and create", expanded=not guided or step == 3):
+            if frame is None or levels is None or experiment is None or connection_error:
+                st.info("Complete the questions, model connections and experiment settings to see the final plan.")
+            else:
+                plan = _request_plan(st, len(frame), levels, variants)
+                st.write(f"**{name}** · {modules[modality]['title']} · {len(frame):,} questions · {len(levels) - 1:,} nonzero μ levels · N={variants:,}")
+                st.write(f"Target: **{new_target['provider']} / {new_target['model']}** · Generator: **{new_generator['provider']} / {new_generator['model']}**")
+                st.caption(f"Scoring: {new_scoring['aggregation']} · μ weights: {new_scoring['weighting']} · answer matching: {new_scoring['answer_policy']}.")
+                generation_count = 0 if experiment["axis"] == "media" else plan["distorted_requests"]
+                st.caption(f"{generation_count:,} wording variants to generate; generator retries can add requests. {plan['target_requests']:,} target responses per model. Semantic review is required before evaluation.")
+                preview = {"question_count": len(frame), "settings": {"modality": modality, "axis": experiment["axis"],
+                    "levels": levels, "variants": int(variants), "target": new_target, "generator": new_generator}}
+                _cost_calculator(st, kernel, None, create_provider, model, create_url,
+                    generator_connection={key: new_generator.get(key) for key in ("provider", "model", "base_url")}, design=preview)
+            submitted = st.button("Create project", type="primary", key="create_submit",
+                disabled=(guided and step != 3) or frame is None or levels is None or experiment is None or bool(connection_error))
+            if submitted:
+                try:
+                    validate_setup_data()
                     with tempfile.TemporaryDirectory(prefix="chameleon-upload-") as directory:
                         staged = stage_uploaded_assets(frame, assets, directory) if modality != "text" else frame
                         created = create_benchmark_project(staged, name, model, projects_dir, levels, variants,
                             create_provider, create_url, modality=modality, experiment=experiment,
-                            mu_generation=mu_generation, scoring=new_scoring)
+                            mu_generation=mu_generation, scoring=new_scoring, generator=new_generator)
                     st.session_state["pending_project"] = created.config.project_name
                     st.rerun()
-            except (ValueError, OSError, zipfile.BadZipFile) as exc:
-                st.error(str(exc))
+                except (ValueError, OSError, zipfile.BadZipFile) as exc:
+                    st.error(str(exc))
+        if guided:
+            previous, following = st.columns(2)
+            if previous.button("Back", key="setup_back", disabled=step == 0):
+                st.session_state["setup_step"] = step - 1
+                st.rerun()
+            if following.button("Continue to " + steps[min(step + 1, 3)].lower(), key="setup_next", disabled=step == 3):
+                try:
+                    validate_setup_data()
+                    if step >= 1 and connection_error:
+                        raise ValueError(connection_error)
+                    if step >= 2 and (levels is None or experiment is None):
+                        raise ValueError(design_error or "Complete the experiment settings before continuing.")
+                    st.session_state["setup_step"] = step + 1
+                    st.rerun()
+                except (ValueError, OSError, zipfile.BadZipFile) as exc:
+                    st.error(str(exc))
 
     with settings_tab:
         if project is None:

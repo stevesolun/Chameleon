@@ -112,10 +112,19 @@ def tab(page, name):
     page.get_by_role("tab", name=name, exact=True).click()
 
 
+def capture_top(page, destination):
+    """Frame the dashboard from its actual internal scroller, not the last click."""
+    settled(page)
+    page.get_by_role("heading", name="🦎 Chameleon", exact=True).scroll_into_view_if_needed()
+    page.screenshot(path=str(destination), full_page=True)
+
+
 def expander(page, label, expanded=True):
     settled(page)
-    container = page.get_by_test_id("stExpander").filter(has=page.get_by_text(label, exact=True))
-    details = container.locator("details")
+    # The label's nearest details element is unambiguous even when the wizard
+    # contains nested cost/scoring expanders and other tabs hold similar labels.
+    details = page.get_by_text(label, exact=True).filter(visible=True).locator("xpath=ancestor::details[1]")
+    container = details.locator("..")
     if (details.get_attribute("open") is not None) != expanded:
         container.locator("summary").click()
     if expanded:
@@ -222,6 +231,21 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     csv_path = scratch / "questions.csv"
     source.to_csv(csv_path, index=False)
     download(page, "Download CSV template", evidence / "template.csv")
+    upload(page, "Questions CSV", csv_path)
+    enter(page, "Project name", "browser-real-model")
+    page.get_by_role("button", name="Continue to model connections", exact=True).click()
+    settled(page)
+    select(page, "Target provider", "Local / OpenAI-compatible")
+    enter(page, "Target API base URL", ENDPOINT)
+    enter(page, "Target model name", MODEL)
+    page.get_by_role("button", name="Back", exact=True).click()
+    settled(page)
+    expect(page.get_by_label("Project name", exact=True)).to_have_value("browser-real-model")
+    page.get_by_role("button", name="Continue to model connections", exact=True).click()
+    settled(page)
+    expect(page.get_by_label("Target model name", exact=True)).to_have_value(MODEL)
+    page.get_by_role("button", name="Continue to experiment settings", exact=True).click()
+    settled(page)
     expect(page.get_by_label("Variants per question per nonzero μ (N)", exact=True)).to_have_value("10")
     check(page, "radio", "Random μ grid")
     enter(page, "Number of random nonzero μ levels", "2")
@@ -237,7 +261,16 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     select(page, "Weight across μ levels", "Equal weight for every μ")
     select(page, "Answer matching", "Require the choice label")
     select(page, "Answer matching", "Accept an exact label or matching choice text")
-    create(page, csv_path, "browser-real-model")
+    page.get_by_role("button", name="Continue to review and create", exact=True).click()
+    settled(page)
+    expect(page.get_by_text("3 target responses per model.", exact=False)).to_be_visible()
+    expander(page, "Pre-create cost calculator")
+    page.get_by_role("button", name="Calculate estimate", exact=True).click()
+    expect(page.get_by_test_id("stMetric").filter(visible=True).filter(has=page.get_by_text("Estimated experiment cost", exact=True))).to_contain_text("Unavailable")
+    download(page, "Download cost estimate", evidence / "pre-create-estimate.json")
+    capture_top(page, evidence / "ui-setup-wizard.png")
+    page.get_by_role("button", name="Create project", exact=True).click()
+    expect(page.get_by_text("browser-real-model is selected.", exact=False)).to_be_visible()
     tab(page, "Settings · μ & models")
     expect(page.get_by_label("μ grid", exact=True)).to_have_value("0, 1")
     for label in ("Saved settings as JSON", "Generator connection", "Target connection"):
@@ -245,7 +278,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
         expander(page, label, True)
     page.get_by_role("button", name="Save experiment settings", exact=True).click()
     expect(page.get_by_text("Settings saved. The UI and CLI now use these values.", exact=True)).to_be_visible()
-    page.screenshot(path=str(evidence / "ui-settings.png"), full_page=True)
+    capture_top(page, evidence / "ui-settings.png")
 
     tab(page, "2 · Distortion & review")
     generate = page.get_by_role("button", name="Generate missing variants", exact=True)
@@ -300,7 +333,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     expect(page.get_by_text("Connection verified: the selected model returned a text response.", exact=True)).to_be_visible(timeout=120000)
     expander(page, "Pre-run cost calculator")
     page.get_by_role("button", name="Calculate estimate", exact=True).click()
-    expect(page.get_by_test_id("stMetric").filter(has=page.get_by_text("Estimated experiment cost", exact=True))).to_contain_text("Unavailable")
+    expect(page.get_by_test_id("stMetric").filter(visible=True).filter(has=page.get_by_text("Estimated experiment cost", exact=True))).to_contain_text("Unavailable")
     page.get_by_role("button", name="Refresh live prices", exact=True).click()
     expect(page.get_by_text("Pricing refresh requested.", exact=False)).to_be_visible()
     for role in ("target", "generator"):
@@ -312,7 +345,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     page.get_by_role("button", name="Calculate estimate", exact=True).click()
     estimate_file = download(page, "Download cost estimate", evidence / "cost-estimate.json")
     assert json.loads(estimate_file.read_text())["total_estimated_cost"] > 0
-    page.screenshot(path=str(evidence / "ui-cost-calculator.png"), full_page=True)
+    capture_top(page, evidence / "ui-cost-calculator.png")
     expander(page, "Pre-run cost calculator", False)
     run = page.get_by_role("button", name="Run benchmark", exact=True)
     expect(run).to_be_disabled()
@@ -321,8 +354,8 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     run.click()
     expect(page.get_by_text("Run saved. Open Results for the score, coverage, and failures.", exact=True)).to_be_visible(timeout=180000)
     tab(page, "4 · Results")
-    expect(page.get_by_test_id("stMetric").filter(has=page.get_by_text("Chameleon Score", exact=True))).to_be_visible()
-    page.screenshot(path=str(evidence / "ui-results.png"), full_page=True)
+    expect(page.get_by_test_id("stMetric").filter(visible=True).filter(has=page.get_by_text("Chameleon Score", exact=True))).to_be_visible()
+    capture_top(page, evidence / "ui-results.png")
     expect(expander(page, "Estimate saved before this run")).to_contain_text("token_assumptions")
     expect(expander(page, "Score details and provenance")).to_contain_text("score_version")
     expect(page.get_by_role("heading", name="Accuracy and score contribution at each μ", exact=True)).to_be_visible()
@@ -351,7 +384,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     download(page, "Download run evidence", evidence / "ui-evidence.zip")
     page.get_by_role("button", name="Refresh run history", exact=True).click()
     settled(page)
-    page.screenshot(path=str(evidence / "ui-run-history.png"), full_page=True)
+    capture_top(page, evidence / "ui-run-history.png")
     page.get_by_role("button", name="Load saved run connection", exact=True).click()
     settled(page)
     tab(page, "3 · Evaluate")
@@ -374,6 +407,7 @@ def test_image_upload_transform_preview_review_and_archive(workbench):
     from PIL import Image, ImageDraw
 
     page, evidence, scratch = workbench
+    check(page, "radio", "All settings")
     image = Image.new("RGB", (96, 64), "white")
     draw = ImageDraw.Draw(image)
     draw.rectangle((12, 12, 30, 45), fill="red")
@@ -485,8 +519,8 @@ def test_real_model_failure_history_and_resume_preserve_completed_requests(workb
         assert len(saved) == 1 and saved[0]["completed"] == saved[0]["failed"] == 1
         run_id = saved[0]["id"]
         tab(page, "Runs & activity")
-        expect(page.get_by_test_id("stMetric").filter(has=page.get_by_text("Saved provisional score lower bound", exact=True))).to_be_visible()
-        page.screenshot(path=str(evidence / "ui-paused-run.png"), full_page=True)
+        expect(page.get_by_test_id("stMetric").filter(visible=True).filter(has=page.get_by_text("Saved provisional score lower bound", exact=True))).to_be_visible()
+        capture_top(page, evidence / "ui-paused-run.png")
         download(page, "Download run evidence", evidence / "paused-evidence.zip")
         page.get_by_role("button", name="Load saved run connection", exact=True).click()
         settled(page)
@@ -514,9 +548,9 @@ def test_real_model_failure_history_and_resume_preserve_completed_requests(workb
             "injected_http_failures": 1, "total_http_attempts": len(requests), "run_id": run_id,
             "completed": complete["completed"], "failed": complete["failed"],
             "baseline_requested_once": True, "only_failed_rewrite_retried": True}, indent=2), encoding="utf-8")
-        page.screenshot(path=str(evidence / "ui-resumed-run.png"), full_page=True)
+        capture_top(page, evidence / "ui-resumed-run.png")
         tab(page, "4 · Results")
-        expect(page.get_by_test_id("stMetric").filter(has=page.get_by_text("Response coverage", exact=True))).to_contain_text("2 / 2")
+        expect(page.get_by_test_id("stMetric").filter(visible=True).filter(has=page.get_by_text("Response coverage", exact=True))).to_contain_text("2 / 2")
     finally:
         proxy.shutdown()
         proxy.server_close()

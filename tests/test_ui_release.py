@@ -208,7 +208,9 @@ def test_ui_api_failures_save_explainable_report_with_score_withheld(workspace, 
     generate(app)
     review(app)
     import chameleon.evaluation.direct
+    failed_requests = []
     def failed_answer(question, options):
+        failed_requests.append(question)
         raise ConnectionError("private-provider-diagnostic")
     monkeypatch.setattr(chameleon.evaluation.direct, "create_target_adapter", lambda **kwargs:
                         TargetAdapter({"adapter": "release-test", "provider": "openai", "generation_settings": "fixture"}, answer_fn=failed_answer))
@@ -219,7 +221,11 @@ def test_ui_api_failures_save_explainable_report_with_score_withheld(workspace, 
     report = kernel.latest_report(project)
     assert json.loads((report / "score.json").read_text(encoding="utf-8"))["chameleon_score"] is None
     results = pd.read_csv(report / "results.csv")
-    assert results.evaluation_status.eq("api_error").all()
+    assert results.evaluation_status.tolist() == ["api_error", "not_started"]
+    assert len(failed_requests) == 1
+    run = kernel.list_runs(project)[0]
+    assert run["failed"] == 1 and run["pending"] == 1 and run["completed"] == 0
+    assert run["can_resume"]
     assert "private-provider-diagnostic" not in (report / "results.csv").read_text(encoding="utf-8")
 
 
@@ -253,7 +259,7 @@ def test_ui_invalid_custom_grid_and_csv_do_not_create_project(workspace):
     app.text_input(key="new_mu_values").set_value("0,1").run(timeout=30)
     app.text_area(key="questions_csv").set_value("question_id,question\nq1,Missing choices\n").run(timeout=30)
     assert app.error
-    assert not any(item.key == "create_submit" for item in app.button)
+    assert app.button(key="create_submit").disabled
     assert [p.name for p in project.project_dir.parent.iterdir() if p.is_dir()] == ["release"]
 
 

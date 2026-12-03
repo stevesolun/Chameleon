@@ -39,6 +39,7 @@ def test_mu_labels_preserve_distinct_nearby_float_values():
 
 def test_new_ui_defaults_show_10100_request_plan_for_100_questions(tmp_path, monkeypatch):
     app = start_app(monkeypatch, tmp_path)
+    app.radio(key="setup_mode").set_value("All settings").run(timeout=30)
     assert app.number_input(key="new_variants").value == 10
     assert app.selectbox(key="new_scoring_aggregation").value == "trial_median"
     assert app.selectbox(key="new_scoring_weighting").value == "uniform"

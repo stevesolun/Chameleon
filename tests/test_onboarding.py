@@ -248,10 +248,12 @@ def test_distort_routes_selected_generation_provider_without_reusing_credentials
 
     calls = []
 
-    def fake_generate(self, project, model, api_key, provider, base_url, progress_callback):
+    def fake_generate(self, project, model, api_key, provider, base_url, progress_callback=None, event_callback=None):
         calls.append((model, api_key, provider, base_url))
-        progress_callback(3, 3)
-        return {"status": "complete"}
+        assert callable(event_callback)
+        event_callback({"event": "run_completed", "kind": "generation", "status": "complete",
+                        "run_id": "fixture-generation", "completed": 3, "total": 3, "failed": 0, "pending": 0})
+        return {"status": "complete", "run_id": "fixture-generation"}
 
     monkeypatch.setattr(BenchmarkKernel, "generate_variants", fake_generate)
     distort = ["distort", "-p", "Pilot", "--projects-dir", str(base), "--yes"]
@@ -263,6 +265,11 @@ def test_distort_routes_selected_generation_provider_without_reusing_credentials
         ("gemini-rewriter", "chosen-generator-secret", "gemini", None),
         ("local-rewriter", None, "openai-compatible", "http://localhost:11434/v1"),
     ]
-    assert "secret" not in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert output.count("3/3 generated") == 2
+    assert "secret" not in output
+    settings = BenchmarkKernel(base).get_settings(BenchmarkKernel(base).load_project("Pilot"))
+    assert settings["generator"] == {"provider": "openai-compatible", "model": "local-rewriter",
+                                     "base_url": "http://localhost:11434/v1", "api_key_env": None}
     assert "secret" not in (project / "config.yaml").read_text(encoding="utf-8")
     assert not (project / ".env").exists()

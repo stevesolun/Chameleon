@@ -66,18 +66,36 @@ def response_telemetry(response, *, source="provider_response", currency=None):
     reasoning = _number(_field(details, "reasoning_tokens"), integer=True)
     if reasoning is not None:
         usage["reasoning_tokens"] = reasoning
+    # Some LiteLLM versions manufacture Usage(0, 0, 0) when the provider
+    # omitted usage. Without raw provenance, these are indistinguishable from
+    # explicitly reported zero counts; conservatively leave them unavailable.
+    unverified_sdk_zero = source == "sdk_normalized_response" and bool(usage) and not any(usage.values())
+    if unverified_sdk_zero:
+        usage = {}
+    hidden = _field(response, "_hidden_params", {})
+    request_id = _identifier(_field(response, "_request_id", _field(response, "request_id")))
+    if request_id is None:
+        # LiteLLM retains upstream headers privately. Read only the named ID;
+        # neither headers nor any unrelated metadata enters public telemetry.
+        headers = _field(response, "_response_headers", _field(hidden, "headers", {}))
+        if isinstance(headers, Mapping):
+            for key in ("x-request-id", "request-id", "x-goog-request-id"):
+                request_id = _identifier(headers.get(key))
+                if request_id is not None:
+                    break
     result = {"usage": usage, "usage_source": source if usage else "unavailable",
-              "request_id": _identifier(_field(response, "_request_id", _field(response, "request_id"))),
+              "request_id": request_id,
               "response_id": _identifier(_field(response, "id")), "cost": None, "cost_estimate": None}
+    if unverified_sdk_zero:
+        result["usage_note"] = "SDK supplied only zero counters without upstream provenance; measured usage is unavailable."
     billed = _number(_field(raw, "cost"))
     if billed is not None:
         reported_currency = _field(raw, "cost_currency", _field(raw, "currency", currency))
         if not isinstance(reported_currency, str) or not re.fullmatch(r"[A-Z]{3}", reported_currency):
             reported_currency = None
         result["cost"] = {"amount": billed, "currency": reported_currency, "source": "provider"}
-    hidden = _field(response, "_hidden_params", {})
     calculated = _number(_field(hidden, "response_cost"))
-    if calculated is not None:
+    if calculated is not None and not (source == "sdk_normalized_response" and not usage and calculated == 0):
         result["cost_estimate"] = {"amount": calculated, "currency": "USD", "source": "litellm_calculated"}
     return result
 
