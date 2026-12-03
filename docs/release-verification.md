@@ -124,6 +124,12 @@ base64 chunk includes a byte count and SHA-256 digest. It does not export genera
 logs, user project paths or credentials. The [checked example](example-report.md)
 is a durable snapshot of real inference evidence.
 
+The [verification record](example-evidence.json) identifies the exact passing
+workflow, commit and SHA256 values for the repository report and screenshots.
+The [guided setup](images/setup-wizard.png) and [saved settings](images/dashboard-settings.png)
+captures come from that real Chromium journey; the README shows its results and
+the separate CLI fixture's captured terminal report.
+
 ## Optional hosted-provider smoke checks
 
 Hosted requests are disabled by default. Each selected route sends one small

@@ -4,7 +4,7 @@ Chameleon benchmarks whether a model keeps answering correctly when the presenta
 
 The same kernel powers the **browser dashboard, CLI and Python API**. Executable modules cover **text, images, audio, video, time series and sensor tables**. Model connections reuse OpenAI and LiteLLM clients or an existing local server. Chameleon does not download or run a local model for you.
 
-See a [real local-model report](docs/example-report.md), the [score calculation](docs/scoring.md), and [saved runs, resume and costs](docs/run-management.md). The release fixture uses an actual 0.49B Qwen model with a 676 MB download. Its [source and verification record](docs/example-evidence.json) distinguishes the successful CLI run from pending browser fixes. Three inspected model rewrites were retained and nine slots were explicitly repaired before review; this small fixture checks integration, not model rankings.
+See a [real local-model report](docs/example-report.md), the [score calculation](docs/scoring.md), and [saved runs, resume and costs](docs/run-management.md). The release fixture uses an actual 0.49B Qwen model with a 676 MB download. Its [source and verification record](docs/example-evidence.json) records the successful CLI run and four passing Chromium journeys. Three inspected model rewrites were retained and nine slots were explicitly repaired before review; this small fixture checks integration, not model rankings.
 
 ## Start the dashboard
 
@@ -47,6 +47,10 @@ Setup drafts and uploads survive browser and server restarts. The sidebar's opti
 | Scoring | Median trial accuracy, mean, or median outcomes per question; uniform or severity weighting; choice-aware or strict answer parsing. Every run records its settings. |
 
 In **Distortion & review**, generate variants or import prepared ones, compare each question and asset with its original, then record a named review decision. In **Evaluate**, check the model connection and run the reviewed benchmark. In **Results**, inspect the score, accuracy by μ, coverage and failure pairs, or download the report bundle.
+
+![Actual Chameleon dashboard showing the saved score, coverage, usage and cost](docs/images/dashboard-results.png)
+
+Actual browser fixture: **one question, μ = 0 and 1, N = 2, three responses**, observed score **0.0 / 100**. This fixture differs from the three-question CLI run below. Model mistakes are benchmark findings; complete, correctly recorded requests are the software check.
 
 ## Install the CLI
 
@@ -142,6 +146,10 @@ chameleon report -p first-run --json > report.json
 Evaluation prints its report in the terminal. `report` reopens the latest saved run; use `--run RUN_ID` for an earlier one. The terminal report includes the Chameleon Score, confidence interval, baseline accuracy, response/review coverage, per-μ results and paired failures. It reads the same output as the dashboard. JSON output contains `run_directory`, `summary` and `failures`.
 
 Each run under `Projects/first-run/results/direct/` also contains `REPORT.md`, `score.json`, `results.csv` and `failures.csv`. Incomplete evaluations withhold the headline score. An explicit `--allow-unreviewed` run is exploratory and reports its provisional status.
+
+![Actual captured Chameleon CLI report showing score calculations and failures](docs/images/cli-report.png)
+
+Actual CLI fixture: **three questions, μ = 0, 0.5 and 1, N = 2, fifteen responses**, observed score **66.67 / 100**. This screenshot renders the captured terminal transcript. Its larger, different dataset explains why its score differs from the browser fixture above; both interfaces use the same kernel and scoring rules.
 
 ### 5. Inspect saved runs, resume and estimate costs
 

@@ -146,7 +146,7 @@
   "status": "complete",
   "baseline_accuracy": 0.6666666666666666,
   "answer_retention_on_baseline_correct": 1.0,
-  "answer_agreement_with_baseline": 1.0,
+  "answer_agreement_with_baseline": 0.6666666666666666,
   "accuracy_by_miu": [
     {
       "miu": 0.0,
@@ -333,16 +333,16 @@
     "endpoint": "http://127.0.0.1:8080/v1",
     "routed_model": "chameleon-ci",
     "benchmark_module": "text",
-    "evaluated_at": "2026-12-03T10:17:37.535646+00:00"
+    "evaluated_at": "2026-12-03T10:58:26.575566+00:00"
   },
   "execution": {
-    "run_id": "20261203T101733223245Z-646edb13",
+    "run_id": "20261203T105822196317Z-d791620c",
     "status": "complete",
     "resumed": false,
     "resume_count": 0,
     "skipped_completed": 0,
-    "created_at": "2026-12-03T10:17:33.230981+00:00",
-    "updated_at": "2026-12-03T10:17:37.540569+00:00",
+    "created_at": "2026-12-03T10:58:22.203153+00:00",
+    "updated_at": "2026-12-03T10:58:26.581115+00:00",
     "fingerprint": "8c04ca462de2b41594329b40636297a6f0f6ff524d9f62371c974bcff2aab391",
     "input_fingerprint": "ae55a3af86867d2c9e149aed403a5b9acf0546c6cc3ead7b9fe820ffa5f7f755",
     "journal": "events.jsonl",
@@ -387,7 +387,7 @@
       "estimated_requests": 0,
       "unavailable_requests": 15
     },
-    "request_seconds": 3.70970397900021
+    "request_seconds": 3.6548389209999925
   },
   "usage": {
     "input_tokens": 861,
@@ -419,5 +419,5 @@
     "estimated_requests": 0,
     "unavailable_requests": 15
   },
-  "created_at": "2026-12-03T10:17:37.834481+00:00"
+  "created_at": "2026-12-03T10:58:26.924104+00:00"
 }

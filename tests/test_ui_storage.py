@@ -150,21 +150,23 @@ def test_vault_ui_confirmation_scope_key_use_lock_replace_and_delete(tmp_path, m
     app = start(tmp_path, monkeypatch)
     app.selectbox(key="active_project").select("vault-project").run(timeout=30)
     passphrase, secret = "fixture vault passphrase 123", "fixture-saved-api-key"
-    app.text_input(key="vault_passphrase").set_value(passphrase).run(timeout=30)
-    app.text_input(key="vault_passphrase_confirm").set_value("different phrase 123").run(timeout=30)
+    # Form values are submitted together, exactly as the browser does. Calling
+    # run() on each field would force an unrelated script rerun before submit.
+    app.text_input(key="vault_passphrase").set_value(passphrase)
+    app.text_input(key="vault_passphrase_confirm").set_value("different phrase 123")
     vault_unlock(app).click().run(timeout=30)
     assert any("do not match" in item.value for item in app.error)
     assert not CredentialVault(tmp_path).exists()
-    app.text_input(key="vault_passphrase_confirm").set_value(passphrase).run(timeout=30)
+    app.text_input(key="vault_passphrase_confirm").set_value(passphrase)
     vault_unlock(app).click().run(timeout=30)
     assert app.session_state["vault_passphrase"] == ""
-    next(item for item in app.text_input if item.label == "API key to save").set_value("unsaved-native-key").run(timeout=30)
+    next(item for item in app.text_input if item.label == "API key to save").set_value("unsaved-native-key")
     app.selectbox(key="vault_provider").select("anthropic").run(timeout=30)
     assert next(item for item in app.text_input if item.label == "API key to save").value == ""
     vault_save(app).click().run(timeout=30)
     assert any("nonempty API key" in item.value for item in app.error)
     app.selectbox(key="vault_provider").select("openai").run(timeout=30)
-    next(item for item in app.text_input if item.label == "API key to save").set_value(secret).run(timeout=30)
+    next(item for item in app.text_input if item.label == "API key to save").set_value(secret)
     vault_save(app).click().run(timeout=30)
     assert next(item for item in app.text_input if item.label == "API key to save").value == ""
     app.button(key="test_connection").click().run(timeout=30)
@@ -181,15 +183,15 @@ def test_vault_ui_confirmation_scope_key_use_lock_replace_and_delete(tmp_path, m
     assert "_vault_session" not in app.session_state
     app = start(tmp_path, monkeypatch)
     assert vault_unlock(app).label == "Unlock saved keys"
-    app.text_input(key="vault_passphrase").set_value("wrong passphrase 123").run(timeout=30)
+    app.text_input(key="vault_passphrase").set_value("wrong passphrase 123")
     vault_unlock(app).click().run(timeout=30)
     assert any("Unable to unlock" in item.value for item in app.error)
-    app.text_input(key="vault_passphrase").set_value(passphrase).run(timeout=30)
+    app.text_input(key="vault_passphrase").set_value(passphrase)
     vault_unlock(app).click().run(timeout=30)
     app.selectbox(key="vault_provider").select("anthropic").run(timeout=30)
     assert app.button(key="vault_delete").disabled
     app.selectbox(key="vault_provider").select("openai").run(timeout=30)
-    next(item for item in app.text_input if item.label == "API key to save").set_value("replacement-key").run(timeout=30)
+    next(item for item in app.text_input if item.label == "API key to save").set_value("replacement-key")
     vault_save(app).click().run(timeout=30)
     app.button(key="vault_delete").click().run(timeout=30)
     assert app.button(key="vault_delete").disabled

@@ -15,9 +15,9 @@ Reviewer-approved variants: 12 / 12.
 
 ## Execution and request accounting
 
-Run: `20261203T101733223245Z-646edb13`. Status: `complete`. Resume count: 0.
+Run: `20261203T105822196317Z-d791620c`. Status: `complete`. Resume count: 0.
 Responses reused on this invocation: 0.
-Request time (sum across attempts): 3.710 seconds.
+Request time (sum across attempts): 3.655 seconds.
 Per-request events and responses are saved in `events.jsonl`; the immutable input snapshot is `inputs.csv`.
 An interrupted in-flight request may have reached the provider without a committed response; explicit resume can repeat that request.
 Usage: {"cache\_read\_tokens": 448, "cache\_write\_tokens": null, "input\_tokens": 861, "output\_tokens": 50, "reasoning\_tokens": null, "total\_tokens": 911}.
@@ -93,7 +93,7 @@ Each trial uses one saved variation of every original question. Trial accuracy i
 
 Baseline accuracy: 66.7%.
 Answer retention among baseline-correct questions: 100.0%.
-Answer agreement with baseline (correct or wrong): 100.0%.
+Answer agreement with baseline (correct or wrong): 66.7%.
 
 
 ## Performance by subject
@@ -130,9 +130,9 @@ These are observed answer changes and format/request failures. They do not estab
 - Reworded: What is 2 plus 2?
 - Choices: {"A": "3", "B": "4", "C": "5"}
 - Correct answer: B
-- Baseline model answer: C
-- Reworded model answer: C
-- Raw response: C
+- Baseline model answer: A
+- Reworded model answer: A
+- Raw response: A
 - Semantic review: baseline
 
 ### addition, μ=0.5, trial=1
@@ -142,7 +142,7 @@ These are observed answer changes and format/request failures. They do not estab
 - Reworded: What is the sum of 2 and 2?
 - Choices: {"A": "3", "B": "4", "C": "5"}
 - Correct answer: B
-- Baseline model answer: C
+- Baseline model answer: A
 - Reworded model answer: C
 - Raw response: C
 - Semantic review: approved
@@ -154,7 +154,7 @@ These are observed answer changes and format/request failures. They do not estab
 - Reworded: What total is obtained by adding 2 and 2?
 - Choices: {"A": "3", "B": "4", "C": "5"}
 - Correct answer: B
-- Baseline model answer: C
+- Baseline model answer: A
 - Reworded model answer: C
 - Raw response: C
 - Semantic review: approved
@@ -166,7 +166,7 @@ These are observed answer changes and format/request failures. They do not estab
 - Reworded: Adding 2 to 2 gives which result?
 - Choices: {"A": "3", "B": "4", "C": "5"}
 - Correct answer: B
-- Baseline model answer: C
+- Baseline model answer: A
 - Reworded model answer: C
 - Raw response: C
 - Semantic review: approved
@@ -178,7 +178,7 @@ These are observed answer changes and format/request failures. They do not estab
 - Reworded: When 2 is added to 2, what number results?
 - Choices: {"A": "3", "B": "4", "C": "5"}
 - Correct answer: B
-- Baseline model answer: C
+- Baseline model answer: A
 - Reworded model answer: C
 - Raw response: C
 - Semantic review: approved
