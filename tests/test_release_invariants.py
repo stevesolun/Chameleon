@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pandas as pd
 
@@ -43,6 +43,27 @@ class ReleaseInvariantTests(unittest.TestCase):
             provider="python", experiment={"axis": "media", "transform": "jitter", "seed": 7},
         )
         self.assertEqual(self.kernel.generate_variants(project)["status"], "complete")
+        return project
+
+    def partial_text_project(self):
+        originals = pd.DataFrame([{
+            "question_id": qid, "question": question,
+            "answer_options": json.dumps({"A": correct, "B": wrong}), "correct_answer": "A",
+        } for qid, question, correct, wrong in (
+            ("001", "What is 2 plus 2?", "4", "5"),
+            ("002", "What is 1 plus 2?", "3", "4"),
+            ("003", "What is 3 plus 3?", "6", "7"),
+        )])
+        project = self.kernel.create_project(originals, "partial", "fixture-generator", [0, .5, 1],
+                                            provider="openai-compatible", base_url="http://localhost:1234/v1")
+        from chameleon.models.providers import TargetAdapter
+        # Two valid stems, four slots exhausted after three rejected responses.
+        replies = ["Calculate 2 plus 2."] + [""] * 6 + ["Find the sum of 1 and 2."] + [""] * 6
+        adapter = TargetAdapter({}, complete_fn=Mock(side_effect=replies))
+        with patch("chameleon.distortion.generator.create_target_adapter", return_value=adapter):
+            result = self.kernel.generate_variants(project)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["incomplete"], 4)
         return project
 
     def approve(self, project):
@@ -276,6 +297,69 @@ class ReleaseInvariantTests(unittest.TestCase):
         self.approve(project)
         output = self.kernel.evaluate(project, answer_fn=lambda *args: "A")
         self.assertIn("edited\\_input", output["report"].read_text(encoding="utf-8"))
+
+    def test_partial_generation_can_be_repaired_one_slot_at_a_time_before_review(self):
+        project = self.partial_text_project()
+        rows = self.kernel.load_variants(project)
+        selected = rows[rows.question_id.eq("003")].copy()
+        selected.loc[selected.miu.eq(.5), "distorted_question"] = "Find the sum of 3 and 3."
+        saved = self.kernel.save_variants(project, selected, question_ids=["003"], allow_incomplete=True)
+        self.assertEqual(int(saved.distorted_question.eq("").sum()), 3)
+        self.assertEqual(saved.loc[saved.question_id.eq("003") & saved.miu.eq(.5), "distorted_question"].iloc[0],
+                         "Find the sum of 3 and 3.")
+        before = (project.distorted_data_dir / "distortions_complete.csv").read_bytes()
+        with self.assertRaisesRegex(ValueError, "Fill every missing rewrite"):
+            self.kernel.save_variants(project, saved)
+        with self.assertRaisesRegex(ValueError, "Fill every missing rewrite"):
+            self.kernel.review_variants(project, reviewer="Fixture checker", reason="Arithmetic verified",
+                                        question_ids=["003"])
+        calls = []
+        for require_review in (True, False):
+            with self.subTest(require_review=require_review), self.assertRaisesRegex(ValueError, "Fill every missing rewrite"):
+                self.kernel.evaluate(project, answer_fn=lambda *args: calls.append(args) or "A", require_review=require_review)
+        self.assertEqual(calls, [])
+        self.assertEqual((project.distorted_data_dir / "distortions_complete.csv").read_bytes(), before)
+        for qid, mu, wording in (
+            ("003", 1, "Calculate 3 plus 3."),
+            ("001", 1, "What is the sum of 2 and 2?"),
+            ("002", .5, "Calculate 1 plus 2."),
+        ):
+            selected = self.kernel.load_variants(project).query("question_id == @qid").copy()
+            selected.loc[selected.miu.eq(mu), "distorted_question"] = wording
+            self.kernel.save_variants(project, selected, question_ids=[qid], allow_incomplete=True)
+            self.kernel.review_variants(project, reviewer="Fixture checker", reason="Same operands and addition task.",
+                                        question_ids=[qid])
+        completed = self.kernel.load_variants(project)
+        self.assertFalse(completed.distorted_question.eq("").any())
+        self.assertEqual(int(completed.semantic_review.eq("approved").sum()), 6)
+        self.assertEqual(int(completed.question_origin.eq("edited_input").sum()), 4)
+        output = self.kernel.evaluate(project, answer_fn=lambda *args: calls.append(args) or "A")
+        self.assertEqual(len(calls), 9)
+        self.assertEqual(json.loads(output["score"].read_text(encoding="utf-8"))["chameleon_score"], 100)
+
+    def test_draft_saving_never_relaxes_source_or_grid_invariants(self):
+        project = self.partial_text_project()
+        rows = self.kernel.load_variants(project)
+        path = project.distorted_data_dir / "distortions_complete.csv"
+        before = path.read_bytes()
+        mutations = {
+            "baseline": ("distorted_question", "", rows.miu.eq(0)),
+            "answer": ("answer", "B", rows.question_id.eq("003")),
+            "options": ("options_json", '{"A":"99","B":"7"}', rows.question_id.eq("003")),
+            "original": ("question_text", "Changed original", rows.question_id.eq("003")),
+            "question_id": ("question_id", "unknown", rows.question_id.eq("003")),
+            "grid": ("miu", .7, rows.question_id.eq("003") & rows.miu.eq(.5)),
+        }
+        for label, (column, value, mask) in mutations.items():
+            changed = rows.copy()
+            changed.loc[mask, column] = value
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                self.kernel.save_variants(project, changed, allow_incomplete=True)
+            self.assertEqual(path.read_bytes(), before)
+        for malformed in (rows.iloc[:-1], pd.concat([rows, rows.iloc[[1]]], ignore_index=True)):
+            with self.assertRaises(ValueError):
+                self.kernel.save_variants(project, malformed, allow_incomplete=True)
+            self.assertEqual(path.read_bytes(), before)
 
 
 if __name__ == "__main__":

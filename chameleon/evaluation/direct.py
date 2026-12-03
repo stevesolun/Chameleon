@@ -54,12 +54,17 @@ def _options(value, location: str) -> Dict[str, str]:
     return normalized
 
 
-def validate_benchmark_data(df: pd.DataFrame) -> pd.DataFrame:
+def validate_benchmark_data(df: pd.DataFrame, *, allow_incomplete: bool = False) -> pd.DataFrame:
     """Validate structural invariants, not semantic equivalence of paraphrases.
 
     Each question needs one unchanged μ=0 baseline and at least one nonzero
     level. All questions must cover the same levels. Repeated nonzero variants
     are allowed; scoring averages them before averaging questions.
+
+    ``allow_incomplete`` is for saving drafts only: missing nonzero stems or
+    transformed asset hashes are allowed, while IDs, original facts, baselines,
+    choices and grid shape stay validated. Modality modules must still validate
+    every present asset. Review, evaluation and reporting use the strict default.
     """
     if not isinstance(df, pd.DataFrame) or df.empty:
         raise ValueError("Provide a nonempty benchmark table.")
@@ -75,9 +80,12 @@ def validate_benchmark_data(df: pd.DataFrame) -> pd.DataFrame:
     result = df.copy().reset_index(drop=True)
     for column in ["question_id", "question_text", "distorted_question", "answer"]:
         result[column] = result[column].map(_text)
-        if result[column].eq("").any():
+        if result[column].eq("").any() and not (allow_incomplete and column == "distorted_question"):
             row = int(result.index[result[column].eq("")][0]) + 2
-            raise ValueError(f"Row {row}: {column} must not be blank.")
+            message = f"Row {row}: {column} must not be blank."
+            if column == "distorted_question":
+                message += " Fill every missing rewrite before reviewing or evaluating; wording edits can be saved one at a time."
+            raise ValueError(message)
     result["answer"] = result["answer"].str.upper()
     result["miu"] = pd.to_numeric(result["miu"], errors="coerce")
     if not (np.isfinite(result["miu"]) & result["miu"].between(0, 1)).all():
@@ -103,7 +111,10 @@ def validate_benchmark_data(df: pd.DataFrame) -> pd.DataFrame:
             if not (np.isfinite(result[column]) & result[column].between(0, 1)).all():
                 raise ValueError(f"Every {column} must be a finite number between 0 and 1.")
         for column in ("asset_sha256", "original_asset_sha256"):
-            if not result[column].map(lambda value: bool(re.fullmatch(r"[0-9a-f]{64}", str(value)))).all():
+            valid_hash = result[column].map(lambda value: bool(re.fullmatch(r"[0-9a-f]{64}", str(value))))
+            if allow_incomplete and column == "asset_sha256":
+                valid_hash |= result[column].eq("") & result["media_mu"].gt(0)
+            if not valid_hash.all():
                 raise ValueError(f"Every {column} must be a SHA-256 content hash.")
         for _, row in result.iterrows():
             qmu, mmu, mu = row.question_mu, row.media_mu, row.miu
@@ -136,7 +147,14 @@ def validate_benchmark_data(df: pd.DataFrame) -> pd.DataFrame:
         identity = ["miu", "distorted_question"] + (["asset_sha256"] if media else [])
         if media and group.original_asset_sha256.nunique(dropna=False) != 1:
             raise ValueError(f"Question {qid}: original asset changed between variants.")
-        if variants.duplicated(identity).any():
+        if allow_incomplete:
+            populated = variants.distorted_question.ne("")
+            if media:
+                populated &= variants.asset_sha256.ne("")
+            completed_variants = variants[populated]
+        else:
+            completed_variants = variants
+        if completed_variants.duplicated(identity).any():
             raise ValueError(f"Question {qid}: duplicate rewrites at one μ level would bias the score.")
     if "distortion_id" not in result:
         indexes = result.groupby(["question_id", "miu"], sort=False).cumcount()

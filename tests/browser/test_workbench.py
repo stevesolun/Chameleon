@@ -46,6 +46,7 @@ def workbench(tmp_path, request):
         sys.executable, "-m", "streamlit", "run", str(Path(chameleon.ui.__file__)),
         "--server.address", "127.0.0.1", "--server.port", str(port),
         "--server.headless", "true", "--browser.gatherUsageStats", "false",
+        "--global.e2eTest", "true",
         "--", "--projects-dir", str(tmp_path / "Projects"),
     ], stdout=log, stderr=subprocess.STDOUT)
     try:
@@ -70,10 +71,13 @@ def workbench(tmp_path, request):
             page.set_default_timeout(30000)
             page.goto(url)
             expect(page.get_by_role("heading", name="🦎 Chameleon", exact=True)).to_be_visible()
+            settled(page)
             try:
                 yield page, evidence, tmp_path
                 expect(page.get_by_test_id("stException")).to_have_count(0)
             finally:
+                (evidence / "page.html").write_text(page.content(), encoding="utf-8")
+                print("BROWSER_FINAL_VISIBLE_TEXT", page.locator("body").inner_text()[-10000:])
                 page.screenshot(path=str(evidence / "final-page.png"), full_page=True)
                 context.tracing.stop(path=str(evidence / "trace.zip"))
                 context.close()
@@ -88,7 +92,20 @@ def workbench(tmp_path, request):
         log.close()
 
 
+def settled(page):
+    """Wait for Streamlit's debounced widget update and finished script render.
+
+    Streamlit's own e2e runner uses these connection/script state attributes:
+    https://github.com/streamlit/streamlit/blob/develop/e2e_playwright/conftest.py
+    """
+    page.wait_for_timeout(250)
+    expect(page.get_by_test_id("stApp")).to_have_attribute("data-test-connection-state", "CONNECTED", timeout=30000)
+    expect(page.get_by_test_id("stApp")).to_have_attribute("data-test-script-state", "notRunning", timeout=240000)
+    expect(page.get_by_test_id("stSkeleton")).to_have_count(0)
+
+
 def tab(page, name):
+    settled(page)
     page.get_by_role("tab", name=name, exact=True).click()
 
 
@@ -98,30 +115,44 @@ def check(page, role, label):
     control = page.get_by_role(role, name=label, exact=isinstance(label, str))
     if not control.is_checked():
         page.get_by_text(label, exact=isinstance(label, str)).click()
+    settled(page)
     expect(control).to_be_checked()
 
 
 def select(page, label, option):
+    settled(page)
     container = page.get_by_test_id("stSelectbox").filter(has=page.get_by_text(label, exact=True))
     container.get_by_role("combobox").click()
-    page.get_by_role("option", name=option, exact=isinstance(option, str)).click()
+    try:
+        page.get_by_role("option", name=option, exact=isinstance(option, str)).click()
+    except Exception:
+        print("SELECT_DIAGNOSTIC", label, str(option), "options=", page.get_by_role("option").all_text_contents(),
+              "widget=", container.inner_text())
+        raise
+    settled(page)
 
 
 def enter(page, label, value):
+    settled(page)
     control = page.get_by_label(label, exact=True)
     control.fill(value)
     control.press("Tab")
+    settled(page)
     expect(control).to_have_value(value)
 
 
 def upload(page, label, path):
+    settled(page)
     page.get_by_test_id("stFileUploader").filter(has=page.get_by_text(label, exact=True)).locator("input[type=file]").set_input_files(str(path))
+    settled(page)
 
 
 def download(page, label, destination):
+    settled(page)
     with page.expect_download() as info:
         page.get_by_role("button", name=label, exact=True).click()
     info.value.save_as(str(destination))
+    settled(page)
     assert destination.is_file() and destination.stat().st_size > 0
     return destination
 
@@ -142,6 +173,7 @@ def review(page, reason, decision="Approve this variant"):
     action = page.get_by_role("button", name=decision, exact=True)
     expect(action).to_be_enabled()
     action.click()
+    settled(page)
     expect(page.get_by_test_id("stException")).to_have_count(0)
 
 

@@ -138,6 +138,38 @@ def test_ui_incomplete_generation_can_be_repaired_without_losing_baseline(worksp
     assert rows.iloc[1].semantic_review == "approved"
 
 
+def test_ui_repairs_multiple_missing_slots_one_at_a_time_then_runs(workspace, adapters, monkeypatch):
+    app, kernel, project = workspace
+    project = kernel.configure(project, levels=[0, .5, 1])
+    import chameleon.distortion.generator
+    monkeypatch.setattr(chameleon.distortion.generator, "create_target_adapter", lambda **kwargs:
+                        TargetAdapter({}, complete_fn=lambda messages: ""))
+    app.run(timeout=30)
+    app.checkbox(key="generation_consent_release_openai_None_test-model").check().run(timeout=30)
+    button(app, "Generate missing variants").click().run(timeout=30)
+    assert kernel.load_variants(project).distorted_question.eq("").sum() == 2
+    app.selectbox(key="variant_release_q1").select(1).run(timeout=30)
+    field(app, "text_area", "Question presented to the model").set_value(REWRITE).run(timeout=30)
+    button(app, "Save wording").click().run(timeout=30)
+    assert not app.exception
+    partial = kernel.load_variants(project)
+    assert partial.loc[partial.miu.eq(.5), "distorted_question"].item() == REWRITE
+    assert partial.loc[partial.miu.eq(1), "distorted_question"].item() == ""
+    assert button(app, "Run benchmark").disabled
+    app.selectbox(key="variant_release_q1").select(2).run(timeout=30)
+    field(app, "text_area", "Question presented to the model").set_value("Which number is the sum of 2 and 2?").run(timeout=30)
+    button(app, "Save wording").click().run(timeout=30)
+    review(app)
+    app.selectbox(key="variant_release_q1").select(1).run(timeout=30)
+    review(app)
+    app.checkbox(key="evaluation_consent_release_openai_None_test-model").check().run(timeout=30)
+    button(app, "Run benchmark").click().run(timeout=30)
+    assert not app.exception
+    assert len(adapters["evaluate"]) == 3
+    summary = json.loads((kernel.latest_report(project) / "score.json").read_text(encoding="utf-8"))
+    assert summary["coverage"]["completed"] == summary["coverage"]["expected"] == 3
+
+
 def test_ui_design_change_requires_archive_and_preserves_saved_results(workspace, adapters):
     app, kernel, project = workspace
     generate(app)
@@ -223,3 +255,36 @@ def test_ui_invalid_custom_grid_and_csv_do_not_create_project(workspace):
     assert app.error
     assert not any(item.key == "create_submit" for item in app.button)
     assert [p.name for p in project.project_dir.parent.iterdir() if p.is_dir()] == ["release"]
+
+
+def test_ui_missing_media_preview_keeps_repair_editor_visible_but_blocks_approval(tmp_path, monkeypatch):
+    pytest.importorskip("streamlit")
+    from PIL import Image
+    from streamlit.testing.v1 import AppTest
+    import chameleon.models.providers
+    import chameleon.ui
+
+    image = tmp_path / "original.png"
+    Image.new("RGB", (24, 24), "red").save(image)
+    source = QUESTIONS.assign(asset_path=str(image), invariants="Preserve the red image and unchanged arithmetic question.")
+    kernel = BenchmarkKernel(tmp_path / "Projects")
+    project = kernel.create_project(source, "media", "test-model", [0, 1], modality="image",
+                                    experiment={"axis": "question"})
+    monkeypatch.setattr(chameleon.models.providers, "create_target_adapter", lambda **kwargs:
+                        TargetAdapter({}, complete_fn=lambda messages: REWRITE))
+    kernel.generate_variants(project)
+    rows = kernel.load_variants(project)
+    rows.loc[rows.miu.gt(0), "asset_path"] = ""
+    # Simulate an older interrupted draft with no generated asset reference.
+    rows.to_csv(project.distorted_data_dir / "distortions_complete.csv", index=False)
+    monkeypatch.setattr(sys, "argv", ["ui.py", "--projects-dir", str(kernel.projects_dir)])
+    app = AppTest.from_file(str(Path(chameleon.ui.__file__))).run(timeout=30)
+    app.selectbox(key="active_project").select("media").run(timeout=30)
+    app.selectbox(key="variant_media_q1").select(1).run(timeout=30)
+    assert not app.exception
+    assert any("Presented asset unavailable" in item.value for item in app.warning)
+    assert not field(app, "text_area", "Question presented to the model").disabled
+    app.text_input(key="reviewer_media").set_value("Release fixture reviewer").run(timeout=30)
+    app.text_area(key="review_reason_media_q1").set_value("An unavailable asset cannot be approved.").run(timeout=30)
+    assert button(app, "Approve this variant").disabled
+    assert button(app, "Run benchmark").disabled

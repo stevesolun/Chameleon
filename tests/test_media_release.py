@@ -264,6 +264,144 @@ class MediaReleaseJourneys(unittest.TestCase):
                 self.kernel.evaluate(project, provider="anthropic", api_key="not-a-real-key")
         adapter.assert_not_called()
 
+    def pending_image(self, axis="joint"):
+        frame, _, rewrite, _ = self.fixture("image")
+        project = self.kernel.create_project(frame, "pending", "fixture", [0, .5, 1], modality="image",
+            provider="python", experiment={"axis": axis, "transform": "brightness"})
+        adapter = Mock()
+        adapter.__enter__ = Mock(return_value=adapter)
+        adapter.__exit__ = Mock(return_value=False)
+        adapter.complete.return_value = frame.question.iloc[0]  # Invalid unchanged rewrite.
+        with patch("chameleon.models.providers.create_target_adapter", return_value=adapter):
+            result = self.kernel.generate_variants(project, model="weak-generator", provider="openai")
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["incomplete"], 2)
+        self.assertEqual(adapter.complete.call_count, 6)
+        rows = self.kernel.load_variants(project)
+        self.assertTrue(rows.loc[rows.miu.gt(0), "distorted_question"].eq("").all())
+        self.assertTrue(rows.asset_path.ne("").all())
+        return project, rows, rewrite
+
+    def test_failed_joint_rewrites_keep_assets_and_allow_one_slot_repair(self):
+        project, rows, rewrite = self.pending_image()
+        hashes = rows.asset_sha256.tolist()
+        self.assertEqual(len(set(hashes)), 3)
+        target = Mock(return_value="A")
+        for index in rows.index[rows.miu.gt(0)]:
+            rows.at[index, "distorted_question"] = rewrite
+            rows = self.kernel.save_variants(project, rows, allow_incomplete=True)
+            if rows.distorted_question.eq("").any():
+                with self.assertRaisesRegex(ValueError, "blank"):
+                    self.kernel.review_variants(project, reviewer="Fixture test", reason="Width unchanged.")
+                with self.assertRaisesRegex(ValueError, "blank"):
+                    self.kernel.evaluate(project, answer_fn=target, require_review=False)
+                target.assert_not_called()
+        for row in rows[rows.miu.gt(0)].itertuples():
+            self.assertEqual(row.question_origin, "edited_input")
+            records = [record for record in json.loads(row.provenance_json) if record["name"] == "question_rewrite"]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["method"], "edited_input")
+            self.assertNotIn("model", records[0])
+        with patch("chameleon.models.providers.create_target_adapter") as no_generator:
+            self.assertEqual(self.kernel.generate_variants(project)["status"], "complete")
+        no_generator.assert_not_called()
+        self.assertEqual(self.kernel.load_variants(project).asset_sha256.tolist(), hashes)
+        self.kernel.review_variants(project, reviewer="Fixture test", reason="Decoded all images; widths and paraphrased task agree.")
+        output = self.kernel.evaluate(project, answer_fn=target)
+        self.assertEqual(target.call_count, 3)
+        self.assertEqual(json.loads(output["score"].read_text(encoding="utf-8"))["chameleon_score"], 100)
+
+    def test_old_missing_asset_draft_repairs_then_generates_only_the_asset(self):
+        project, rows, rewrite = self.pending_image()
+        missing = rows.index[rows.miu.eq(.5)][0]
+        rows.at[missing, "asset_path"] = ""
+        rows.at[missing, "asset_sha256"] = ""
+        rows.at[missing, "provenance_json"] = "[]"
+        for index in rows.index[rows.miu.gt(0)]:
+            rows.at[index, "distorted_question"] = rewrite
+            rows = self.kernel.save_variants(project, rows, allow_incomplete=True)
+        target = Mock(return_value="A")
+        with self.assertRaises(ValueError):
+            self.kernel.review_variants(project, reviewer="Fixture test", reason="Cannot review missing media.")
+        with self.assertRaises(ValueError):
+            self.kernel.evaluate(project, answer_fn=target, require_review=False)
+        target.assert_not_called()
+        with patch("chameleon.models.providers.create_target_adapter") as no_generator:
+            self.assertEqual(self.kernel.generate_variants(project)["status"], "complete")
+        no_generator.assert_not_called()
+        ready = self.kernel.load_variants(project)
+        self.assertTrue(ready.asset_path.ne("").all())
+        self.assertTrue(ready.loc[ready.miu.gt(0), "question_origin"].eq("edited_input").all())
+        self.kernel.review_variants(project, reviewer="Fixture test", reason="Decoded repaired image; dimensions and wording retained.")
+        self.kernel.evaluate(project, answer_fn=target)
+        self.assertEqual(target.call_count, 3)
+
+    def test_incomplete_media_saves_reject_tampered_existing_assets(self):
+        project, rows, rewrite = self.pending_image()
+        path = project.project_dir / rows.asset_path.iloc[1]
+        path.write_bytes(b"corrupted asset")
+        rows.loc[rows.miu.eq(.5), "distorted_question"] = rewrite
+        before = (project.distorted_data_dir / "distortions_complete.csv").read_bytes()
+        with self.assertRaisesRegex(ValueError, "Asset content changed"):
+            self.kernel.save_variants(project, rows, allow_incomplete=True)
+        self.assertEqual((project.distorted_data_dir / "distortions_complete.csv").read_bytes(), before)
+
+    def test_failed_asset_transform_does_not_discard_a_valid_rewrite(self):
+        from chameleon.modules.media import transform_asset as transform
+
+        frame, _, rewrite, _ = self.fixture("image")
+        project = self.kernel.create_project(frame, "transform_failure", "fixture", [0, 1], modality="image",
+            provider="python", experiment={"axis": "joint", "transform": "brightness"})
+        adapter = Mock()
+        adapter.__enter__ = Mock(return_value=adapter)
+        adapter.__exit__ = Mock(return_value=False)
+        adapter.complete.return_value = rewrite
+        with patch("chameleon.models.providers.create_target_adapter", return_value=adapter), \
+                patch("chameleon.modules.media.transform_asset", side_effect=ValueError("Fixture transform failure")):
+            self.assertEqual(self.kernel.generate_variants(project, model="fixture-generator", provider="openai")["status"], "incomplete")
+        self.assertEqual(adapter.complete.call_count, 1)
+        pending = self.kernel.load_variants(project)
+        self.assertEqual(pending.distorted_question.iloc[1], rewrite)
+        self.assertEqual(pending.asset_path.iloc[1], "")
+        with patch("chameleon.models.providers.create_target_adapter") as no_generator, \
+                patch("chameleon.modules.media.transform_asset", wraps=transform) as retry:
+            self.assertEqual(self.kernel.generate_variants(project)["status"], "complete")
+        no_generator.assert_not_called()
+        self.assertEqual(retry.call_count, 1)
+
+    def test_incomplete_media_saves_retain_baselines_keys_and_paired_paths(self):
+        project, rows, _ = self.pending_image()
+        for columns, index in ((["asset_path"], 1), (["asset_sha256"], 1),
+                               (["asset_path", "asset_sha256"], 0),
+                               (["original_asset_path"], 1), (["original_asset_sha256"], 1),
+                               (["question_text"], 1), (["answer"], 1)):
+            with self.subTest(columns=columns, index=index):
+                invalid = rows.copy()
+                invalid.loc[index, columns] = ""
+                with self.assertRaises(ValueError):
+                    self.kernel.save_variants(project, invalid, allow_incomplete=True)
+
+    def test_media_regeneration_replaces_edited_question_provenance(self):
+        project, rows, rewrite = self.pending_image(axis="question")
+        rows.loc[rows.miu.gt(0), "distorted_question"] = rewrite
+        rows = self.kernel.save_variants(project, rows, allow_incomplete=True)
+        rows.loc[rows.miu.eq(.5), "distorted_question"] = ""
+        self.kernel.save_variants(project, rows, allow_incomplete=True)
+        adapter = Mock()
+        adapter.__enter__ = Mock(return_value=adapter)
+        adapter.__exit__ = Mock(return_value=False)
+        adapter.complete.return_value = "What is the width of this image in pixel columns?"
+        with patch("chameleon.models.providers.create_target_adapter", return_value=adapter):
+            result = self.kernel.generate_variants(project, model="new-generator", provider="openai")
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(adapter.complete.call_count, 1)
+        regenerated = self.kernel.load_variants(project).query("miu == 0.5").iloc[0]
+        self.assertEqual(regenerated.question_origin, "generated")
+        records = [record for record in json.loads(regenerated.provenance_json) if record["name"] == "question_rewrite"]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["model"], "new-generator")
+        self.assertNotIn("method", records[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -64,10 +64,17 @@ class TextModule:
 
     def validate_variants(self, project, data, question_ids=None):
         """Bind generated/imported rows to the project originals and design grid."""
+        return self._validate_variants(project, data, question_ids)
+
+    def validate_draft_variants(self, project, data, question_ids=None):
+        """Allow unfinished rewrite slots while preserving all source anchors."""
+        return self._validate_variants(project, data, question_ids, allow_incomplete=True)
+
+    def _validate_variants(self, project, data, question_ids=None, *, allow_incomplete=False):
         from chameleon.core.datasets import load_original_files
         from chameleon.evaluation.direct import validate_benchmark_data
 
-        data = validate_benchmark_data(data)
+        data = validate_benchmark_data(data, allow_incomplete=allow_incomplete)
         originals = load_original_files(sorted(project.original_data_dir.glob("*.csv"))).set_index("question_id")
         if question_ids is not None:
             missing = set(question_ids) - set(originals.index)

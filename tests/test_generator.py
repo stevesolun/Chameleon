@@ -164,3 +164,19 @@ class TestDirectGenerator(unittest.TestCase):
         result = _rewrite(TargetAdapter({}, complete_fn=complete), ORIGINAL, 1.0, 1, set())
         self.assertEqual(result, (REWRITE, ""))
         self.assertNotIn("PRIVATE_PROVIDER_TEXT", str(complete.call_args_list))
+
+    def test_regenerated_cleared_draft_records_actual_generator_origin(self):
+        self.generate([REWRITE, SECOND_REWRITE])
+        draft = self.read_checkpoint()
+        draft.loc[1, "distorted_question"] = ""
+        draft.loc[1, "question_origin"] = "edited_input"
+        draft.loc[1, "generator_model"] = ""
+        draft.loc[1, "generator_provider"] = ""
+        draft.to_csv(self.checkpoint, index=False)
+        result, complete = self.generate([REWRITE])
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(complete.call_count, 1)
+        regenerated = self.read_checkpoint()
+        self.assertEqual(regenerated.loc[1, "question_origin"], "generated")
+        self.assertEqual(regenerated.loc[1, "generator_model"], "local-model")
+        self.assertEqual(regenerated.loc[1, "semantic_review"], "unreviewed")

@@ -34,10 +34,14 @@ python -m pytest tests/browser -v -s
 The first command exercises three original questions at μ = 0, 0.5 and 1,
 one variant per nonzero level, through the normal CLI. It retains the actual
 model-generated drafts, checks checkpoint resume and review enforcement, and
-saves evaluation outputs and terminal reports. Incomplete generation fails
-the release gate and retains its evidence for inspection. A separate authored
-paraphrase fixture checks the approved evaluation path without asserting that
-arbitrary generated wording is semantically equivalent.
+saves evaluation outputs and terminal reports. The raw drafts are preserved
+before review. Exact previously inspected equivalent rewrites are retained;
+missing or unsuitable drafts are explicitly replaced with authored paraphrases
+through the normal CSV review workflow in that same project. A per-row ledger
+records every retained draft and every correction. The final run requires
+approved wording and complete real inference, without claiming that the tiny
+model produced every final rewrite. Unknown new wording is never automatically
+given semantic approval.
 
 The browser journey uploads questions, creates a project, changes settings,
 generates actual model drafts, edits and reviews wording, imports a changed

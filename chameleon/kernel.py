@@ -166,12 +166,24 @@ class BenchmarkKernel:
             raise FileNotFoundError("Generate or import variants before review or evaluation.")
         return pd.read_csv(path, keep_default_na=False, dtype={"question_id": str, "distortion_id": str})
 
-    def save_variants(self, project, data, question_ids=None):
-        """Save edits without trusting approval labels imported from another file."""
+    def save_variants(self, project, data, question_ids=None, *, allow_incomplete=False):
+        """Save edits without trusting imported approvals.
+
+        Opt into incomplete drafts to repair missing wording one slot at a
+        time. This never changes the stricter review/evaluation validation.
+        """
         import json
         import pandas as pd
         from chameleon.core.experiment import REVIEW_FIELDS, variant_fingerprint, validate_review_bindings, write_variants_atomic
-        candidate = self.validate_variants(project, data, question_ids)
+        if not isinstance(allow_incomplete, bool):
+            raise ValueError("allow_incomplete must be a boolean.")
+        if allow_incomplete:
+            validate_draft = getattr(self._module(project.config.modality), "validate_draft_variants", None)
+            if validate_draft is None:
+                raise ValueError("This module does not support saving incomplete drafts.")
+            candidate = validate_draft(project, data, question_ids)
+        else:
+            candidate = self.validate_variants(project, data, question_ids)
         path = project.distorted_data_dir / "distortions_complete.csv"
         old = self.load_variants(project) if path.is_file() else pd.DataFrame()
         decisions = {}

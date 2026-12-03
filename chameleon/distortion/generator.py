@@ -205,7 +205,7 @@ def generate_project_variants(project, model, provider, api_key=None, base_url=N
     if total:
         provider = normalize_provider(provider, base_url)
         with create_target_adapter(model=model, provider=provider, api_key=api_key, base_url=base_url) as adapter:
-            for column in ["generator_provider", "generator_model", "generation_error"]:
+            for column in ["generator_provider", "generator_model", "generation_error", "question_origin"]:
                 if column not in data:
                     data[column] = ""
             version = _write_checkpoint(path, data, version)
@@ -226,6 +226,7 @@ def generate_project_variants(project, model, provider, api_key=None, base_url=N
                             data.at[index, "semantic_review"] = "unreviewed"
                             data.at[index, "generator_provider"] = provider
                             data.at[index, "generator_model"] = model.strip()
+                            data.at[index, "question_origin"] = "generated"
                         else:
                             errors[reason] += 1
                         done += 1

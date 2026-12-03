@@ -169,36 +169,64 @@ class MediaModule:
         return data
 
     def validate_variants(self, project, data, question_ids=None):
+        return self._validate_variants(project, data, question_ids)
+
+    def validate_draft_variants(self, project, data, question_ids=None):
+        """Permit missing generated components while retaining every fixed anchor.
+
+        This is solely for incremental editing. Reviews and evaluation continue
+        to require complete wording, assets and their provenance.
+        """
+        return self._validate_variants(project, data, question_ids, allow_incomplete=True)
+
+    def _validate_variants(self, project, data, question_ids=None, *, allow_incomplete=False):
         from chameleon.evaluation.direct import validate_benchmark_data
         data = data.copy()
         for column in ("miu", "question_mu", "media_mu"):
             if column in data:
                 data[column] = pd.to_numeric(data[column], errors="coerce")
         data = self._validate_anchors(project, data, question_ids)
-        data = validate_benchmark_data(data)
+        data = validate_benchmark_data(data, allow_incomplete=allow_incomplete)
         settings = self._settings(project)
         metadata_cache = {}
-        for _, row in data.iterrows():
-            asset = project_asset(project, row.asset_path, row.asset_sha256)
-            if row.media_mu:
+        for index, row in data.iterrows():
+            asset_missing = not str(row.asset_path).strip()
+            hash_missing = not str(row.asset_sha256).strip()
+            if asset_missing != hash_missing:
+                raise ValueError("A presented asset path and SHA-256 must be supplied together.")
+            if asset_missing and (not allow_incomplete or not row.media_mu):
+                raise ValueError("Generate every missing media asset before reviewing or evaluating.")
+            asset = None if asset_missing else project_asset(project, row.asset_path, row.asset_sha256)
+            if row.media_mu and not asset_missing:
                 if row.asset_sha256 == row.original_asset_sha256:
                     raise ValueError("Nonzero media μ must change the actual asset.")
-            elif row.asset_sha256 != row.original_asset_sha256:
+            elif not row.media_mu and row.asset_sha256 != row.original_asset_sha256:
                 raise ValueError("Media μ=0 must retain the original asset bytes.")
             try:
                 provenance = json.loads(row.provenance_json)
             except (ValueError, TypeError) as exc:
                 raise ValueError("provenance_json must be a JSON list of transform records.") from exc
-            if not isinstance(provenance, list) or (row.miu and not provenance):
-                raise ValueError("Every transformed variant needs provenance records.")
-            if row.media_mu:
+            if not isinstance(provenance, list):
+                raise ValueError("provenance_json must be a JSON list of transform records.")
+            if row.media_mu and not asset_missing:
                 matches = [record for record in provenance if isinstance(record, dict) and record.get("name") == settings["transform"]]
                 if not matches or any(record.get("parameters") != settings["parameters"] or record.get("mu") != row.media_mu or record.get("experiment_seed") != settings["seed"] for record in matches):
                     raise ValueError("Saved media provenance does not match its transform settings and μ.")
-            if row.question_mu and not any(isinstance(record, dict) and record.get("name") == "question_rewrite" and record.get("mu") == row.question_mu for record in provenance):
-                raise ValueError("Question rewrites need generator provenance at the correct μ.")
+            if row.question_mu and row.distorted_question and not any(isinstance(record, dict) and record.get("name") == "question_rewrite" and record.get("mu") == row.question_mu for record in provenance):
+                if not allow_incomplete:
+                    raise ValueError("Question rewrites need generator provenance at the correct μ.")
+                # A caller repairing a previously empty slot supplied this text.
+                # Do not attribute it to the model that failed to generate it.
+                provenance = [record for record in provenance
+                              if not isinstance(record, dict) or record.get("name") != "question_rewrite"]
+                provenance.append({"name": "question_rewrite", "version": "chameleon-question-edit-v1",
+                                   "mu": float(row.question_mu), "method": "edited_input"})
+                data.at[index, "provenance_json"] = json.dumps(provenance, sort_keys=True)
+                data.at[index, "question_origin"] = "edited_input"
             if not row.question_mu and row.distorted_question != row.question_text:
                 raise ValueError("Question μ=0 must retain the original wording.")
+            if asset_missing:
+                continue
             # Decode metadata to reject substituted formats, truncated samples, or unreadable files.
             if row.asset_sha256 not in metadata_cache:
                 metadata_cache[row.asset_sha256] = validate_asset(asset, self.module_id, settings["parameters"])
@@ -258,14 +286,12 @@ class MediaModule:
                     for slot, index in enumerate(level_rows.index):
                         record = data.loc[index]
                         provenance = json.loads(record.provenance_json)
+                        row_errors = []
                         try:
-                            if record.question_mu and not record.distorted_question.strip():
-                                rewritten, reason = _rewrite(adapter, record.question_text, level, slot + 1, used_words)
-                                if not rewritten:
-                                    raise ValueError("Question rewrite failed validation: " + reason)
-                                data.at[index, "distorted_question"] = rewritten
-                                used_words.add(rewritten.casefold())
-                                provenance.append({"name": "question_rewrite", "version": "chameleon-question-v1", "mu": float(level), "provider": provider, "model": model})
+                            # Local transformations must not depend on whether a
+                            # small generator can produce a valid paraphrase.
+                            # Keep a successful asset available for inspection
+                            # and wording repair even when rewriting fails.
                             if record.media_mu and not record.asset_path:
                                 source = project_asset(project, record.original_asset_path, record.original_asset_sha256)
                                 seed_text = f"{settings['seed']}:{qid}:{slot}"
@@ -289,13 +315,28 @@ class MediaModule:
                                 provenance.append(detail)
                             if data.at[index, "asset_sha256"]:
                                 used_media.add(data.at[index, "asset_sha256"])
-                            data.at[index, "provenance_json"] = json.dumps(provenance, sort_keys=True)
-                            data.at[index, "generation_error"] = ""
                         except (ValueError, OSError, ImportError, subprocess.SubprocessError) as exc:
-                            data.at[index, "generation_error"] = str(exc)[:300]
+                            row_errors.append(str(exc))
                             errors[type(exc).__name__] = errors.get(type(exc).__name__, 0) + 1
-                        finally:
-                            data.at[index, "provenance_json"] = json.dumps(provenance, sort_keys=True)
+                        try:
+                            if record.question_mu and not record.distorted_question.strip():
+                                rewritten, reason = _rewrite(adapter, record.question_text, level, slot + 1, used_words)
+                                if not rewritten:
+                                    raise ValueError("Question rewrite failed validation: " + reason)
+                                data.at[index, "distorted_question"] = rewritten
+                                data.at[index, "question_origin"] = "generated"
+                                used_words.add(rewritten.casefold())
+                                # A draft may previously have had edited wording
+                                # cleared for regeneration. Attribute this new
+                                # stem only to the generator that produced it.
+                                provenance = [item for item in provenance
+                                              if not isinstance(item, dict) or item.get("name") != "question_rewrite"]
+                                provenance.append({"name": "question_rewrite", "version": "chameleon-question-v1", "mu": float(level), "provider": provider, "model": model})
+                        except (ValueError, OSError, ImportError, subprocess.SubprocessError) as exc:
+                            row_errors.append(str(exc))
+                            errors[type(exc).__name__] = errors.get(type(exc).__name__, 0) + 1
+                        data.at[index, "generation_error"] = "; ".join(row_errors)[:300]
+                        data.at[index, "provenance_json"] = json.dumps(provenance, sort_keys=True)
                         done += 1
                         if progress_callback is not None:
                             progress_callback(done, total)

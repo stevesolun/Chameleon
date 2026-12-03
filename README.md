@@ -219,6 +219,14 @@ The OpenAI Batch path is for text projects. Select `--evaluation-mode batch` dur
 
 The optional `chameleon demo` command is an explicitly synthetic offline fixture for installation checks. It is separate from the real benchmark workflow.
 
+## Verify a release
+
+Run `python -m pytest tests` for the regression suite. The separate
+[real model release journey](docs/release-verification.md) downloads a pinned
+Qwen model under 1 GB, uses actual local inference, exercises the CLI and
+Chromium dashboard, and saves reports, generated questions and browser traces.
+It also documents the tested actions and the limits of that evidence.
+
 ## Architecture, research and license
 
 See [kernel and module architecture](docs/architecture.md), [modality details](docs/modalities.md) and [contributing](CONTRIBUTING.md).

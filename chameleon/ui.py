@@ -452,12 +452,21 @@ def main():
                         format_func=lambda i: f"μ={float(data.loc[i, 'miu']):g} · {data.loc[i, 'distortion_id']}",
                         key=f"variant_{selection}_{selected_q}")
                     row = data.loc[row_index]
+                    assets_ready = True
                     if settings["modality"] != "text":
                         left, right = st.columns(2)
                         with left:
-                            _preview_asset(st, project, row.get("original_asset_path", row.asset_path), settings["modality"], "Original asset")
+                            try:
+                                _preview_asset(st, project, row.get("original_asset_path", row.asset_path), settings["modality"], "Original asset")
+                            except (ValueError, OSError) as exc:
+                                assets_ready = False
+                                st.warning(f"Original asset unavailable: {exc} Generate missing variants to repair the draft.")
                         with right:
-                            _preview_asset(st, project, row.asset_path, settings["modality"], "Presented asset")
+                            try:
+                                _preview_asset(st, project, row.asset_path, settings["modality"], "Presented asset")
+                            except (ValueError, OSError) as exc:
+                                assets_ready = False
+                                st.warning(f"Presented asset unavailable: {exc} Generate missing variants to repair the draft.")
                         with st.expander("Transform and asset provenance"):
                             st.json({column: str(row.get(column, "")) for column in ("asset_path", "asset_sha256", "original_asset_sha256", "question_mu", "media_mu", "axis", "transform", "provenance_json")})
                     baseline = float(row.miu) == 0
@@ -468,7 +477,8 @@ def main():
                     if st.button("Save wording", disabled=wording_locked or not changed):
                         candidate = question_rows.copy()
                         candidate.loc[row_index, "distorted_question"] = edited_wording
-                        kernel.save_variants(project, candidate, question_ids=[selected_q])
+                        kernel.save_variants(project, candidate, question_ids=[selected_q],
+                                             allow_incomplete=True)
                         st.rerun()
                     if changed:
                         st.info("Save edited wording before approving it. Changing a reviewed variant resets its review.")
@@ -476,7 +486,7 @@ def main():
                     reason = st.text_area("Review reason", key=f"review_reason_{selection}_{selected_q}",
                         help="Explain why the question and asset still support the same answer, or why this variant must be rejected.")
                     approve_column, reject_column = st.columns(2)
-                    decision_ready = not baseline and not changed and bool(reviewer.strip()) and bool(reason.strip())
+                    decision_ready = assets_ready and not baseline and not changed and bool(reviewer.strip()) and bool(reason.strip())
                     with approve_column:
                         approve = st.button("Approve this variant", type="primary", disabled=not decision_ready)
                     with reject_column:
