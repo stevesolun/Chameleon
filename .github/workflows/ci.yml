@@ -162,6 +162,11 @@ jobs:
           docker compose cp tests/test_media_modules.py chameleon:/tmp/test_media_modules.py
           docker compose cp tests/test_media_release.py chameleon:/tmp/test_media_release.py
           docker compose exec -T chameleon python -m unittest discover -s /tmp -p 'test_media*.py' -v
+      - name: Verify real SDK media serialization including full video without network calls
+        run: |
+          docker compose exec -T chameleon python -c "import importlib.util, shutil; assert importlib.util.find_spec('openai') is not None; assert importlib.util.find_spec('litellm') is not None; assert shutil.which('ffmpeg'); assert shutil.which('ffprobe')"
+          docker compose cp tests/test_multimodal_http.py chameleon:/tmp/test_multimodal_http.py
+          docker compose exec -T chameleon python -m unittest discover -s /tmp -p 'test_multimodal_http.py' -v
       - name: Collect dashboard logs
         if: always()
         run: docker compose logs chameleon

@@ -64,11 +64,21 @@ Local endpoint costs are verified as unknown when no price was supplied. A
 separate explicit-zero manual-rate estimate is labeled as an assumption rather
 than a provider bill. The test does not call a paid cloud provider.
 
-The browser journey uploads questions, creates a project, changes settings,
+The first browser journey uploads questions and completes the four-step guided
+setup, including Back navigation, model connection selection, experiment settings
+and a pre-create cost estimate. It creates the project, changes saved settings,
 generates actual model drafts, edits and reviews wording, imports a changed
 review file, checks the connection, evaluates and downloads the report ZIP.
+It also exercises the live-price refresh control, explicit manual-rate estimates,
+run history and persisted event downloads.
+Separate target/generator configuration and persistence are covered by the
+Streamlit AppTest suite; the Chromium journey uses the same model for both.
 An image journey uploads a ZIP, transforms the image, checks paired previews,
 reviews the result and archives drafts when the experiment changes.
+A third browser journey places a local forwarding proxy in front of the real
+model. It deliberately returns HTTP 503 for the second evaluation request, checks
+that the incomplete score is withheld, loads the saved run connection and resumes.
+The first completed response stays unchanged; only the unresolved request is retried.
 
 ## Coverage and evidence
 
@@ -78,7 +88,7 @@ reviews the result and archives drafts when the experiment changes.
 | Review integrity | Baseline, choices and answer keys stay fixed; edited content loses approval; rejected/unreviewed variants are blocked by default |
 | Experiment design | Mandatory baseline; default 10 nonzero μ levels × N=10; explicit/range/seeded-random grids; more than 1,000 levels and N above 100; persistent trial slots reused across models |
 | Scoring | Independent trial-median arithmetic, per-μ means/medians/counts/contributions, selected aggregation and weights, cluster-bootstrap confidence intervals, format compliance, coverage, fingerprints and retained earlier reports |
-| Dashboard | Streamlit widget journeys plus actual Chromium uploads, clicks, downloads and local-model HTTP requests |
+| Dashboard | Four-step guided setup and advanced controls; actual Chromium uploads, clicks, costs, history, downloads and local-model HTTP requests; forced HTTP 503 and resume |
 | Media | Every implemented transform and each question/media/joint axis using actual image, PCM WAV, FFmpeg video and numeric CSV assets |
 | Provider adapters | SDK serialization, routing, credential isolation, unsupported transport rejection; real local OpenAI-compatible inference |
 | Execution history | Real interruption after two committed responses, process restart, row-level resume without repeating saved successes, event history and usage reconciliation |

@@ -98,7 +98,8 @@ def test_browser_create_real_project_selects_it_and_reuses_provider(tmp_path, mo
     csv_text = 'question_id,question,answer_options,correct_answer\nq1,What is 2 plus 2?,"{""A"":""3"",""B"":""4""}",B\n'
     app.text_area(key="questions_csv").set_value(csv_text).run(timeout=30)
     app.text_input(key="new_project_name").set_value("real-benchmark")
-    app.text_input(key="create_model_openai").set_value("my-target-model")
+    app.text_input(key="create_model_openai").set_value("my-target-model").run(timeout=30)
+    assert not app.button(key="create_submit").disabled
     app.button(key="create_submit").click().run(timeout=30)
     assert not app.exception
     assert app.selectbox(key="active_project").value == "real-benchmark"

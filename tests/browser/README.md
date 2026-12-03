@@ -21,6 +21,8 @@ and inference server separately. Retain the artifact directory even on failure.
 | Journey or action | Check |
 | --- | --- |
 | Download template, upload question CSV | Actual browser download and file upload |
+| Four-step guided setup and Back | Data, model connection, experiment, review/create; choices persist across navigation; generator uses the same model |
+| Pre-create cost calculator | Planned request count, unknown local price, downloaded quote before project creation |
 | Choose custom μ grid, N=2 and scoring settings | Browser controls, sample-count plan and saved settings |
 | Select local endpoint and exact model ID | Browser creation and HTTP requests |
 | Generate variants | Actual model call; original draft CSV retained |
@@ -29,7 +31,11 @@ and inference server separately. Retain the artifact directory even on failure.
 | Download and import variants | Actual file controls; changed import loses old approval |
 | Test connection | Actual local-model request |
 | Evaluation consent and run | Disabled gate followed by actual model evaluation |
+| Cost calculator | Live catalog refresh control, manual rates, estimated tokens and downloaded quote |
 | Results and complete-run download | Coverage, model ID, per-μ trial medians and score contributions, CSV and ZIP contents |
+| Run history and event downloads | Saved generation/evaluation records, persisted activity and exported evidence |
+| Forced HTTP 503 during real evaluation | Local forwarding proxy fails the second request; saved first response survives and incomplete score is withheld |
+| Load saved connection and resume | Correct destination restored, explicit consent, only the unresolved request repeated |
 | Upload image manifest plus ZIP assets | Actual browser upload and project creation |
 | Select asset-only brightness transform | Real Pillow transform; distinct content hashes |
 | Inspect paired image previews | Both original and transformed image widgets present |
@@ -37,6 +43,7 @@ and inference server separately. Retain the artifact directory even on failure.
 | Change μ with existing variants | Refusal before archive consent, successful archive after |
 | Invalid input, connection and generation recovery | `tests/test_ui_release.py` AppTest journeys |
 | All six modality settings | AppTest axis, parameter and transform controls |
+| Separate target and generator | AppTest configuration and persistence; the Chromium fixture uses one model for both |
 | Explicit/range/random μ and configurable repetitions | AppTest defaults, uncapped counts, reproducible grid and configuration persistence |
 | Credential destination switching | Existing `tests/test_ui.py` AppTest journeys |
 
@@ -51,7 +58,8 @@ A high score is **not** a release-test assertion. Model mistakes and malformed
 answers are valid benchmark findings. Missing requests, incorrect provenance,
 broken controls or report inconsistencies fail the release gate.
 
-Evidence includes a Playwright trace, full-page screenshot, Streamlit log,
+Evidence includes a Playwright trace, named screenshots of setup, settings, costs,
+history, results and recovery, a screenshot of the real CLI report, a Streamlit log,
 original generated CSV, reviewed/imported CSVs, report ZIP and score JSON.
 This verifies Chromium on the release runner. It does not claim Safari/mobile
 coverage, real hosted-provider credentials, or real multimodal model inference.

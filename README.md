@@ -28,7 +28,7 @@ Use `--mode python` for native Python, `--port 8502` for another port, or `--che
 
 ## Where the settings are
 
-**Create a project:** choose the modality, add your questions and any media files, select the target connection, and set the experiment's μ grid, variants per level, axis, transform, parameters and seed.
+**Create a project:** Guided setup walks through four steps: data and modality, model connections, experiment settings, then review and create. Configure the generator separately from the target when needed. Set μ, variants per level, transforms and scoring, inspect the request count and pre-create cost estimate, then create the project. Back preserves your choices. Choose **All settings** to see the advanced controls together; unsupported target/modality combinations are blocked before creation.
 
 **Settings · μ & models:** inspect the saved configuration and edit it after creation. The same values are available through `chameleon settings`. Changes that invalidate existing variants require an explicit reset so old approvals cannot silently apply to a different experiment. Completed run reports retain their own evidence.
 
@@ -190,6 +190,7 @@ The generator and target can use the same or different models. Text connectivity
 | Google Gemini | `gemini` | `GEMINI_API_KEY` |
 | xAI Grok | `xai` or `grok` | `XAI_API_KEY` |
 | OpenRouter | `openrouter` | `OPENROUTER_API_KEY` |
+| Mistral | `mistral` | `MISTRAL_API_KEY` |
 | Existing compatible server | `openai-compatible` | Explicit `--api-key-env NAME` if needed |
 
 The Docker image includes the provider adapters. An existing Python installation can add them with `python -m pip install -e '.[providers]'`. Use provider model IDs exactly, including publisher prefixes when required by OpenRouter.

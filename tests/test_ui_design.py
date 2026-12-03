@@ -48,7 +48,8 @@ def test_new_ui_defaults_show_10100_request_plan_for_100_questions(tmp_path, mon
     app.text_area(key="questions_csv").set_value(originals(100).to_csv(index=False)).run(timeout=30)
     assert any("100 × (1 + 10 × 10) = 10,100" in item.value for item in app.caption)
     app.text_input(key="new_project_name").set_value("defaults")
-    app.text_input(key="create_model_openai").set_value("target-model")
+    app.text_input(key="create_model_openai").set_value("target-model").run(timeout=30)
+    assert not app.button(key="create_submit").disabled
     app.button(key="create_submit").click().run(timeout=30)
     assert not app.exception
     kernel = BenchmarkKernel(tmp_path)
