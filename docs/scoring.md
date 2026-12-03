@@ -1,6 +1,6 @@
 # Experiment size and score calculation
 
-A project fixes its original questions, answer choices, correct answers, μ grid,
+A project fixes its original questions, question types, any answer choices, correct answers, μ grid,
 variants and review decisions. Evaluate different target models against that same
 saved experiment. Each evaluation writes its own report; changing the target does
 not regenerate the questions or redraw random μ values.
@@ -120,10 +120,32 @@ exact choice text. Conflicting label/text pairs, multiple answers and ambiguous
 explanations are rejected. Parsing does not receive the answer key and does not
 use another model to guess what a response meant.
 
-The report retains the raw response, extracted choice, correctness, parsing
+For multiple-choice questions, the report retains the raw response, extracted choice, correctness, parsing
 status and whether the response followed the requested label-only format.
 `strict` preserves the original label-only answer contract. Changing parsing
 policy changes the experiment's scoring metadata; it does not rewrite old runs.
+
+## Reference-answer matching
+
+A `reference_answer` question has no answer choices and stores one literal
+`correct_answer`. The target receives a request for a concise direct answer; it
+does not receive the reference. Matching happens after inference using Unicode
+NFC normalization, case folding and collapsed whitespace. No judge model is used.
+
+For example, `  PARIS  ` matches `Paris`. Punctuation, mathematical notation and
+units remain significant: `Paris.` does not match `Paris`, `4.0` does not match
+`4`, and `2 m` does not match `200 cm`. Synonyms and explanations are not graded
+for semantic equivalence. Use this question type when this matching rule fits
+the task and its reference answer.
+
+A nonempty unmatched response is a completed incorrect answer. An empty response
+is invalid. Reference rows do not enter the multiple-choice label-format
+compliance denominator. Both question types produce binary correctness values
+for the same trial-median or mean calculation; mixed projects retain each row's
+type. Reports and fingerprints record the question type and answer parser
+version, so changing the answer contract cannot silently reuse earlier results.
+
+## Incomplete results and uncertainty
 
 A missing or failed target request withholds the headline score. Rejected
 variants also withhold it. Unreviewed evaluation requires an explicit opt-out and

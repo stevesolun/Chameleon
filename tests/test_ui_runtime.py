@@ -11,6 +11,17 @@ from chameleon.kernel import BenchmarkKernel
 from chameleon.models.providers import TargetAdapter
 
 
+def wait_for_operation(app, project):
+    """Wait for the real background worker, then render its persisted outcome."""
+    from chameleon.operations import operation_status, wait_operation
+    current = operation_status(project)
+    assert current is not None
+    finished = wait_operation(project, current["operation_id"], timeout=30)
+    assert not finished["active_worker"], finished
+    app.run(timeout=30)
+    assert not app.exception
+
+
 @pytest.fixture
 def runtime_ui(tmp_path, monkeypatch):
     pytest.importorskip("streamlit")
@@ -104,6 +115,7 @@ def test_failed_request_resumes_once_and_loading_destination_clears_credentials(
     app.text_input(key=key).set_value("fixture-secret").run(timeout=30)
     app.checkbox(key=consent).check().run(timeout=30)
     next(item for item in app.button if item.label == "Run benchmark").click().run(timeout=30)
+    wait_for_operation(app, project)
     assert not app.exception
 
     assert len(requests) == 2
@@ -124,6 +136,7 @@ def test_failed_request_resumes_once_and_loading_destination_clears_credentials(
     assert app.button(key="history_resume_runtime").disabled
     app.checkbox(key=consent).check().run(timeout=30)
     app.button(key="history_resume_runtime").click().run(timeout=30)
+    wait_for_operation(app, project)
     assert not app.exception
     assert len(requests) == 3
     assert requests.count("What is 2 plus 2?") == 1
@@ -156,6 +169,7 @@ def test_generation_history_continues_missing_slots_without_evaluation(runtime_u
     consent = "generation_consent_runtime_openai-compatible_http://localhost:8080/v1_test-model"
     app.checkbox(key=consent).check().run(timeout=30)
     next(item for item in app.button if item.label == "Generate missing variants").click().run(timeout=30)
+    wait_for_operation(app, project)
     assert not app.exception
     assert len(calls) == 3
     assert kernel.list_runs(project)[0]["kind"] == "generation"
@@ -167,6 +181,7 @@ def test_generation_history_continues_missing_slots_without_evaluation(runtime_u
     assert app.button(key="history_resume_runtime").disabled
     app.checkbox(key=consent).check().run(timeout=30)
     app.button(key="history_resume_runtime").click().run(timeout=30)
+    wait_for_operation(app, project)
     assert not app.exception
     assert len(calls) == 4
     assert len(kernel.list_runs(project)) == 2

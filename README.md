@@ -1,6 +1,6 @@
 # Chameleon
 
-Chameleon benchmarks whether a model keeps answering correctly when the presentation of the same task changes. Start with your questions, fixed answer choices and known answers. Vary the wording, the accompanying media, or both. Review that each variant still has the same correct answer, then evaluate your model and inspect one **Chameleon Score from 0 to 100**, its uncertainty and the individual failures.
+Chameleon benchmarks whether a model keeps answering correctly when the presentation of the same task changes. Start with your questions and known answers: multiple-choice questions have fixed choices, while reference-answer questions have a literal expected response. Vary the wording, the accompanying media, or both. Review that each variant still has the same correct answer, then evaluate your model and inspect one **Chameleon Score from 0 to 100**, its uncertainty and the individual failures.
 
 The same kernel powers the **browser dashboard, CLI and Python API**. Executable modules cover **text, images, audio, video, time series and sensor tables**. Model connections reuse OpenAI and LiteLLM clients or an existing local server. Chameleon does not download or run a local model for you.
 
@@ -28,7 +28,9 @@ Use `--mode python` for native Python, `--port 8502` for another port, or `--che
 
 ## Where the settings are
 
-**Create a project:** Guided setup walks through four steps: data and modality, model connections, experiment settings, then review and create. Configure the generator separately from the target when needed. Set μ, variants per level, transforms and scoring, inspect the request count and pre-create cost estimate, then create the project. Back preserves your choices. Choose **All settings** to see the advanced controls together; unsupported target/modality combinations are blocked before creation.
+**Set up and launch:** Guided setup walks through four steps: data and modality, model connections, experiment settings, then review and launch. Upload a CSV or build questions manually. Configure the generator separately from the target when needed. Set μ, variants per level, transforms and scoring. The final step shows the complete structured questions and configuration, request counts and cost assumptions. Calculate the estimate and check the model connection; the actual diagnostic request and reply appear in the page. Accept the displayed plan to enable the red **Launch benchmark** button. An unknown price remains visibly unknown. **Create project** saves the setup without starting model requests.
+
+Launch runs generation in the background and stops for semantic review before evaluation. **Pause** saves the in-flight result before stopping; **Continue operation** retains completed work. Back preserves setup choices. Choose **All settings** to see the advanced controls together; unsupported target/modality combinations are blocked before creation.
 
 Setup drafts and uploads survive browser and server restarts. The sidebar's optional encrypted key vault lets you reuse provider keys after unlocking it for your session. See [saved setup, API keys and backups](docs/storage.md).
 
@@ -86,7 +88,48 @@ math_01,Arithmetic,What is half of eighteen?,"{""A"":""Six"",""B"":""Nine"",""C"
 math_02,Arithmetic,Which number is the smallest prime?,"{""A"":""One"",""B"":""Two"",""C"":""Three""}",B
 ```
 
-`question`, `answer_options` and `correct_answer` are required. Choices are a JSON object mapping two to eight labels A–H to answer text. Use one correct label for a direct benchmark. A supplied `question_id` must be unique; otherwise import generates one. `subject` is optional. The importer also accepts TSV, JSON, JSONL and Excel files; repeat `--data` to import several manifests.
+`question` and `correct_answer` are required. For multiple-choice questions, `answer_options` is a JSON object mapping two to eight labels A–H to answer text, and the correct answer is one label. A supplied `question_id` must be unique; otherwise import generates one. `subject` is optional. The importer also accepts TSV, JSON, JSONL and Excel files; repeat `--data` to import several manifests.
+
+For a reference-answer question, set `question_type` to `reference_answer`, leave `answer_options` empty or use `{}`, and supply the literal answer:
+
+```csv
+question_id,question_type,question,answer_options,correct_answer
+capital,reference_answer,What is the capital of France?,{},Paris
+```
+
+Multiple-choice and reference-answer questions can share a project. Reference matching ignores letter case and repeated whitespace and normalizes Unicode, but preserves punctuation, numbers and units. It does not judge semantic equivalence: `4` and `4.0`, or an answer and an explanatory sentence, can differ. Choose questions with a suitable literal answer and read the [matching rules](docs/scoring.md#reference-answer-matching).
+
+The dashboard also lets you **Build questions manually**, selecting a question type and entering choices or a reference answer. Add each question before continuing; select a saved question to edit or remove it. Uploaded tables and authored questions are converted into the same structured JSON document:
+
+```json
+{
+  "schema_version": "chameleon-questions-v1",
+  "questions": [
+    {
+      "question_id": "capital",
+      "question_type": "reference_answer",
+      "question_text": "What is the capital of France?",
+      "answer_options": {},
+      "correct_answer": "Paris",
+      "subject": "Geography"
+    }
+  ]
+}
+```
+
+New projects save the authoritative document as `original_data/questions.json` and an exportable CSV mirror beside it. Legacy CSV projects remain readable. The target receives the question and any choices or asset, never the stored correct answer.
+
+The CLI can convert a table or author a question without calling a model:
+
+```bash
+chameleon questions --file questions.csv --export questions.json
+chameleon questions --add --question "What is the capital of France?" \
+  --question-type reference_answer --answer Paris --export capitals.json
+```
+
+Use `questions --file capitals.json --add ...` to append another authored question,
+or repeat `--add-file FILE` to merge input documents. Inspect an existing project's
+questions with `questions -p NAME --json`; project question export is read-only.
 
 ### 2. Create and inspect the experiment
 
@@ -145,7 +188,9 @@ chameleon report -p first-run --json > report.json
 
 Evaluation prints its report in the terminal. `report` reopens the latest saved run; use `--run RUN_ID` for an earlier one. The terminal report includes the Chameleon Score, confidence interval, baseline accuracy, response/review coverage, per-μ results and paired failures. It reads the same output as the dashboard. JSON output contains `run_directory`, `summary` and `failures`.
 
-Each run under `Projects/first-run/results/direct/` also contains `REPORT.md`, `score.json`, `results.csv` and `failures.csv`. Incomplete evaluations withhold the headline score. An explicit `--allow-unreviewed` run is exploratory and reports its provisional status.
+Each run under `Projects/first-run/results/direct/` contains `results.csv`, `failures.csv` and a `final_report/` folder with `REPORT.md` and `score.json`. The report links to its run's CSV evidence; root-level report and score files remain available for compatibility. Keep the complete run folder when sharing it.
+
+The CSV records one row per question and variation, including `mu`, `question_id`, `distortion_id`, `trial_index`, `expected_answer` and `model_answer`. `is_correct` is **1** for correct, **0** for incorrect, and **blank** for failed or unanswered requests; inspect `evaluation_status` alongside it. Incomplete evaluations withhold the headline score. An explicit `--allow-unreviewed` run is exploratory and reports its provisional status.
 
 ![Actual captured Chameleon CLI report showing score calculations and failures](docs/images/cli-report.png)
 
@@ -214,6 +259,21 @@ chameleon init --name local-run --data questions.csv --yes \
 chameleon connect -p local-run
 ```
 
+The dashboard's local-server presets fill editable URLs. CLI initialization and
+connection checks accept `--local-server PRESET`; use it with the compatible
+provider and your exact loaded model ID.
+
+| Preset | Suggested local base URL | Server documentation |
+| --- | --- | --- |
+| `lmstudio` | `http://localhost:1234/v1` | [LM Studio](https://lmstudio.ai/docs/developer/openai-compat) |
+| `llama_cpp` | `http://localhost:9931/v1` | [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) |
+| `vllm` | `http://localhost:8000/v1` | [vLLM](https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/) |
+| `ollama` | `http://localhost:11434/v1` | [Ollama](https://docs.ollama.com/api/openai-compatibility) |
+
+These are editable starting points, not server discovery. Current llama.cpp
+documentation uses port 9931; older installations and Chameleon's pinned release
+test use an explicitly selected port 8080. Use the address shown by your server.
+
 A server without authentication needs no key. From the Docker container, a model on the host is reached through `http://host.docker.internal:1234/v1`; the server must listen on an interface reachable from the container. Chameleon does not borrow an unrelated cloud key for a custom server.
 
 To compare targets, evaluate the same saved, reviewed variants rather than generating a different benchmark for each model:
@@ -241,7 +301,7 @@ One modality's μ schedule is not calibrated to another's. Image blur and audio 
 
 The existing CLI remains available. `list`, `status`, `doctor`, `edit`, `config`, `delete` and `workflow` continue to manage projects. A normal `workflow` run that generates new variants pauses for review before evaluation. Use `--allow-unreviewed` only for an explicit exploratory run; its report remains provisional. `chameleon modules` lists the executable modules; add `--json` for machine-readable output. `settings` controls one experiment's saved design; `config` is the existing global configuration command. Use `chameleon COMMAND --help` for all flags.
 
-The OpenAI Batch path is for text projects. Select `--evaluation-mode batch` during initialization or `--mode batch` during evaluation. After the job completes, `chameleon analyze -p NAME` writes the legacy charts and `EXECUTIVE_REPORT.md` under `results/analysis/`. Batch CRI weights response rows within each μ; the direct Chameleon Score balances original questions. Batch intervals resample rows, and its McNemar comparisons use one variant per question with unadjusted p-values. Treat those analyses as exploratory when repeated variants or multiple comparisons matter.
+The OpenAI Batch path is for multiple-choice text projects; reference answers use direct evaluation. Select `--evaluation-mode batch` during initialization or `--mode batch` during evaluation. After the job completes, `chameleon analyze -p NAME` writes the legacy charts and `EXECUTIVE_REPORT.md` under `results/analysis/`. Batch CRI weights response rows within each μ; the direct Chameleon Score balances original questions. Batch intervals resample rows, and its McNemar comparisons use one variant per question with unadjusted p-values. Treat those analyses as exploratory when repeated variants or multiple comparisons matter.
 
 The optional `chameleon demo` command is an explicitly synthetic offline fixture for installation checks. It is separate from the real benchmark workflow.
 

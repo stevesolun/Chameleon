@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import time
 from uuid import uuid4
 
@@ -95,12 +96,17 @@ class _RunLock:
         self.path, self.stream = Path(path), None
 
     def acquire(self):
-        self.stream = self.path.open("a+b")
+        if self.path.is_symlink() or (self.path.exists() and self.path.stat().st_nlink != 1):
+            raise ValueError("Writer locks cannot be symbolic or hard links.")
+        descriptor = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        self.stream = os.fdopen(descriptor, "r+b", buffering=0)
         try:
+            info = os.fstat(self.stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Writer locks must be ordinary, unlinked files.")
             if os.name == "nt":
                 import msvcrt
-                self.stream.seek(0)
-                if self.stream.read(1) == b"":
+                if info.st_size == 0:
                     self.stream.write(b"0")
                     self.stream.flush()
                 self.stream.seek(0)
@@ -108,10 +114,14 @@ class _RunLock:
             else:
                 import fcntl
                 fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (OSError, BlockingIOError) as exc:
+        except (OSError, BlockingIOError):
             self.stream.close()
             self.stream = None
-            raise RunBusyError("This run already has an active writer. Wait for it to finish or stop it before resuming.") from exc
+            raise RunBusyError("This run or project already has an active writer. Wait for it to pause or finish before continuing.") from None
+        except BaseException:
+            self.stream.close()
+            self.stream = None
+            raise
 
     def close(self):
         if self.stream is None:
@@ -157,14 +167,15 @@ def _safe_artifacts(directory):
         raise ValueError("A run directory cannot be a symbolic link.")
     for name in ("run.json", "inputs.csv", "events.jsonl", "estimate.json", ".writer.lock",
                  "score.json", "results.csv", "REPORT.md", "failures.csv",
-                 "generation_run.json", "generation_events.jsonl"):
-        if (directory / name).is_symlink():
-            raise ValueError("Run artifacts cannot be symbolic links.")
+                 "generation_run.json", "generation_events.jsonl", "generation_estimate.json", "connection_checks.json"):
+        path = directory / name
+        if path.is_symlink() or (path.exists() and (path.stat().st_nlink != 1 or not stat.S_ISREG(path.stat().st_mode))):
+            raise ValueError("Run artifacts cannot be symbolic links, hard links or special files.")
 
 
 def evaluation_configuration(project, model, provider, base_url, answer_policy, require_review):
     from chameleon.core.experiment import get_experiment_settings
-    from chameleon.models.providers import PROVIDER_SPECS, PROMPT_VERSION, SYSTEM_PROMPT, normalize_provider, validate_endpoint
+    from chameleon.models.providers import PROVIDER_SPECS, PROMPT_VERSION, SYSTEM_PROMPT, REFERENCE_SYSTEM_PROMPT, normalize_provider, validate_endpoint
     from chameleon.models.answers import ANSWER_PARSER_VERSION
     settings = get_experiment_settings(project)
     provider = normalize_provider(provider, base_url)
@@ -175,7 +186,8 @@ def evaluation_configuration(project, model, provider, base_url, answer_policy, 
     return {**target, "target": target, "scoring": settings["scoring"], "require_review": require_review,
             "experiment": {key: settings[key] for key in ("modality", "levels", "variants", "axis", "transform", "seed", "parameters", "transport")},
             "answer_policy": answer_policy, "answer_parser_version": ANSWER_PARSER_VERSION,
-            "prompt_version": PROMPT_VERSION, "prompt_sha256": hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest(),
+            "prompt_version": PROMPT_VERSION, "prompt_sha256": hashlib.sha256(_dump({
+                "multiple_choice": SYSTEM_PROMPT, "reference_answer": REFERENCE_SYSTEM_PROMPT}).encode()).hexdigest(),
             "generation_settings": {"sampling": "SDK/provider defaults", "timeout_seconds": 60.0, "max_output_tokens": None}}
 
 
@@ -185,11 +197,13 @@ def finalize_evaluation(project, result, journal, modality):
     result["benchmark_module"] = modality
     result.attrs["experiment_settings"] = get_experiment_settings(project)
     interrupted = result.attrs.get("interrupted", False)
-    status = "interrupted" if interrupted else "complete" if result.evaluation_status.isin(SUCCESS_STATUSES).all() else "incomplete"
+    paused = result.attrs.get("paused", False)
+    status = "paused" if paused else "interrupted" if interrupted else "complete" if result.evaluation_status.isin(SUCCESS_STATUSES).all() else "incomplete"
     result.attrs["execution"] = {"run_id": journal.run_id, "status": status, "resumed": bool(journal.manifest["resume_count"]),
                                  "resume_count": journal.manifest["resume_count"], "skipped_completed": journal.manifest["skipped_completed"],
                                  "created_at": journal.manifest["created_at"], "updated_at": _now(),
                                  "fingerprint": journal.fingerprint, "input_fingerprint": journal.input_fingerprint,
+                                 "pause_reason": result.attrs.get("pause_reason"),
                                  "journal": "events.jsonl", "input_snapshot": "inputs.csv", **journal.snapshot()}
     paths = write_benchmark_report(result, journal.directory)
     journal.finish(status)
@@ -244,6 +258,8 @@ class RunJournal:
         self.records, self.active = {}, set()
         self.committed = set()
         self.manifest, self.lock = {}, None
+        from chameleon.operations import current_control
+        self.control = current_control()
         from chameleon.run_metrics import RunMetrics
         scoring = self.configuration.get("scoring", {}) if kind == "evaluation" else {"aggregation": "mean"}
         self.metrics = RunMetrics(inputs, self.row_ids, scoring)
@@ -263,7 +279,8 @@ class RunJournal:
                 if self.manifest.get("fingerprint") != self.fingerprint:
                     raise ValueError("Cannot resume: inputs, model destination, scoring, prompt/parser or generation settings changed. Restore the saved configuration or start a new run.")
                 snapshot = pd.read_csv(self.directory / "inputs.csv", keep_default_na=False,
-                                       dtype={"question_id": str, "distortion_id": str}, float_precision="round_trip")
+                                       dtype={key: str for key in ("question_id", "distortion_id", "answer", "options_json", "question_type")},
+                                       float_precision="round_trip")
                 stored_hash = hashlib.sha256(_dump(sorted(_input_records(snapshot), key=_dump)).encode()).hexdigest()
                 if stored_hash != self.input_fingerprint:
                     raise ValueError("Saved run input snapshot changed; refusing unsafe resume.")
@@ -293,6 +310,7 @@ class RunJournal:
                     self.manifest["estimate_file"] = "estimate.json"
                     self.manifest["estimate_sha256"] = hashlib.sha256(_dump(self.estimate).encode()).hexdigest()
                 self._snapshot_generation()
+                self._snapshot_diagnostics()
             self.manifest["status"] = "running"
             self.event("resumed" if self.resume else "started")
             return self
@@ -325,10 +343,70 @@ class RunJournal:
                         shutil.copyfileobj(reader, writer)
                         writer.flush()
                         os.fsync(writer.fileno())
+            copied_manifest = self.directory / "generation_run.json"
+            if copied_manifest.is_file():
+                generation = json.loads(copied_manifest.read_text(encoding="utf-8"))
+                if generation.get("estimate_file"):
+                    if generation["estimate_file"] != "estimate.json" or not (source / "estimate.json").is_file():
+                        raise ValueError("The generation estimate snapshot is missing or invalid.")
+                    estimate = json.loads((source / "estimate.json").read_text(encoding="utf-8"))
+                    if hashlib.sha256(_dump(estimate).encode()).hexdigest() != generation.get("estimate_sha256"):
+                        raise ValueError("The generation estimate changed after its run.")
+                    _atomic_json(self.directory / "generation_estimate.json", estimate)
+                    generation["estimate_file"] = "generation_estimate.json"
+                    _atomic_json(copied_manifest, generation)
             self.manifest["generation_run_id"] = source.name
             self.manifest["generation_snapshot_note"] = "Latest generation invocation at evaluation start; earlier invocations and manual edits are recorded separately."
         finally:
             lock.close()
+
+    def _snapshot_diagnostics(self):
+        """Freeze pre-run checks separately from benchmark requests and costs."""
+        if self.kind != "evaluation":
+            return
+        source = self.directory.parent.parent.parent / "connection_checks"
+        if source.is_symlink():
+            raise ValueError("Connection-check storage cannot use symbolic links.")
+        files = sorted(source.glob("*.json"))
+        if not files:
+            return
+        from chameleon.models.providers import validate_endpoint
+        fields = {"role", "status", "signature", "checked_at", "provider", "model", "base_url", "modality",
+                  "request_message", "response", "response_truncated", "latency_seconds", "usage", "usage_source", "note"}
+        receipts = []
+        for path in files[-1000:]:
+            if path.is_symlink():
+                raise ValueError("Connection-check receipts cannot use symbolic links.")
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(descriptor, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
+                    raise ValueError("A connection-check receipt has an invalid type or size.")
+                raw = json.loads(stream.read(65537))
+            if not isinstance(raw, dict):
+                raise ValueError("A connection-check receipt must be an object.")
+            receipt = _public({key: value for key, value in raw.items() if key in fields})
+            receipt["base_url"] = validate_endpoint(receipt.get("base_url"))
+            for key in ("response", "request_message"):
+                if key in receipt:
+                    if not isinstance(receipt[key], str):
+                        raise ValueError("A connection-check receipt contains invalid text.")
+                    if len(receipt[key]) > 2048:
+                        receipt[key] = receipt[key][:2048]
+                        receipt["snapshot_text_truncated"] = True
+            if "usage" in receipt:
+                from chameleon.run_metrics import TOKEN_FIELDS
+                usage = receipt["usage"] if isinstance(receipt["usage"], dict) else {}
+                receipt["usage"] = {key: value for key, value in usage.items() if key in TOKEN_FIELDS
+                                    and isinstance(value, int) and not isinstance(value, bool) and value >= 0}
+            receipts.append(receipt)
+        snapshot = {"schema_version": 1, "captured_at": _now(), "receipts": receipts,
+                    "omitted_older_receipts": max(0, len(files) - len(receipts)),
+                    "scope": "Project connection diagnostics saved before this evaluation; these are separate from scored benchmark requests and its usage totals.",
+                    "cost_note": "Diagnostic charges are unknown unless separately reported by the provider; they are not inferred from benchmark costs."}
+        _atomic_json(self.directory / "connection_checks.json", snapshot)
+        self.manifest["connection_checks_file"] = "connection_checks.json"
+        self.manifest["connection_checks_sha256"] = hashlib.sha256(_dump(snapshot).encode()).hexdigest()
 
     def _replay(self, repair_tail=False):
         path = self.directory / "events.jsonl"
@@ -368,6 +446,10 @@ class RunJournal:
                 elif event["event"] == "row_indeterminate":
                     self.active.add(row_id)
                     self.metrics.indeterminate(row_id)
+                elif event["event"] == "row_deferred":
+                    self.active.discard(row_id)
+                    self.records.pop(row_id, None)
+                    self.metrics.defer(row_id)
                 elif event["event"] == "generation_attempt_completed":
                     self.metrics.record_telemetry(event.get("telemetry") or {})
 
@@ -379,6 +461,8 @@ class RunJournal:
         return self.metrics.snapshot()
 
     def event(self, event, **details):
+        if self.control is not None and event == "generation_attempt_started":
+            self._pause_boundary(details["row_id"])
         _safe_artifacts(self.directory)
         if event == "generation_attempt_completed":
             self.metrics.record_telemetry(details.get("telemetry") or {})
@@ -394,18 +478,46 @@ class RunJournal:
         self.manifest.update(snapshot)
         self.manifest["updated_at"] = payload["timestamp"]
         _atomic_json(self.directory / "run.json", self.manifest)
+        if self.control is not None:
+            self.control.observe(payload)
         if self.callback is not None:
             try:
                 self.callback({**self.manifest, **payload})
             except Exception as error:
                 self.manifest["callback_error_type"] = type(error).__name__
                 _atomic_json(self.directory / "run.json", self.manifest)
+        if self.control is not None:
+            if event == "generation_attempt_completed" and details.get("request_error"):
+                self.fail_row(details["row_id"], {"evaluation_status": "api_error", "is_correct": None,
+                              "distorted_question": "", "generation_error": details.get("validation_error"),
+                              "request_error": True})
+            if event == "row_failed":
+                from chameleon.operations import PauseRequested
+                raise PauseRequested("provider_error" if details.get("result", {}).get("request_error") or self.kind == "evaluation" else "incomplete_generation")
+            if event in ("row_completed", "row_failed"):
+                self.control.checkpoint()
 
     def start_row(self, row_id, **details):
+        if self.control is not None:
+            self.control.checkpoint()
         self.active.add(row_id)
         self.committed.discard(row_id)
         self.metrics.start(row_id)
         self.event("row_started", row_id=row_id, **details)
+        self._pause_boundary(row_id)
+
+    def _pause_boundary(self, row_id):
+        if self.control is None:
+            return
+        from chameleon.operations import PauseRequested
+        try:
+            self.control.checkpoint()
+        except PauseRequested:
+            self.active.discard(row_id)
+            self.records.pop(row_id, None)
+            self.metrics.defer(row_id)
+            self.event("row_deferred", row_id=row_id, reason="PausedBeforeSubmission")
+            raise
 
     def complete_row(self, row_id, result, telemetry=None):
         self._commit_row(row_id, result, telemetry, "row_completed")
@@ -432,7 +544,9 @@ class RunJournal:
     def __exit__(self, kind, error, traceback):
         try:
             if kind is not None and self.manifest.get("status") == "running":
-                self.manifest["status"] = "interrupted" if issubclass(kind, (KeyboardInterrupt, SystemExit)) else "failed"
+                from chameleon.operations import PauseRequested
+                self.callback = None
+                self.manifest["status"] = "paused" if issubclass(kind, PauseRequested) else "interrupted" if issubclass(kind, (KeyboardInterrupt, SystemExit)) else "failed"
                 self.event(self.manifest["status"], error_type=kind.__name__)
         finally:
             self.lock.close()
@@ -509,10 +623,11 @@ def list_runs(project):
 
 def evaluate_rows(data, adapter, model, answer_policy, invoke, *, journal=None, progress_callback=None):
     """Shared per-response checkpoint loop for text and media adapters."""
-    from chameleon.models.answers import ANSWER_PARSER_VERSION, parse_choice
+    from chameleon.models.answers import ANSWER_PARSER_VERSION, parse_answer, answer_is_correct
+    from chameleon.operations import PauseRequested
     from chameleon.models.providers import PROMPT_VERSION
     result = data.copy()
-    records, current, interrupted, paused = {}, None, False, False
+    records, current, interrupted, paused, pause_reason = {}, None, False, False, None
     if journal is not None:
         records.update(journal.records)
     try:
@@ -522,19 +637,20 @@ def evaluate_rows(data, adapter, model, answer_policy, invoke, *, journal=None, 
                 record = {"target_model_name": model, "target_model_answer": "", "raw_model_answer": "", "is_correct": None,
                           "evaluation_status": "api_error", "evaluation_error": "", "answer_format_valid": None,
                           "answer_parse_status": "not_evaluated"}
-                current = row_id
                 if journal is not None:
                     journal.start_row(row_id, question_id=str(row.question_id), miu=float(row.miu),
                                       distortion_id=str(row.distortion_id))
+                current = row_id
                 started = time.monotonic()
                 try:
                     raw = invoke(row)
                     if not isinstance(raw, str):
                         raise TypeError("Target adapter must return a string.")
-                    parsed = parse_choice(raw, json.loads(row.options_json), answer_policy)
-                    record.update(raw_model_answer=raw, target_model_answer=parsed.label,
-                                  is_correct=parsed.label == row.answer,
-                                  evaluation_status="completed" if parsed.label else "invalid_answer",
+                    question_type = row.get("question_type", "multiple_choice")
+                    parsed = parse_answer(raw, json.loads(row.options_json), question_type, policy=answer_policy)
+                    record.update(raw_model_answer=raw, target_model_answer=parsed.value,
+                                  is_correct=answer_is_correct(parsed, str(row.answer), question_type),
+                                  evaluation_status="completed" if parsed.valid else "invalid_answer",
                                   answer_format_valid=parsed.format_compliant, answer_parse_status=parsed.status)
                 except Exception as error:
                     record["evaluation_error"] = type(error).__name__
@@ -563,6 +679,14 @@ def evaluate_rows(data, adapter, model, answer_policy, invoke, *, journal=None, 
                         journal.event("callback_failed", error_type=type(error).__name__)
             if paused:
                 break
+    except PauseRequested as error:
+        if journal is None:
+            raise
+        # A pause boundary never aborts an in-flight request. Row completion is
+        # already durable; an unstarted next row must not become indeterminate.
+        current = None
+        records = dict(journal.records)
+        paused, pause_reason = True, error.reason
     except (KeyboardInterrupt, SystemExit):
         if journal is None:
             raise
@@ -593,6 +717,8 @@ def evaluate_rows(data, adapter, model, answer_policy, invoke, *, journal=None, 
     result["generation_settings"] = metadata.get("generation_settings", "Independent requests")
     result.attrs["run_metadata"] = {**metadata, "answer_policy": answer_policy, "answer_parser_version": ANSWER_PARSER_VERSION}
     result.attrs["interrupted"] = interrupted
+    result.attrs["paused"] = pause_reason is not None
+    result.attrs["pause_reason"] = pause_reason
     return result
 
 

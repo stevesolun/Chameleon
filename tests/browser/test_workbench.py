@@ -241,6 +241,14 @@ def review(page, reason, decision="Approve this variant"):
     expect(page.get_by_test_id("stException")).to_have_count(0)
 
 
+def wait_for_operation(page, statuses, timeout=240000):
+    """Wait for the durable background state, not an early partial CSV render."""
+    status = page.get_by_text(re.compile(r"^Operation status:"))
+    expect(status).to_contain_text(re.compile(r"Operation status: (" + "|".join(statuses) + r")\b"), timeout=timeout)
+    settled(page)
+    expect(page.get_by_test_id("stException")).to_have_count(0)
+
+
 def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     page, evidence, scratch, _ = workbench
     source = pd.DataFrame([{
@@ -280,7 +288,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     select(page, "Weight across μ levels", "Equal weight for every μ")
     select(page, "Answer matching", "Require the choice label")
     select(page, "Answer matching", "Accept an exact label or matching choice text")
-    page.get_by_role("button", name="Continue to review and create", exact=True).click()
+    page.get_by_role("button", name="Continue to review and launch", exact=True).click()
     settled(page)
     expect(page.get_by_text("3 target responses per model.", exact=False)).to_be_visible()
     expander(page, "Pre-create cost calculator")
@@ -298,6 +306,10 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     page.get_by_role("button", name="Save experiment settings", exact=True).click()
     expect(page.get_by_text("Settings saved. The UI and CLI now use these values.", exact=True)).to_be_visible()
     capture_top(page, evidence / "ui-settings.png")
+    expander(page, "Saved settings as JSON")
+    configuration = json.loads(download(page, "Download project configuration", evidence / "project-configuration.json").read_text())
+    assert configuration["schema_version"] == "chameleon-project-config-v1"
+    assert configuration["settings"]["variants"] == 2
 
     tab(page, "2 · Distortion & review")
     generate = page.get_by_role("button", name="Generate missing variants", exact=True)
@@ -305,6 +317,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     check(page, "checkbox", re.compile("Send original question text"))
     expect(generate).to_be_enabled()
     generate.click()
+    wait_for_operation(page, ["needs_review", "paused"])
     expect(page.get_by_text("Variant to inspect", exact=True)).to_be_visible(timeout=240000)
     generated = download(page, "Download variants for external review", evidence / "model-generated-variants.csv")
     raw = pd.read_csv(generated, keep_default_na=False)
@@ -371,7 +384,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     check(page, "checkbox", re.compile("Send the reviewed questions"))
     expect(run).to_be_enabled()
     run.click()
-    expect(page.get_by_text("Run saved. Open Results for the score, coverage, and failures.", exact=True)).to_be_visible(timeout=180000)
+    wait_for_operation(page, ["completed"], timeout=180000)
     tab(page, "4 · Results")
     expect(page.get_by_test_id("stMetric").filter(visible=True).filter(has=page.get_by_text("Chameleon Score", exact=True))).to_be_visible()
     capture_top(page, evidence / "ui-results.png")
@@ -384,7 +397,9 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     expect(expander(page, "Complete explanation and report").get_by_role("heading", name="Chameleon Benchmark Report", exact=True)).to_be_visible()
     bundle = download(page, "Download complete run", evidence / "ui-report.zip")
     with zipfile.ZipFile(bundle) as archive:
-        assert {"REPORT.md", "score.json", "results.csv", "failures.csv", "run.json", "inputs.csv", "events.jsonl", "estimate.json"} <= set(archive.namelist())
+        assert {"REPORT.md", "score.json", "results.csv", "failures.csv", "run.json", "inputs.csv", "events.jsonl", "estimate.json",
+                "connection_checks.json", "final_report/REPORT.md", "final_report/score.json"} <= set(archive.namelist())
+        assert archive.read("final_report/score.json") == archive.read("score.json")
         summary = json.loads(archive.read("score.json"))
         results = pd.read_csv(io.BytesIO(archive.read("results.csv")))
         assert summary["coverage"]["expected"] == summary["coverage"]["completed"] == 3
@@ -454,7 +469,7 @@ def test_image_upload_transform_preview_review_and_archive(workbench):
     tab(page, "2 · Distortion & review")
     expect(page.get_by_text("Asset-only distortion runs locally.", exact=False)).to_be_visible()
     page.get_by_role("button", name="Generate missing variants", exact=True).click()
-    expect(page.get_by_text("Variants generated. Review them before evaluation.", exact=True)).to_be_visible()
+    wait_for_operation(page, ["needs_review"])
     select(page, "Variant to inspect", re.compile("μ=1"))
     expect(page.get_by_test_id("stImage")).to_have_count(2)
     expect(expander(page, "Transform and asset provenance")).to_contain_text("asset_sha256")
@@ -532,7 +547,7 @@ def test_real_model_failure_history_and_resume_preserve_completed_requests(workb
         enter(page, "Target API key", "local-release-fixture")
         check(page, "checkbox", re.compile("Send the reviewed questions"))
         page.get_by_role("button", name="Run benchmark", exact=True).click()
-        expect(page.get_by_text("Run saved with incomplete or rejected data.", exact=False)).to_be_visible(timeout=180000)
+        wait_for_operation(page, ["paused"], timeout=180000)
         assert len(requests) == 2
         saved = kernel.list_runs(project)
         assert len(saved) == 1 and saved[0]["completed"] == saved[0]["failed"] == 1
@@ -550,7 +565,7 @@ def test_real_model_failure_history_and_resume_preserve_completed_requests(workb
         check(page, "checkbox", re.compile("Send the reviewed questions"))
         tab(page, "Runs & activity")
         page.get_by_role("button", name="Resume unfinished requests", exact=True).click()
-        expect(page.get_by_text("Resume finished.", exact=False)).to_be_visible(timeout=180000)
+        wait_for_operation(page, ["completed"], timeout=180000)
         settled(page)
         assert len(requests) == 3
         assert requests[0]["messages"] != requests[1]["messages"]
@@ -661,7 +676,7 @@ def test_uploaded_wizard_and_encrypted_keys_survive_server_restart(workbench):
     page.get_by_role("button", name="Lock saved keys", exact=True).click()
     settled(page)
     expander(page, "Encrypted API key storage", False)
-    page.get_by_role("button", name="Continue to review and create", exact=True).click()
+    page.get_by_role("button", name="Continue to review and launch", exact=True).click()
     settled(page)
     page.get_by_role("button", name="Create project", exact=True).click()
     expect(page.get_by_text("persistent-wizard is selected.", exact=False)).to_be_visible()

@@ -173,6 +173,10 @@ class RunMetrics:
     def indeterminate(self, row_id):
         self._transition(row_id, "indeterminate")
 
+    def defer(self, row_id):
+        """Return an announced row to pending when no request was submitted."""
+        self._transition(row_id, "pending")
+
     def complete(self, row_id, result, telemetry=None):
         status = result.get("evaluation_status")
         if status == "invalid_answer":

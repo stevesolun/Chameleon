@@ -1,6 +1,6 @@
-"""Direct, provider-neutral evaluation of a fixed multiple-choice benchmark.
+"""Direct evaluation of multiple-choice and literal-reference benchmarks.
 
-The target receives question text and choices only. Ground truth never enters
+The target receives question text and any choices. Ground truth never enters
 the prompt. Every request is independent; transport failures remain unscored.
 """
 
@@ -18,7 +18,7 @@ from chameleon.models.providers import (
     create_target_adapter,
     validate_endpoint,
 )
-from chameleon.models.answers import ANSWER_PARSER_VERSION, ANSWER_POLICIES, parse_choice
+from chameleon.models.answers import ANSWER_PARSER_VERSION, ANSWER_POLICIES, QUESTION_TYPES, parse_choice
 
 
 def _text(value) -> str:
@@ -42,7 +42,7 @@ def _level_token(value):
     return short if float(short) == value else repr(value)
 
 
-def _options(value, location: str) -> Dict[str, str]:
+def _options(value, location: str, question_type: str = "multiple_choice") -> Dict[str, str]:
     def unique_keys(pairs):
         parsed = {}
         for key, item in pairs:
@@ -55,6 +55,10 @@ def _options(value, location: str) -> Dict[str, str]:
         options = json.loads(value, object_pairs_hook=unique_keys) if isinstance(value, str) else value
     except (TypeError, json.JSONDecodeError) as exc:
         raise ValueError(f"{location}: options_json must be a JSON object.") from exc
+    if question_type == "reference_answer":
+        if not isinstance(options, dict) or options:
+            raise ValueError(f"{location}: reference-answer questions require empty answer options {{}}.")
+        return {}
     if not isinstance(options, dict) or not 2 <= len(options) <= 8:
         raise ValueError(f"{location}: provide 2 to 8 answer options labeled A-H.")
     normalized = {}
@@ -92,7 +96,12 @@ def validate_benchmark_data(df: pd.DataFrame, *, allow_incomplete: bool = False)
     if df.columns.duplicated().any():
         raise ValueError("Benchmark columns must have unique names.")
     result = df.copy().reset_index(drop=True)
-    for column in ["question_id", "question_text", "distorted_question", "answer"]:
+    if "question_type" not in result:
+        result["question_type"] = "multiple_choice"
+    result["question_type"] = result.question_type.map(_text).str.lower()
+    if not result.question_type.isin(QUESTION_TYPES).all():
+        raise ValueError("question_type must be multiple_choice or reference_answer.")
+    for column in ["question_id", "question_text", "distorted_question"]:
         result[column] = result[column].map(_text)
         if result[column].eq("").any() and not (allow_incomplete and column == "distorted_question"):
             row = int(result.index[result[column].eq("")][0]) + 2
@@ -100,7 +109,12 @@ def validate_benchmark_data(df: pd.DataFrame, *, allow_incomplete: bool = False)
             if column == "distorted_question":
                 message += " Fill every missing rewrite before reviewing or evaluating; wording edits can be saved one at a time."
             raise ValueError(message)
-    result["answer"] = result["answer"].str.upper()
+    mc = result.question_type.eq("multiple_choice")
+    result.loc[mc, "answer"] = result.loc[mc, "answer"].map(_text).str.upper()
+    if not result.loc[~mc, "answer"].map(lambda value: isinstance(value, str) and bool(value.strip())).all():
+        raise ValueError("Reference answers must be nonempty literal strings.")
+    if result.loc[mc, "answer"].eq("").any():
+        raise ValueError("Multiple-choice answer must not be blank.")
     result["miu"] = result["miu"].map(_float_or_nan)
     if not (np.isfinite(result["miu"]) & result["miu"].between(0, 1)).all():
         raise ValueError("Every miu must be a finite number between 0 and 1.")
@@ -108,8 +122,8 @@ def validate_benchmark_data(df: pd.DataFrame, *, allow_incomplete: bool = False)
     if 0.0 not in levels or len(levels) < 2:
         raise ValueError("A robustness benchmark needs μ=0 and at least one nonzero level.")
     result["options_json"] = [
-        json.dumps(_options(value, f"Row {i + 2}"), ensure_ascii=False, sort_keys=True)
-        for i, value in enumerate(result["options_json"])
+        json.dumps(_options(value, f"Row {i + 2}", kind), ensure_ascii=False, sort_keys=True)
+        for i, (value, kind) in enumerate(zip(result["options_json"], result["question_type"]))
     ]
     modality_column = "modality" if "modality" in result else "benchmark_module" if "benchmark_module" in result else None
     modalities = set(result[modality_column].map(_text)) if modality_column else {"text"}
@@ -140,7 +154,7 @@ def validate_benchmark_data(df: pd.DataFrame, *, allow_incomplete: bool = False)
             if (row.asset_sha256 != row.original_asset_sha256) != bool(mmu):
                 raise ValueError("Media content changes must match media_mu; μ=0 preserves the original bytes.")
     for _, row in result.iterrows():
-        if row["answer"] not in json.loads(row["options_json"]):
+        if row["question_type"] == "multiple_choice" and row["answer"] not in json.loads(row["options_json"]):
             raise ValueError(
                 f"Question {row['question_id']}: answer must be exactly one supplied option label."
             )
@@ -150,7 +164,7 @@ def validate_benchmark_data(df: pd.DataFrame, *, allow_incomplete: bool = False)
             raise ValueError(f"Question {qid}: exactly one μ=0 baseline is required.")
         if set(group["miu"]) != levels:
             raise ValueError(f"Question {qid}: missing distortion levels; all questions need the same levels.")
-        for column in ["question_text", "options_json", "answer"]:
+        for column in ["question_text", "question_type", "options_json", "answer"]:
             if group[column].nunique(dropna=False) != 1:
                 raise ValueError(f"Question {qid}: {column} changed between variants.")
         if baseline.iloc[0]["distorted_question"] != baseline.iloc[0]["question_text"]:

@@ -8,13 +8,13 @@ from uuid import uuid4
 
 class TextModule:
     module_id = "text"
-    title = "Text multiple choice"
+    title = "Text questions"
     description = "Fixed-answer questions under meaning-preserving wording changes."
 
     def validate_input(self, data):
         from chameleon.core.datasets import normalize_original_data
         data = normalize_original_data(data)
-        if data.correct_answer.str.contains(",", regex=False).any():
+        if (data.question_type.eq("multiple_choice") & data.correct_answer.str.contains(",", regex=False)).any():
             raise ValueError("The direct benchmark requires exactly one correct answer per question.")
         return data
 
@@ -27,6 +27,7 @@ class TextModule:
         from chameleon.evaluation.direct import validate_endpoint
         from chameleon.models.providers import normalize_provider, PROVIDER_SPECS
         from chameleon.core.experiment import normalize_experiment
+        from chameleon.core.datasets import save_project_questions
 
         data = self.validate_input(data)
         levels = sorted(set(levels))
@@ -46,7 +47,7 @@ class TextModule:
             distortion_engine=DistortionEngineConfig(**engine),
         )
         try:
-            data.to_csv(project.original_data_dir / "questions.csv", index=False)
+            save_project_questions(project, data)
             target = {"vendor": provider, "provider": provider, "name": model.strip(), "mode": "direct"}
             if base_url is not None:
                 target["base_url"] = base_url
@@ -71,11 +72,11 @@ class TextModule:
         return self._validate_variants(project, data, question_ids, allow_incomplete=True)
 
     def _validate_variants(self, project, data, question_ids=None, *, allow_incomplete=False):
-        from chameleon.core.datasets import load_original_files
+        from chameleon.core.datasets import load_project_questions
         from chameleon.evaluation.direct import validate_benchmark_data
 
         data = validate_benchmark_data(data, allow_incomplete=allow_incomplete)
-        originals = load_original_files(sorted(project.original_data_dir.glob("*.csv"))).set_index("question_id")
+        originals = load_project_questions(project).set_index("question_id")
         if question_ids is not None:
             missing = set(question_ids) - set(originals.index)
             if missing:
@@ -89,6 +90,8 @@ class TextModule:
                 raise ValueError(f"{qid}: the original question was changed. Edit only distorted_question.")
             if (rows.answer != original.correct_answer).any():
                 raise ValueError(f"{qid}: the correct answer must remain unchanged.")
+            if (rows.question_type != original.question_type).any():
+                raise ValueError(f"{qid}: question_type must remain unchanged.")
             expected = json.loads(original.answer_options)
             for options in rows.options_json:
                 if (json.loads(options) if isinstance(options, str) else options) != expected:

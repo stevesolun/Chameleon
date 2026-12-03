@@ -154,10 +154,14 @@ def cmd_init(args):
                 raise ValidationError("Provide a questions manifest.")
             prepared.data = [Path(source).expanduser()]
         supported_providers = [name for name in PROVIDER_SPECS if name != "python"]
-        prepared.provider = provider_name(prompt("Provider (" + ", ".join(supported_providers) + ")", args.provider, "openai"))
+        if getattr(args, "local_server", None):
+            from chameleon.cli.journeys import apply_local_preset
+            prepared.provider, prepared.base_url = apply_local_preset(args.provider, args.base_url, args.local_server)
+        else:
+            prepared.provider = provider_name(prompt("Provider (" + ", ".join(supported_providers) + ")", args.provider, "openai"))
         prepared.model = validate_model_name(prompt("Exact model ID", args.model))
         if prepared.provider == "openai-compatible":
-            prepared.base_url = prompt("OpenAI-compatible server URL", args.base_url, "http://localhost:1234/v1")
+            prepared.base_url = prompt("OpenAI-compatible server URL", prepared.base_url, "http://localhost:1234/v1")
         default_levels, default_variants = distortion_preset(args.preset or "full")
         prepared.miu = prompt("μ levels (list, range, or random:COUNT)", args.miu, ",".join(map(str, default_levels)))
         prepared.distortions_per_question = validate_integer(prompt("N: variants per question per nonzero μ", args.distortions_per_question, str(default_variants)), min_val=1)
@@ -1215,6 +1219,8 @@ def cmd_status(args):
                   "credential_file_present": (project.project_dir / ".env").is_file(), "files": {}}
         status["plan"] = project_request_plan(project, settings)
         status["runs"] = kernel.list_runs(project)
+        from chameleon.operations import operation_status
+        status["operation"] = operation_status(project)
         for name in Project.SUBDIRS:
             directory = project.project_dir / name
             status["files"][name] = sum(1 for path in directory.rglob("*") if path.is_file() and not path.name.startswith("."))
@@ -1338,7 +1344,8 @@ def cmd_distort(args):
     try:
         # Check for data
         original_data_dir = project_path / "original_data"
-        data_files = list(original_data_dir.glob("*.csv"))
+        from chameleon.cli.onboarding import _project_input_files
+        data_files = _project_input_files(project_path)
         
         if not data_files:
             print(f"No data files found in {original_data_dir}. Import questions before generating variants.", file=sys.stderr)
@@ -1542,6 +1549,13 @@ def cmd_evaluate(args):
         return 1
     if config.get("project", {}).get("modality", "text") != "text":
         print("Media modalities require --mode direct. The legacy Batch path supports text only.", file=sys.stderr)
+        return 1
+    try:
+        from chameleon.core.datasets import load_project_questions
+        from chameleon.cli.onboarding import _validate_batch_answers
+        _validate_batch_answers(load_project_questions(Project.load(project_path)))
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"Could not run Batch evaluation. {exc}", file=sys.stderr)
         return 1
     if base_url is not None or getattr(args, "api_key_env", None) or getattr(args, "model", None):
         print("Use --mode direct with --base-url, --api-key-env, or --model.", file=sys.stderr)
@@ -1914,11 +1928,19 @@ def cmd_workflow(args):
                 raise ValueError("--vault requires the direct workflow. Set evaluation mode to direct before using saved credentials.")
             if getattr(project.config.modality, "value", project.config.modality) != "text":
                 raise ValueError("The legacy Batch workflow supports text only.")
+            from chameleon.core.datasets import load_project_questions
+            from chameleon.cli.onboarding import _validate_batch_answers
+            _validate_batch_answers(load_project_questions(project))
             from chameleon.workflow import run_workflow
             result = run_workflow(args.project, args.projects_dir,
                 skip_distortion=args.skip_distortion, skip_evaluation=args.skip_evaluation,
                 skip_analysis=args.skip_analysis)
             return 0 if result.get("status") == "success" else 1
+        if not any((args.skip_distortion, args.skip_evaluation, args.skip_analysis, args.allow_unreviewed)):
+            from chameleon.cli.journeys import cmd_launch
+            prepared = argparse.Namespace(**vars(args))
+            prepared.yes, prepared.json = True, False
+            return cmd_launch(prepared)
         if not args.skip_distortion:
             result = _run_project_distortions(args, project.project_dir)
             if result.get("status") != "complete" or result.get("incomplete", 0):
@@ -2026,6 +2048,9 @@ def main(argv: Optional[List[str]] = None):
     init_parser.add_argument("--model", help="Model name")
     init_parser.add_argument("--provider", choices=providers, type=provider_name, help="Target provider for direct evaluation (default: openai, grok aliases xai)")
     init_parser.add_argument("--evaluation-mode", choices=("direct", "batch"), help="Evaluation mode for --yes (default: direct)")
+    from chameleon.preflight import LOCAL_SERVER_PRESETS
+    init_parser.add_argument("--local-server", choices=list(LOCAL_SERVER_PRESETS), help="Use an existing local OpenAI-compatible server; supply its loaded model ID")
+    init_parser.add_argument("--generator-local-server", choices=list(LOCAL_SERVER_PRESETS))
     init_parser.add_argument("--base-url", help="OpenAI-compatible API URL for direct evaluation with --yes")
     init_parser.add_argument("--api-key-env", metavar="ENV_NAME", help="Save the name of the target key variable for direct evaluation")
     init_parser.add_argument("--backend", "-b", choices=[b.value for b in BackendType], help="Backend type")
@@ -2149,6 +2174,63 @@ def main(argv: Optional[List[str]] = None):
         estimate_parser.add_argument(f"--{prefix}output-rate", type=float, help=f"Manual {role} output price in USD per million tokens; supply input rate too")
     estimate_parser.add_argument("--json", action="store_true")
     estimate_parser.set_defaults(func=cmd_estimate)
+    from chameleon.cli.journeys import cmd_questions, cmd_plan, cmd_launch, cmd_continue, cmd_pause, cmd_operations
+    questions_parser = add_command("questions", "Author a canonical question document or export immutable project questions")
+    source = questions_parser.add_mutually_exclusive_group()
+    source.add_argument("--project", "-p")
+    source.add_argument("--file", type=Path, help="Read an input document; --add appends and saves to this file")
+    questions_parser.add_argument("--add", action="store_true", help="Add one question from flags or interactive prompts")
+    questions_parser.add_argument("--add-file", action="append", type=Path, help="Merge an input questions file; repeatable")
+    questions_parser.add_argument("--export", type=Path, help="Save a canonical JSON input document")
+    questions_parser.add_argument("--question")
+    questions_parser.add_argument("--question-type", choices=("multiple_choice", "reference_answer"))
+    questions_parser.add_argument("--options", help='JSON choices for multiple choice, e.g. {"A":"Yes","B":"No"}')
+    questions_parser.add_argument("--answer", help="Correct choice label or exact literal reference answer")
+    questions_parser.add_argument("--question-id")
+    questions_parser.add_argument("--subject")
+    questions_parser.add_argument("--asset-path", type=Path)
+    questions_parser.add_argument("--invariants", help="What the media transform must preserve for the answer to stay correct")
+    questions_parser.add_argument("--json", action="store_true", help="Write the structured document to stdout without prompts")
+    questions_parser.set_defaults(func=cmd_questions)
+
+    plan_parser = add_command("plan", "Preview final settings, questions, request counts, tokens and costs without model calls")
+    plan_parser.add_argument("--project", "-p", required=True)
+    preview = plan_parser.add_mutually_exclusive_group()
+    preview.add_argument("--questions", type=int, default=5, help="Number of preview questions (default: 5)")
+    preview.add_argument("--all-questions", action="store_true")
+    plan_parser.add_argument("--refresh-prices", action="store_true", help="Explicitly fetch public prices; never calls a model")
+    for prefix, role in (("", "target"), ("generator-", "generator")):
+        for name in ("input-tokens", "output-tokens"):
+            plan_parser.add_argument(f"--{prefix}{name}", type=int, help=f"Assumed tokens per {role} request")
+        for name in ("input-rate", "output-rate"):
+            plan_parser.add_argument(f"--{prefix}{name}", type=float, help=f"Manual {role} USD price per million tokens; provide both rates")
+    plan_parser.add_argument("--json", action="store_true")
+    plan_parser.set_defaults(func=cmd_plan)
+
+    for name, action, description in (("launch", cmd_launch, "Check actual connections, generate variants, and stop for semantic review"),
+                                      ("continue", cmd_continue, "Continue saved work or evaluate after explicit semantic approval")):
+        operation_parser = add_command(name, description)
+        operation_parser.add_argument("--project", "-p", required=True)
+        if name == "continue":
+            operation_parser.add_argument("--operation", help="Saved operation ID; defaults to latest")
+        else:
+            operation_parser.add_argument("--estimate-file", type=Path, help="Accept a matching saved plan or estimate JSON, preserving its rates and token assumptions")
+        operation_parser.add_argument("--yes", "-y", action="store_true", help="Accept the displayed plan and small diagnostic requests; hosted charges may apply")
+        operation_parser.add_argument("--json", action="store_true", help="Machine-readable final state; requires --yes")
+        operation_parser.add_argument("--vault", action="store_true", help="Unlock credentials scoped to each exact provider destination")
+        operation_parser.set_defaults(func=action)
+    pause_parser = add_command("pause", "Request a cooperative pause at the next saved request boundary")
+    pause_parser.add_argument("--project", "-p", required=True)
+    pause_parser.add_argument("--operation", help="Operation ID; defaults to latest")
+    pause_parser.add_argument("--json", action="store_true")
+    pause_parser.set_defaults(func=cmd_pause)
+    operations_parser = add_command("operations", "Inspect durable pipeline state and redacted event logs")
+    operations_parser.add_argument("--project", "-p", required=True)
+    operations_parser.add_argument("--operation", help="Operation ID; omit to list all")
+    operations_parser.add_argument("--logs", action="store_true", help="Include saved events; requires --operation")
+    operations_parser.add_argument("--limit", type=int, default=100)
+    operations_parser.add_argument("--json", action="store_true")
+    operations_parser.set_defaults(func=cmd_operations)
     modules_parser = add_command("modules", "List executable modality modules")
     modules_parser.add_argument("--json", action="store_true", help="Machine-readable output")
     modules_parser.set_defaults(func=cmd_modules)
@@ -2170,6 +2252,7 @@ def main(argv: Optional[List[str]] = None):
     for role in ("generator", "target"):
         settings_parser.add_argument(f"--{role}-provider", choices=(generator_providers if role == "generator" else providers), type=(distortion_provider_id if role == "generator" else provider_name))
         settings_parser.add_argument(f"--{role}-model")
+        settings_parser.add_argument(f"--{role}-local-server", choices=list(LOCAL_SERVER_PRESETS))
         settings_parser.add_argument(f"--{role}-base-url")
         settings_parser.add_argument(f"--{role}-api-key-env", help="Environment variable name, never a secret value")
     settings_parser.add_argument("--json", action="store_true")
@@ -2203,6 +2286,8 @@ def main(argv: Optional[List[str]] = None):
     connect_parser.add_argument("--provider", choices=generator_providers, type=distortion_provider_id)
     connect_parser.add_argument("--model")
     connect_parser.add_argument("--base-url")
+    connect_parser.add_argument("--local-server", choices=list(LOCAL_SERVER_PRESETS))
+    connect_parser.add_argument("--json", action="store_true", help="Print the actual diagnostic receipt as JSON")
     connect_parser.add_argument("--api-key-env")
     connect_parser.add_argument("--vault", action="store_true", help="Unlock the encrypted vault for this exact provider/endpoint")
     connect_parser.set_defaults(func=cmd_connect)

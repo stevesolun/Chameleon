@@ -428,7 +428,7 @@ class CliReleaseTests(unittest.TestCase):
 
     def test_settings_and_status_remain_usable_while_repairing_source_data(self):
         project = self.create()
-        (project.original_data_dir / "questions.csv").write_text("incorrect,columns\n1,2\n", encoding="utf-8")
+        (project.original_data_dir / "questions.json").write_text('{"schema_version":"invalid","questions":[]}', encoding="utf-8")
         settings = json.loads(self.ok("settings", "-p", "run", "--variants", "20", "--json"))
         self.assertEqual(settings["variants"], 20)
         self.assertEqual(settings["plan"]["status"], "unavailable")

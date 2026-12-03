@@ -18,10 +18,10 @@ def _project(args):
 
 def project_request_plan(project, settings):
     """Count the fixed source questions without making model requests."""
-    from chameleon.core.datasets import load_original_files
+    from chameleon.core.datasets import load_project_questions
     from chameleon.core.design import benchmark_plan
     try:
-        originals = load_original_files(sorted(project.original_data_dir.glob("*.csv")))
+        originals = load_project_questions(project)
     except (ValueError, TypeError, OSError):
         # Settings and status must remain usable while repairing imported data.
         return {"status": "unavailable", "reason": "Run validate to repair the project's original data before estimating requests."}
@@ -46,6 +46,10 @@ def _connection_options(args, prefix):
         value = getattr(args, f"{prefix}_{field}", None)
         if value is not None:
             result[field] = value
+    preset = getattr(args, f"{prefix}_local_server", None)
+    if preset is not None:
+        from chameleon.cli.journeys import apply_local_preset
+        result["provider"], result["base_url"] = apply_local_preset(result.get("provider"), result.get("base_url"), preset)
     return result or None
 
 
@@ -86,7 +90,8 @@ def cmd_review(args):
     try:
         kernel, project = _project(args)
         if args.import_file:
-            frame = pd.read_csv(args.import_file, keep_default_na=False, dtype={"question_id": str, "distortion_id": str})
+            frame = pd.read_csv(args.import_file, keep_default_na=False, dtype={key: str for key in (
+                "question_id", "distortion_id", "answer", "raw_model_answer", "target_model_answer", "options_json", "question_type")})
             kernel.save_variants(project, frame)
             if not args.json:
                 print("Imported variants. Changed content requires a new review; approval claims in the import are not trusted.")
@@ -139,39 +144,33 @@ def cmd_report(args):
 
 
 def cmd_connect(args):
-    """A deliberate diagnostic action, never an implicit paid discovery call."""
+    """Show an actual provider response from one explicit diagnostic request."""
+    import contextlib
+    import io
+    from chameleon.cli.journeys import apply_local_preset, probe_role, print_probe
     try:
         kernel, project = _project(args)
-        user = project.get_user_config()
+        settings = kernel.get_settings(project)
+        saved = project.get_user_config()
+        provider, endpoint = apply_local_preset(args.provider, args.base_url, getattr(args, "local_server", None))
         if args.role == "generator":
-            settings = user.get("distortion", {}).get("engine", {})
-            provider, base_url, key_name = generator_target_settings(settings, provider=args.provider, base_url=args.base_url, api_key_env=args.api_key_env)
-            model = args.model or settings.get("model_name")
+            prior = saved.get("distortion", {}).get("engine", {})
+            provider, endpoint, key_name = generator_target_settings(prior, provider=provider, base_url=endpoint, api_key_env=args.api_key_env)
         else:
-            settings = user.get("target_model", {})
-            provider, base_url, key_name = direct_target_settings(settings, provider=args.provider, base_url=args.base_url, api_key_env=args.api_key_env)
-            model = args.model or settings.get("name")
-        api_key = project_api_key(project.project_dir, key_name, provider=provider, base_url=base_url, vault=getattr(args, "vault", False))
-        modality = getattr(project.config.modality, "value", project.config.modality)
-        if args.role == "target" and modality != "text":
-            from chameleon.media.assets import load_media_original_files, project_asset
-            from chameleon.models.multimodal import create_multimodal_adapter
-            originals = load_media_original_files(sorted(project.original_data_dir.glob("*.csv")), asset_root=project.project_dir)
-            original = originals.iloc[0]
-            asset = project_asset(project, original.asset_path, original.get("asset_sha256"))
-            print(f"Sending one {modality} diagnostic request with the first original question and asset to {provider} / {model}. Provider charges may apply.", flush=True)
-            with create_multimodal_adapter(model, provider=provider, modality=modality, base_url=base_url, api_key=api_key,
-                                          settings=kernel.get_settings(project).get("transport")) as adapter:
-                response = adapter(original.question, json.loads(original.answer_options),
-                                   [{"path": asset, "sha256": original.get("asset_sha256")}])
+            prior = saved.get("target_model", {})
+            provider, endpoint, key_name = direct_target_settings(prior, provider=provider, base_url=endpoint, api_key_env=args.api_key_env)
+        connection = {"provider": provider, "base_url": endpoint,
+                      "model": args.model or settings[args.role]["model"], "api_key_env": key_name}
+        quiet = getattr(args, "json", False)
+        if not quiet:
+            print("Sending one diagnostic request. Hosted provider charges may apply.", flush=True)
+        with contextlib.redirect_stdout(io.StringIO()) if quiet else contextlib.nullcontext():
+            receipt, _ = probe_role(project, settings, args.role, vault=getattr(args, "vault", False), connection=connection)
+        if quiet:
+            print(json.dumps(receipt, indent=2, ensure_ascii=False, allow_nan=False))
         else:
-            from chameleon.models.providers import create_target_adapter
-            print(f"Sending one text diagnostic request to {provider} / {model}. Provider charges may apply.", flush=True)
-            with create_target_adapter(model, provider=provider, base_url=base_url, api_key=api_key) as adapter:
-                response = adapter.complete([{"role": "user", "content": "Reply with the word OK."}])
-        if not response.strip():
-            raise ValueError("The selected model returned no text.")
-        print("Connection verified: the selected model returned text. This verifies one request, not benchmark accuracy or semantic validity.")
+            print_probe(args.role, receipt)
+            print("This verifies one request, not benchmark accuracy or semantic validity.")
         return 0
     except (ValueError, TypeError, OSError, ImportError, NotImplementedError, ValidationError) as exc:
         print(f"Connection check failed. {exc}", file=sys.stderr)
@@ -227,31 +226,37 @@ def cmd_runs(args):
         return 1
 
 
+def estimate_arguments(args):
+    """Validate shared cost-preview overrides without making requests."""
+    import math
+    assumptions, rates = {}, {}
+    for role, prefix in (("target", ""), ("generator", "generator_")):
+        selected = {}
+        for name in ("input_tokens", "output_tokens"):
+            value = getattr(args, prefix + name, None)
+            if value is not None:
+                if value < 0:
+                    raise ValueError("Token assumptions must be nonnegative integers.")
+                selected[name] = value
+        if selected:
+            assumptions[role] = selected
+        input_rate, output_rate = (getattr(args, prefix + name, None) for name in ("input_rate", "output_rate"))
+        if (input_rate is None) != (output_rate is None):
+            raise ValueError(f"Supply both input and output rates for the {role} model, in USD per million tokens.")
+        if input_rate is not None:
+            if any(not math.isfinite(rate) or rate < 0 for rate in (input_rate, output_rate)):
+                raise ValueError("Manual rates must be finite nonnegative USD amounts per million tokens.")
+            rates[role] = {"input_per_million": input_rate, "output_per_million": output_rate, "currency": "USD"}
+    return assumptions or None, rates or None
+
+
 def cmd_estimate(args):
     """Quote both model roles with explicit assumptions and pricing provenance."""
-    import math
     from chameleon.cli.reporting import render_estimate
     try:
         from chameleon.models.pricing import estimate_project
         _, project = _project(args)
-        assumptions, rates = {}, {}
-        for role, prefix in (("target", ""), ("generator", "generator_")):
-            selected = {}
-            for name in ("input_tokens", "output_tokens"):
-                value = getattr(args, prefix + name)
-                if value is not None:
-                    if value < 0:
-                        raise ValueError("Token assumptions must be nonnegative integers.")
-                    selected[name] = value
-            if selected:
-                assumptions[role] = selected
-            input_rate, output_rate = (getattr(args, prefix + name) for name in ("input_rate", "output_rate"))
-            if (input_rate is None) != (output_rate is None):
-                raise ValueError(f"Supply both input and output rates for the {role} model, in USD per million tokens.")
-            if input_rate is not None:
-                if any(not math.isfinite(rate) or rate < 0 for rate in (input_rate, output_rate)):
-                    raise ValueError("Manual rates must be finite nonnegative USD amounts per million tokens.")
-                rates[role] = {"input_per_million": input_rate, "output_per_million": output_rate, "currency": "USD"}
+        assumptions, rates = estimate_arguments(args)
         estimate = estimate_project(project, refresh_prices=args.refresh_prices,
                                     token_assumptions=assumptions or None, manual_rates=rates or None)
         print(json.dumps(estimate, indent=2, ensure_ascii=False, allow_nan=False) if args.json else render_estimate(estimate))

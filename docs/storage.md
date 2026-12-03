@@ -4,11 +4,39 @@ Chameleon keeps setup drafts and optional saved API keys in your local Projects 
 
 ## Continue an unfinished setup
 
-The dashboard automatically saves setup choices, pasted questions, uploaded manifests and uploaded assets as you work. Reopening the browser or restarting the server restores the draft. The saved timestamp appears above setup. Finish editing a field or move to the next step, then check that the saved timestamp updated before closing the page.
+The dashboard automatically saves setup choices, pasted questions, uploaded manifests and uploaded assets as you work. Manual-builder questions and editor fields are part of this draft. Select **Add question** or **Update question** to put the current editor contents into the benchmark dataset. Reopening the browser or restarting the server restores the draft. The saved timestamp appears above setup. Finish editing a field or move to the next step, then check that the saved timestamp updated before closing the page.
 
 Use **Discard saved setup draft** to start over. **Remove saved questions file** and **Remove saved assets** remove retained uploads. Creating a project clears its unchanged setup draft after the project has been saved. Each Projects directory has one setup draft; if another session changes it, the dashboard asks you to reload instead of overwriting the newer version.
 
 Draft settings are JSON in `Projects/.chameleon/setup.json`; uploads are stored in `Projects/.chameleon/draft_uploads/`. API-key fields and passphrases are excluded from drafts. Drafts, CSV files, media and reports are ordinary local files, not encrypted by the credential vault. Chameleon restricts storage permissions on systems that support them.
+
+After creation, new projects keep their authoritative question document in
+`original_data/questions.json`, using schema `chameleon-questions-v1`. It records
+question IDs, types, text, choices, correct answers and any media fields. The
+adjacent `questions.csv` is a compatibility mirror; editing that mirror does not
+override the JSON document. Older projects without JSON still load their CSV
+inputs. Completed runs keep their own input snapshots and fingerprints.
+
+Each new project also has a `config/` folder with a portable `current.json`
+configuration snapshot, a README and an empty `.env.example`. The root
+`project_config.yaml` and `config.yaml` remain the authoritative settings.
+Chameleon refreshes the snapshot when it saves settings; after editing those
+YAML files yourself, call `project.export_configuration()` or save settings in
+the app to refresh it. Configuration downloads compute the current settings
+directly. These exports exclude API keys, vault data and `.env` contents.
+
+Every direct evaluation has its own folder under `results/direct/RUN_ID/`.
+`results.csv` contains all planned question/variation rows, and `failures.csv`
+contains incorrect, invalid and missing responses. Their `is_correct` column
+uses `1` for correct, `0` for incorrect and an empty field for failed or
+unanswered requests; `evaluation_status` distinguishes those cases. Read
+`expected_answer` and `model_answer` as text when importing a CSV so literal
+answers such as `001` keep their leading zeros.
+
+The run's `final_report/REPORT.md` links to its CSV evidence and accompanies
+`final_report/score.json`. Root-level `REPORT.md` and `score.json` remain for
+existing integrations. Keep the complete run directory to preserve relative
+links, input snapshots, journals and report evidence when copying or sharing it.
 
 ## Save keys in the dashboard
 
@@ -42,7 +70,7 @@ For an authenticated compatible server, bind the entry to its URL:
 chameleon keys set --provider openai-compatible --base-url http://localhost:1234/v1
 ```
 
-`--vault` is available on `connect`, `distort`, direct `evaluate`, and direct `workflow`. It unlocks the matching entry for the command. A media-only distortion run needs no generator key. The CLI will not fall back to echoed secret input when there is no terminal.
+`--vault` is available on `connect`, `launch`, `continue`, `distort`, direct `evaluate`, and direct `workflow`. It unlocks the matching entry for the command. A media-only distortion run needs no generator key. The CLI will not fall back to echoed secret input when there is no terminal.
 
 Automation can inject `CHAMELEON_VAULT_PASSPHRASE` through its secret-management mechanism. This also enables vault lookup without an interactive passphrase prompt. The provider key remains in the vault. Passphrases and API keys are not accepted as literal command-line arguments.
 

@@ -30,11 +30,26 @@ def field(app, kind, label):
     return next(item for item in getattr(app, kind) if item.label == label)
 
 
+def wait_for_operation(app, project):
+    """Observe the worker's terminal state before checking UI/report outcomes."""
+    from chameleon.operations import operation_status, wait_operation
+    current = operation_status(project)
+    assert current is not None
+    finished = wait_operation(project, current["operation_id"], timeout=30)
+    assert not finished["active_worker"], finished
+    app.run(timeout=30)
+    assert not app.exception
+
+
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
     pytest.importorskip("streamlit")
     from streamlit.testing.v1 import AppTest
     import chameleon.ui
+
+    # Native-provider connection probes validate the selected credential before
+    # invoking the mocked SDK, just as the real wizard does.
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-native-key")
 
     kernel = BenchmarkKernel(tmp_path)
     project = kernel.create_project(QUESTIONS, "release", "test-model", [0, 1], 1)
@@ -70,10 +85,11 @@ def adapters(monkeypatch):
     return calls
 
 
-def generate(app):
+def generate(app, project):
     assert button(app, "Generate missing variants").disabled
     app.checkbox(key="generation_consent_release_openai_None_test-model").check().run(timeout=30)
     button(app, "Generate missing variants").click().run(timeout=30)
+    wait_for_operation(app, project)
     assert not app.exception
     assert any("Variants generated" in item.value for item in app.success)
     app.selectbox(key="variant_release_q1").select(1).run(timeout=30)
@@ -91,7 +107,7 @@ def review(app, decision="Approve this variant"):
 def test_complete_ui_journey_reject_edit_approve_connect_evaluate_report(workspace, adapters):
     app, kernel, project = workspace
     assert button(app, "Run benchmark").disabled
-    generate(app)
+    generate(app, project)
     assert len(adapters["generate"]) == 1
     assert button(app, "Approve this variant").disabled
     review(app, "Reject this variant")
@@ -110,6 +126,7 @@ def test_complete_ui_journey_reject_edit_approve_connect_evaluate_report(workspa
     assert any("Connection verified" in item.value for item in app.success)
     app.checkbox(key="evaluation_consent_release_openai_None_test-model").check().run(timeout=30)
     button(app, "Run benchmark").click().run(timeout=30)
+    wait_for_operation(app, project)
     assert not app.exception
     assert len(adapters["evaluate"]) == 2
     summary = json.loads((kernel.latest_report(project) / "score.json").read_text(encoding="utf-8"))
@@ -126,6 +143,7 @@ def test_ui_incomplete_generation_can_be_repaired_without_losing_baseline(worksp
                         TargetAdapter({}, complete_fn=lambda messages: ""))
     app.checkbox(key="generation_consent_release_openai_None_test-model").check().run(timeout=30)
     button(app, "Generate missing variants").click().run(timeout=30)
+    wait_for_operation(app, project)
     assert not app.exception
     assert any("Some variants are missing" in item.value for item in app.warning)
     app.selectbox(key="variant_release_q1").select(1).run(timeout=30)
@@ -147,6 +165,7 @@ def test_ui_repairs_multiple_missing_slots_one_at_a_time_then_runs(workspace, ad
     app.run(timeout=30)
     app.checkbox(key="generation_consent_release_openai_None_test-model").check().run(timeout=30)
     button(app, "Generate missing variants").click().run(timeout=30)
+    wait_for_operation(app, project)
     assert kernel.load_variants(project).distorted_question.eq("").sum() == 2
     app.selectbox(key="variant_release_q1").select(1).run(timeout=30)
     field(app, "text_area", "Question presented to the model").set_value(REWRITE).run(timeout=30)
@@ -164,6 +183,7 @@ def test_ui_repairs_multiple_missing_slots_one_at_a_time_then_runs(workspace, ad
     review(app)
     app.checkbox(key="evaluation_consent_release_openai_None_test-model").check().run(timeout=30)
     button(app, "Run benchmark").click().run(timeout=30)
+    wait_for_operation(app, project)
     assert not app.exception
     assert len(adapters["evaluate"]) == 3
     summary = json.loads((kernel.latest_report(project) / "score.json").read_text(encoding="utf-8"))
@@ -172,7 +192,7 @@ def test_ui_repairs_multiple_missing_slots_one_at_a_time_then_runs(workspace, ad
 
 def test_ui_design_change_requires_archive_and_preserves_saved_results(workspace, adapters):
     app, kernel, project = workspace
-    generate(app)
+    generate(app, project)
     original = (project.distorted_data_dir / "distortions_complete.csv").read_bytes()
     sentinel = project.results_dir / "prior-result.txt"
     sentinel.write_text("retained")
@@ -205,7 +225,7 @@ def test_ui_connection_failure_is_recoverable_without_starting_benchmark(workspa
 
 def test_ui_api_failures_save_explainable_report_with_score_withheld(workspace, adapters, monkeypatch):
     app, kernel, project = workspace
-    generate(app)
+    generate(app, project)
     review(app)
     import chameleon.evaluation.direct
     failed_requests = []
@@ -216,6 +236,7 @@ def test_ui_api_failures_save_explainable_report_with_score_withheld(workspace, 
                         TargetAdapter({"adapter": "release-test", "provider": "openai", "generation_settings": "fixture"}, answer_fn=failed_answer))
     app.checkbox(key="evaluation_consent_release_openai_None_test-model").check().run(timeout=30)
     button(app, "Run benchmark").click().run(timeout=30)
+    wait_for_operation(app, project)
     assert not app.exception
     assert any(item.label == "Chameleon Score" and item.value == "Withheld" for item in app.metric)
     report = kernel.latest_report(project)
@@ -232,7 +253,7 @@ def test_ui_api_failures_save_explainable_report_with_score_withheld(workspace, 
 def test_ui_every_modality_exposes_actual_axis_transform_and_parameter_controls(workspace):
     app, _, _ = workspace
     assert set(app.selectbox(key="new_modality").options) == {
-        "Text multiple choice", "Images", "Audio", "Video", "Time series", "Sensor data",
+        "Text questions", "Images", "Audio", "Video", "Time series", "Sensor data",
     }
     for modality in ("image", "audio", "video", "time_series", "sensor"):
         app.selectbox(key="new_modality").select(modality).run(timeout=30)
