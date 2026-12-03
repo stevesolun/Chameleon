@@ -115,7 +115,7 @@ media = [
 ]
 
 all = [
-    "chameleon-eval[analysis,openai,mistral,anthropic,media]",
+    "chameleon-eval[analysis,openai,mistral,anthropic,media,providers]",
 ]
 
 # Development dependencies

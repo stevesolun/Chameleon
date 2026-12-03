@@ -254,14 +254,18 @@ class MediaModule:
                 raise ValueError("Media variants must preserve dimensions, sample layout, and the numeric time/index column.")
         return data
 
-    def generate_variants(self, project, *, model, api_key=None, provider="openai", base_url=None, progress_callback=None):
+    def generate_variants(self, project, *, model, api_key=None, provider="openai", base_url=None,
+                          progress_callback=None, event_callback=None):
         from chameleon.core.design import ensure_trial_indices
-        from chameleon.distortion.generator import _checkpoint_version, _rewrite, _write_checkpoint
+        from chameleon.distortion.generator import MAX_ATTEMPTS, _checkpoint_version, _rewrite, _write_checkpoint
         from chameleon.models.providers import create_target_adapter, normalize_provider, PROVIDER_SPECS
+        from chameleon.models.pricing import estimate_measured_usage, estimate_project
+        from chameleon.runs import RunJournal, row_identity
         originals = self._originals(project)
         settings = self._settings(project)
         path = project.distorted_data_dir / "distortions_complete.csv"
         version = _checkpoint_version(path)
+        resumed_from_checkpoint = version is not None
         expected = self._new_rows(project, originals, settings)
         data = expected
         if path.exists():
@@ -283,18 +287,39 @@ class MediaModule:
                     project_asset(project, row.asset_path, row.asset_sha256)
         data = ensure_trial_indices(data, variants=project.config.distortion_config.distortions_per_question)
         questions_needed = data.question_mu.gt(0) & data.distorted_question.astype(str).str.strip().eq("")
+        assets_needed = data.media_mu.gt(0) & data.asset_path.astype(str).str.strip().eq("")
+        pending = questions_needed | assets_needed
+        # The editable CSV is authoritative. A user can repair a failed rewrite
+        # without invoking a model again; discard the stale failure in that case.
+        data.loc[~pending, "generation_error"] = ""
         if questions_needed.any():
-            if provider == "mistral":
-                raise ValueError("Media question rewriting uses a shared provider adapter. Choose OpenAI, Claude, Gemini, Grok, OpenRouter, or an OpenAI-compatible server.")
             provider = normalize_provider(provider, base_url)
             connection = create_target_adapter(model=model, provider=provider, base_url=base_url, api_key=api_key)
         else:
             connection = nullcontext(None)
-        total = int(data.miu.ne(0).sum())
+        total = int(pending.sum())
         done, errors = 0, {}
         suffix = {"image": ".png", "audio": ".wav", "video": ".mp4", "time_series": ".csv", "sensor": ".csv"}[self.module_id]
         version = _write_checkpoint(path, data, version)
-        with connection as adapter:
+        generation_run = None
+        quote = None
+        journal_context = nullcontext(None)
+        if total:
+            run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]
+            generation_run = project.results_dir / "generation" / run_id
+            configuration = {"provider": provider if questions_needed.any() else "local",
+                             "model": model if questions_needed.any() else None, "base_url": base_url,
+                             "modality": self.module_id, "experiment": settings,
+                             "prompt_version": "chameleon-paraphrase-v2", "max_attempts": MAX_ATTEMPTS,
+                             "max_transform_attempts": MAX_MEDIA_ATTEMPTS,
+                             "resumed_from_checkpoint": resumed_from_checkpoint,
+                             "skipped_completed_variants": int((data.miu.ne(0) & ~pending).sum())}
+            if questions_needed.any():
+                quote = estimate_project(project, connection_overrides={"generator": {
+                    "provider": provider, "model": model, "base_url": base_url}})
+            journal_context = RunJournal(generation_run, kind="generation", inputs=data.loc[pending],
+                                         configuration=configuration, event_callback=event_callback, cost_estimate=quote)
+        with journal_context as journal, connection as adapter:
             for qid, group in data.groupby("question_id", sort=False):
                 for level, level_rows in group.groupby("miu", sort=False):
                     if not level:
@@ -302,7 +327,24 @@ class MediaModule:
                     used_words = set(level_rows.distorted_question.astype(str).str.strip().str.casefold()) - {""}
                     used_media = set(level_rows.asset_sha256.astype(str)) - {""}
                     for index in level_rows.index:
+                        if not pending.at[index]:
+                            continue
                         record = data.loc[index]
+                        identity = row_identity(record)
+                        public_slot = {"question_id": str(qid), "miu": float(level),
+                                       "distortion_id": str(record.distortion_id),
+                                       "trial_index": int(record.trial_index)}
+                        journal.start_row(identity, **public_slot)
+
+                        def record_attempt(details):
+                            details = dict(details)
+                            event = details.pop("event")
+                            telemetry = details.get("telemetry")
+                            estimate = estimate_measured_usage(quote, telemetry, role="generator")
+                            if estimate is not None:
+                                details["telemetry"] = {**telemetry, "cost_estimate": estimate}
+                            journal.event(event, row_id=identity, **public_slot, **details)
+
                         slot = int(record.trial_index) - 1
                         provenance = json.loads(record.provenance_json)
                         row_errors = []
@@ -320,9 +362,14 @@ class MediaModule:
                                         seed_text += f":retry:{attempt}"
                                     seed = int.from_bytes(hashlib.sha256(seed_text.encode()).digest()[:4], "big")
                                     destination = project.project_dir / "media_assets" / (uuid4().hex + "-" + filename)
+                                    journal.event("transformation_started", row_id=identity, **public_slot,
+                                                  transform=settings["transform"], attempt=attempt + 1)
                                     try:
                                         detail = transform_asset(source, destination, self.module_id, settings["transform"], float(level), seed, settings["parameters"])
                                     except ValueError as exc:
+                                        journal.event("transformation_failed", row_id=identity, **public_slot,
+                                                      transform=settings["transform"], attempt=attempt + 1,
+                                                      error_type=type(exc).__name__)
                                         # Quantized pixels/samples can collapse
                                         # a valid strength to a no-op. Try a
                                         # different reproducible seed, bounded.
@@ -335,6 +382,9 @@ class MediaModule:
                                     digest = sha256_file(destination)
                                     if digest in used_media and settings["axis"] != "joint":
                                         destination.unlink(missing_ok=True)
+                                        journal.event("transformation_rejected", row_id=identity, **public_slot,
+                                                      transform=settings["transform"], attempt=attempt + 1,
+                                                      error_type="DuplicateMediaVariant")
                                         if attempt + 1 < MAX_MEDIA_ATTEMPTS:
                                             continue
                                         raise ValueError(f"Duplicate media variants at one μ after {MAX_MEDIA_ATTEMPTS} attempts. Reduce variant count or choose another transform.")
@@ -348,6 +398,13 @@ class MediaModule:
                                 data.at[index, "asset_path"] = destination.relative_to(project.project_dir).as_posix()
                                 data.at[index, "asset_sha256"] = digest
                                 provenance.append(detail)
+                                # Save the asset independently before a provider
+                                # call or callback can interrupt question work.
+                                data.at[index, "provenance_json"] = json.dumps(provenance, sort_keys=True)
+                                version = _write_checkpoint(path, data, version)
+                                journal.event("transformation_completed", row_id=identity, **public_slot,
+                                              transform=settings["transform"], attempt=attempt + 1,
+                                              asset_sha256=digest, provenance=detail)
                             if data.at[index, "asset_sha256"]:
                                 used_media.add(data.at[index, "asset_sha256"])
                         except (ValueError, OSError, ImportError, subprocess.SubprocessError) as exc:
@@ -355,7 +412,8 @@ class MediaModule:
                             errors[type(exc).__name__] = errors.get(type(exc).__name__, 0) + 1
                         try:
                             if record.question_mu and not record.distorted_question.strip():
-                                rewritten, reason = _rewrite(adapter, record.question_text, level, slot + 1, used_words)
+                                rewritten, reason = _rewrite(adapter, record.question_text, level, slot + 1, used_words,
+                                                             attempt_callback=record_attempt)
                                 if not rewritten:
                                     raise ValueError("Question rewrite failed validation: " + reason)
                                 data.at[index, "distorted_question"] = rewritten
@@ -372,10 +430,20 @@ class MediaModule:
                             errors[type(exc).__name__] = errors.get(type(exc).__name__, 0) + 1
                         data.at[index, "generation_error"] = "; ".join(row_errors)[:300]
                         data.at[index, "provenance_json"] = json.dumps(provenance, sort_keys=True)
+                        version = _write_checkpoint(path, data, version)
+                        result = {"evaluation_status": "api_error" if row_errors else "completed",
+                                  "is_correct": None, "distorted_question": data.at[index, "distorted_question"],
+                                  "asset_path": data.at[index, "asset_path"], "asset_sha256": data.at[index, "asset_sha256"],
+                                  "generation_error": data.at[index, "generation_error"]}
+                        commit = journal.fail_row if row_errors else journal.complete_row
+                        # Provider usage is counted on attempt events. Local
+                        # transformations make no API call and report no tokens.
+                        commit(identity, result, telemetry=None)
                         done += 1
                         if progress_callback is not None:
                             progress_callback(done, total)
-                version = _write_checkpoint(path, data, version)
+            if journal is not None:
+                journal.finish("incomplete" if errors else "complete")
         if questions_needed.any():
             env_name = PROVIDER_SPECS[provider]["api_key_env"]
             project.update_user_config({"distortion": {"engine": {"vendor": provider, "provider": provider, "model_name": model,
@@ -383,10 +451,14 @@ class MediaModule:
         incomplete = int((data.distorted_question.astype(str).str.strip().eq("") | data.asset_path.astype(str).str.strip().eq("") | data.generation_error.astype(str).str.strip().ne("")).sum())
         if not incomplete:
             self.validate_variants(project, data)
-        return {"status": "incomplete" if incomplete else "complete", "incomplete": incomplete, "output_file": str(path), "errors": errors}
+        return {"status": "incomplete" if incomplete else "complete", "incomplete": incomplete,
+                "output_file": str(path), "errors": errors,
+                "run_id": generation_run.name if generation_run is not None else None,
+                "run_directory": str(generation_run) if generation_run is not None else None}
 
     def evaluate(self, project, *, data=None, model=None, provider=None, base_url=None, api_key=None,
-                 answer_fn=None, progress_callback=None, require_review=True):
+                 answer_fn=None, progress_callback=None, require_review=True,
+                 resume_run_id=None, event_callback=None, cost_estimate=None):
         from chameleon.benchmark import write_benchmark_report
         from chameleon.models.answers import ANSWER_PARSER_VERSION, parse_choice
         from chameleon.models.multimodal import create_multimodal_adapter
@@ -413,51 +485,28 @@ class MediaModule:
         result = validate_review_bindings(result, strict=require_review)
         if result.semantic_review.eq("rejected").any() or (require_review and not result.semantic_review.isin(["approved", "baseline"]).all()):
             raise ValueError("Approve every media variant against its task invariants before running.")
-        adapter = create_multimodal_adapter(model, provider=provider, modality=self.module_id, base_url=base_url, api_key=api_key, answer_fn=answer_fn,
-                                           settings=project.get_user_config().get("transport"))
-        records = []
-        with adapter:
-            # Refuse unsupported formats, oversized assets and changed bytes
-            # before sending any request from this experiment.
-            for asset_row in result.drop_duplicates(["asset_path", "asset_sha256"]).itertuples(index=False):
-                asset = project_asset(project, asset_row.asset_path, asset_row.asset_sha256)
-                adapter.validate_assets([{"path": str(asset), "sha256": asset_row.asset_sha256}])
-            for index, row in result.iterrows():
-                options = json.loads(row.options_json)
-                asset = project_asset(project, row.asset_path, row.asset_sha256)
-                record = {"target_model_name": model, "target_model_answer": "", "raw_model_answer": "", "is_correct": None,
-                          "evaluation_status": "api_error", "evaluation_error": "", "answer_format_valid": None,
-                          "answer_parse_status": "not_evaluated"}
-                try:
-                    raw = adapter(row.distorted_question, options, [{"path": str(asset), "sha256": row.asset_sha256}])
-                    if not isinstance(raw, str):
-                        raise TypeError("Target adapter must return a string.")
-                    parsed = parse_choice(raw, options, answer_policy)
-                    answer = parsed.label
-                    record.update(raw_model_answer=raw, target_model_answer=answer, is_correct=answer == row.answer,
-                                  evaluation_status="completed" if answer else "invalid_answer",
-                                  answer_format_valid=parsed.format_compliant, answer_parse_status=parsed.status)
-                except Exception as exc:
-                    record["evaluation_error"] = type(exc).__name__
-                records.append(record)
-                if progress_callback is not None:
-                    progress_callback(index + 1, len(result))
-        for column in records[0]:
-            result[column] = [record[column] for record in records]
-        result["is_correct"] = pd.array(result.is_correct, dtype="boolean")
-        result["answer_format_valid"] = pd.array(result.answer_format_valid, dtype="boolean")
-        result["answer_policy"] = answer_policy
-        result["answer_parser_version"] = ANSWER_PARSER_VERSION
-        result["target_provider"] = adapter.metadata.get("provider", provider)
-        result["adapter"] = adapter.metadata.get("adapter", "multimodal")
-        result["routed_model"] = adapter.metadata.get("routed_model", model)
-        result["prompt_version"] = adapter.metadata.get("prompt_version", "chameleon-multimodal-v1")
-        result["generation_settings"] = adapter.metadata.get("generation_settings", "Independent multimodal requests")
-        result["evaluated_at"] = datetime.now(timezone.utc).isoformat()
-        result["response_source"] = "target_evaluation"
-        result.attrs["run_metadata"] = {**adapter.metadata, "experiment": self._settings(project), "modality": self.module_id,
-                                        "answer_policy": answer_policy, "answer_parser_version": ANSWER_PARSER_VERSION}
-        from chameleon.core.experiment import get_experiment_settings
-        result.attrs["experiment_settings"] = get_experiment_settings(project)
-        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]
-        return write_benchmark_report(result, project.results_dir / "direct" / run_id)
+        from chameleon.runs import RunJournal, run_directory, evaluation_configuration, finalize_evaluation, evaluate_rows, checkpoint_adapter
+        configuration = evaluation_configuration(project, model, provider, base_url, answer_policy, require_review)
+        from chameleon.runs import validate_run_estimate
+        cost_estimate = validate_run_estimate(project, cost_estimate, configuration, resume_run_id)
+        with RunJournal(run_directory(project, resume_run_id), inputs=result, configuration=configuration,
+                        resume=resume_run_id is not None, event_callback=event_callback, cost_estimate=cost_estimate) as journal:
+            if journal.pending_row_ids:
+                adapter = create_multimodal_adapter(model, provider=provider, modality=self.module_id,
+                                                   base_url=base_url, api_key=api_key, answer_fn=answer_fn,
+                                                   settings=project.get_user_config().get("transport"))
+                journal.manifest["adapter_metadata"] = adapter.metadata
+            else:
+                adapter = checkpoint_adapter(journal)
+            with adapter:
+                # Validate every asset before the first network request.
+                for asset_row in result.drop_duplicates(["asset_path", "asset_sha256"]).itertuples(index=False):
+                    asset = project_asset(project, asset_row.asset_path, asset_row.asset_sha256)
+                    adapter.validate_assets([{"path": str(asset), "sha256": asset_row.asset_sha256}])
+                result = evaluate_rows(
+                    result, adapter, model, answer_policy,
+                    lambda row: adapter(row.distorted_question, json.loads(row.options_json),
+                                        [{"path": str(project_asset(project, row.asset_path, row.asset_sha256)), "sha256": row.asset_sha256}]),
+                    journal=journal, progress_callback=progress_callback,
+                )
+            return finalize_evaluation(project, result, journal, self.module_id)

@@ -147,7 +147,7 @@ def test_direct_evaluation_selects_custom_endpoint_and_routes_credentials(tmp_pa
     monkeypatch.setenv("LOCAL_MODEL_API_KEY", "local-test-secret")
     calls = []
 
-    def fake_run(self, project, model, base_url, api_key, progress_callback, provider, require_review):
+    def fake_run(self, project, model, base_url, api_key, progress_callback, provider, require_review, **kwargs):
         assert require_review is True
         calls.append((project.project_dir, model, base_url, api_key, provider))
         report = tmp_path / "REPORT.md"
@@ -204,7 +204,7 @@ def test_native_provider_settings_and_credential_isolation(tmp_path, monkeypatch
 
     calls = []
 
-    def fake_run(self, project, model, base_url, api_key, progress_callback, provider, require_review):
+    def fake_run(self, project, model, base_url, api_key, progress_callback, provider, require_review, **kwargs):
         assert require_review is True
         calls.append((provider, model, base_url, api_key))
         report = tmp_path / "REPORT.md"

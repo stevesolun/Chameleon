@@ -625,6 +625,12 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         if key in data and data[key].nunique(dropna=False) == 1:
             metadata_key = "provider" if key == "target_provider" else key
             summary["run_metadata"][metadata_key] = str(data[key].iloc[0])
+    execution = df.attrs.get("execution")
+    if execution:
+        from chameleon.runs import _public
+        summary["execution"] = _public(execution)
+        for field in ("usage", "usage_coverage", "usage_sources", "cost"):
+            summary[field] = summary["execution"].get(field)
     summary["created_at"] = datetime.now(timezone.utc).isoformat()
     failures = _failure_rows(data)
     score = summary["chameleon_score"]
@@ -642,6 +648,17 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         f"Original questions: {summary['question_count']}. μ levels: {', '.join(map(str, summary['miu_levels']))}.",
         f"Reviewer-approved variants: {summary['semantic_review']['approved']} / {summary['semantic_review']['expected']}.", "",
     ]
+    if execution:
+        lines += ["## Execution and request accounting", "",
+                  f"Run: `{execution['run_id']}`. Status: `{execution['status']}`. Resume count: {execution['resume_count']}.",
+                  f"Responses reused on this invocation: {execution['skipped_completed']}.",
+                  f"Request time (sum across attempts): {execution.get('request_seconds', 0):.3f} seconds.",
+                  "Per-request events and responses are saved in `events.jsonl`; the immutable input snapshot is `inputs.csv`.",
+                  "An interrupted in-flight request may have reached the provider without a committed response; explicit resume can repeat that request.",
+                  f"Usage: {_md(json.dumps(summary.get('usage'), sort_keys=True))}.",
+                  f"Usage coverage: {_md(json.dumps(summary.get('usage_coverage'), sort_keys=True))}.",
+                  f"Cost: {_md(json.dumps(summary.get('cost'), sort_keys=True))}.",
+                  "Missing usage or charges are unknown. Estimated cost is separate from provider-reported cost; catalog/manual estimates use measured tokens at base rates without cache discounts.", ""]
     plan = summary["sample_plan"]
     lines += ["## Sample counts", "",
         f"Target requests per model: `{plan['substitution']}` using `{plan['formula']}`.",

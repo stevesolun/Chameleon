@@ -1,8 +1,10 @@
 """Local browser workspace backed by the same benchmark kernel as the CLI."""
 
 import argparse
+import hashlib
 import io
 import json
+import math
 import os
 import subprocess
 import sys
@@ -67,11 +69,200 @@ def report_archive(directory):
     """Make a download of one run's public result files, never project credentials."""
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
-        for name in ("REPORT.md", "score.json", "results.csv", "run_metadata.json", "failures.csv"):
+        for name in ("REPORT.md", "score.json", "results.csv", "run_metadata.json", "failures.csv",
+                     "run.json", "inputs.csv", "events.jsonl", "estimate.json",
+                     "generation_run.json", "generation_events.jsonl"):
             path = Path(directory) / name
-            if path.is_file():
+            if path.is_file() and not path.is_symlink():
                 bundle.writestr(name, path.read_bytes())
     return archive.getvalue()
+
+
+def display_money(value, currency="USD"):
+    """Unknown is never formatted as a zero charge."""
+    if value is None:
+        return "Unavailable"
+    amount = float(value)
+    if not math.isfinite(amount) or amount < 0:
+        return "Unavailable"
+    return f"{currency} {amount:,.6f}"
+
+
+def read_run_events(directory, limit=200):
+    """Read recent persisted redacted events without changing their evidence file."""
+    path = Path(directory) / "events.jsonl"
+    if not path.is_file():
+        return []
+    events = []
+    with path.open("rb") as stream:
+        stream.seek(0, 2)
+        position, tail = stream.tell(), b""
+        while position and tail.count(b"\n") <= limit:
+            size = min(position, 65536)
+            position -= size
+            stream.seek(position)
+            tail = stream.read(size) + tail
+        for line in tail.splitlines()[-limit:]:
+            try:
+                event = json.loads(line)
+                if isinstance(event, dict):
+                    events.append(event)
+            except (TypeError, ValueError, UnicodeDecodeError):
+                events.append({"event": "unreadable_log_line", "note": "The original evidence file is retained."})
+    return events
+
+
+def _cost_calculator(st, kernel, project, provider, model, base_url, *, generator_connection=None):
+    from chameleon.models.pricing import DEFAULT_TOKEN_ASSUMPTIONS, estimate_project
+
+    selection = project.config.project_name
+    prefix = f"cost_{selection}"
+    assumptions, rates, errors = {}, {}, []
+    with st.expander("Pre-run cost calculator"):
+        st.caption("Full experiment estimate, including generation and target evaluation. Token counts below are assumptions, not measured usage or billed charges. Local endpoint cost remains unknown unless you enter rates.")
+        for role in ("target", "generator"):
+            title = role.title()
+            left, right = st.columns(2)
+            assumptions[role] = {
+                "input_tokens": left.number_input(f"{title} input tokens per request", min_value=0,
+                    value=DEFAULT_TOKEN_ASSUMPTIONS[role]["input_tokens"], step=1, key=f"{prefix}_{role}_input_tokens"),
+                "output_tokens": right.number_input(f"{title} output tokens per request", min_value=0,
+                    value=DEFAULT_TOKEN_ASSUMPTIONS[role]["output_tokens"], step=1, key=f"{prefix}_{role}_output_tokens"),
+            }
+            if st.checkbox(f"Set {role} rates manually", key=f"{prefix}_{role}_manual"):
+                incoming = st.text_input(f"{title} input rate (USD per million tokens)", key=f"{prefix}_{role}_input_rate")
+                outgoing = st.text_input(f"{title} output rate (USD per million tokens)", key=f"{prefix}_{role}_output_rate")
+                try:
+                    parsed = [float(incoming), float(outgoing)]
+                    if not all(math.isfinite(value) and value >= 0 for value in parsed):
+                        raise ValueError
+                    rates[role] = {"input_per_million": parsed[0], "output_per_million": parsed[1], "currency": "USD"}
+                except (ValueError, OverflowError):
+                    errors.append(f"{title}: enter both nonnegative finite rates. Enter 0 explicitly only when that assumption is appropriate.")
+        for error in errors:
+            st.error(error)
+        overrides = {"target": {"provider": provider, "model": model, "base_url": base_url}}
+        if generator_connection is not None:
+            overrides["generator"] = generator_connection
+        signature = hashlib.sha256(json.dumps({"settings": kernel.get_settings(project), "connections": overrides,
+            "assumptions": assumptions, "manual_rates": rates}, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        calculate_column, refresh_column = st.columns(2)
+        calculate = calculate_column.button("Calculate estimate", key=f"{prefix}_calculate", disabled=bool(errors) or not model.strip())
+        refresh = refresh_column.button("Refresh live prices", key=f"{prefix}_refresh", disabled=bool(errors) or not model.strip(),
+            help="Explicitly refresh the public pricing catalogs for supported hosted providers. Custom endpoints require manual rates; enabled overrides take precedence.")
+        if calculate or refresh:
+            try:
+                with st.spinner("Calculating from your assumptions and selected price source..."):
+                    estimate = estimate_project(project, refresh_prices=refresh, token_assumptions=assumptions,
+                                                manual_rates=rates, connection_overrides=overrides)
+                st.session_state[f"{prefix}_result"] = {"signature": signature, "estimate": estimate}
+                if refresh:
+                    st.info("Pricing refresh requested. Each source, retrieval time, and any unavailable price are shown below. Manual rates and custom endpoints do not trigger catalog lookups.")
+            except (ValueError, OSError, RuntimeError) as exc:
+                st.error(f"The estimate could not be calculated: {exc}")
+        stored = st.session_state.get(f"{prefix}_result", {})
+        estimate = stored.get("estimate") if stored.get("signature") == signature and not errors else None
+        if estimate is None:
+            st.info("Calculate an estimate for the current settings. Refresh is explicit; opening this calculator makes no external request.")
+            return None
+        st.metric("Estimated experiment cost", display_money(estimate.get("total_estimated_cost"), estimate.get("currency", "USD")))
+        for role in ("target", "generator"):
+            quote = estimate[role]
+            price = quote.get("pricing", {})
+            st.markdown(f"**{role.title()}: {quote['provider']} / {quote['model']}**")
+            st.write(f"{quote['requests']:,} planned requests · {quote['estimated_input_tokens']:,.0f} assumed input tokens · "
+                     f"{quote['estimated_output_tokens']:,.0f} assumed output tokens · {display_money(quote.get('estimated_cost'))}")
+            st.caption(f"Price status: {price.get('status', 'unknown')} · Source: {price.get('source_url') or 'unavailable'} · Retrieved: {price.get('retrieved_at') or 'not retrieved'}")
+            if price.get("note"):
+                st.caption(price["note"])
+            if role == "generator":
+                st.caption(f"Generator retry ceiling: {quote.get('max_attempt_requests', quote['requests']):,} attempts · "
+                           f"estimated cost at that ceiling: {display_money(quote.get('max_attempt_estimated_cost'))}.")
+        for warning in estimate.get("warnings", []):
+            st.warning(warning)
+        st.download_button("Download cost estimate", json.dumps(estimate, indent=2, ensure_ascii=False),
+                           f"{selection}_estimate.json", "application/json", key=f"{prefix}_download")
+        return estimate
+
+
+def _runtime_progress(st, title, *, kind="evaluation"):
+    """Render runtime events as they arrive; the kernel owns every statistic."""
+    st.markdown(f"**{title}**")
+    progress = st.progress(0.0, text="Waiting for the first persisted event...")
+    panel = st.empty()
+    from collections import deque
+    recent = deque(maxlen=5)
+
+    def update(event):
+        event = dict(event or {})
+        recent.append(event)
+        total = int(event.get("total", 0) or 0)
+        completed = int(event.get("completed", 0) or 0)
+        failed = int(event.get("failed", event.get("errors", 0)) or 0)
+        attempted = completed + failed
+        progress.progress(min(1.0, attempted / total) if total else 0.0,
+                          text=f"{completed:,} completed · {failed:,} errors · {max(0, total - attempted):,} pending / {total:,} total")
+        with panel.container():
+            columns = st.columns(4)
+            if kind == "generation":
+                columns[0].metric("Saved variants", f"{completed:,} / {total:,}")
+                columns[1].metric("Unresolved variants", failed)
+                columns[2].metric("Generator requests", event.get("usage_coverage", {}).get("requests", "Unavailable"))
+                columns[3].metric("Pending variants", event.get("pending", max(0, total - attempted)))
+                st.caption("Progress covers this generation attempt. Saved variants still require semantic review; existing completed variants are retained when continuing.")
+            else:
+                columns[0].metric("Completed requests", f"{completed:,} / {total:,}")
+                columns[1].metric("Correct answers", event.get("correct", "Unavailable"))
+                columns[2].metric("Incorrect answers", event.get("incorrect", "Unavailable"))
+                columns[3].metric("Request errors", failed)
+                lower_bound = event.get("provisional_score_lower_bound")
+                st.metric("Provisional score lower bound", "Unavailable" if lower_bound is None else f"{lower_bound:.1f} / 100")
+                st.caption("Provisional only: pending or failed answers are treated as incorrect for this running lower bound. The completed report determines the final score.")
+            _usage_cost(st, event)
+            st.caption(f"Latest event: {event.get('event', 'status')} · {event.get('timestamp', event.get('updated_at', ''))}")
+            st.json(list(recent), expanded=False)
+    return update
+
+
+def _usage_cost(st, status):
+    usage = status.get("usage") or {}
+    cost = status.get("cost") or {}
+    if not isinstance(usage, dict):
+        usage = {}
+    if not isinstance(cost, dict):
+        cost = {}
+    token_label = lambda value: "unavailable" if value is None else f"{value:,}"
+    coverage = status.get("usage_coverage") or {}
+    attempts = coverage.get("requests", 0)
+    sources = ", ".join(status.get("usage_sources") or []) or "unavailable"
+    st.caption(f"Reported token totals: input {token_label(usage.get('input_tokens'))} · output {token_label(usage.get('output_tokens'))} · "
+               f"total {token_label(usage.get('total_tokens'))}. Usage sources: {sources}.")
+    st.caption(f"Usage coverage: {coverage.get('reported_requests', 0):,} / {attempts:,} attempts reported any tokens; "
+               f"input {coverage.get('input_tokens', 0):,} / {attempts:,}, output {coverage.get('output_tokens', 0):,} / {attempts:,}, "
+               f"total {coverage.get('total_tokens', 0):,} / {attempts:,}. "
+               f"Unreported: {coverage.get('unavailable_requests', 0):,}; unresolved requests: {coverage.get('unresolved_requests', 0):,}. Partial totals exclude unknown usage.")
+    st.caption(f"Provider-reported cost: {display_money(cost.get('reported_usd'))} ({cost.get('reported_requests', 0):,} attempts) · "
+               f"Usage-based cost estimate: {display_money(cost.get('estimated_usd'))} ({cost.get('estimated_requests', 0):,} attempts). "
+               f"Cost unavailable for {cost.get('unavailable_requests', 0):,} attempts. Unknown or incomplete cost is not zero; estimates are not billed charges.")
+
+
+def _run_directory(project, record):
+    value = Path(record["run_directory"])
+    directory = (value if value.is_absolute() else project.project_dir / value).resolve()
+    try:
+        directory.relative_to(project.project_dir.resolve())
+    except ValueError as exc:
+        raise ValueError("Run evidence must stay inside the selected project.") from exc
+    if not directory.is_dir():
+        raise ValueError("The saved run evidence directory is missing.")
+    return directory
+
+
+def _saved_run_connection(record):
+    configuration = record.get("configuration", {})
+    if record.get("kind") == "generation":
+        return {key: configuration.get(key) for key in ("model", "provider", "base_url", "api_key_env")}
+    return dict(configuration.get("target", {}))
 
 
 def parse_mu_grid(value):
@@ -332,6 +523,27 @@ def main():
         st.markdown("1. Add your questions\n2. Generate and review variants\n3. Connect a model\n4. Explore failures")
     project = kernel.load_project(selection) if selection in projects else None
     settings = kernel.get_settings(project) if project is not None else None
+    restore = st.session_state.pop("restore_run_connection", None)
+    if restore and project is not None and restore.get("project") == selection:
+        try:
+            restore_record = kernel.run_status(project, restore["run_id"])
+            connection = _saved_run_connection(restore_record)
+            if not connection.get("provider") or not connection.get("model"):
+                raise ValueError("The selected run has no saved model connection.")
+            generation_restore = restore_record.get("kind") == "generation"
+            for key in list(st.session_state):
+                prefixes = (f"generator_key_{selection}_", f"generation_consent_{selection}_") if generation_restore else (f"target_key_{selection}_", f"evaluation_consent_{selection}_")
+                if key.startswith(prefixes):
+                    del st.session_state[key]
+            st.session_state[f"generator_provider_{selection}" if generation_restore else f"provider_{selection}"] = connection["provider"]
+            role = "generator" if generation_restore else "target"
+            st.session_state[f"{role}_model_{selection}_{connection['provider']}"] = connection["model"]
+            if connection.get("base_url"):
+                st.session_state[f"{role}_url_{selection}"] = connection["base_url"]
+            st.session_state[f"restored_{'generator_' if generation_restore else ''}connection_{selection}"] = connection
+            st.session_state["generator_connection_loaded" if generation_restore else "run_connection_loaded"] = True
+        except (ValueError, OSError) as exc:
+            st.error(str(exc))
     question_count = None
     if settings is not None:
         st.info(f"**{settings['modality']}** · {len(settings['levels']) - 1:,} nonzero μ levels + baseline · "
@@ -346,8 +558,8 @@ def main():
             _request_plan(st, question_count, settings["levels"], settings["variants"])
         except (ValueError, OSError) as exc:
             st.warning(f"The request plan cannot be calculated from this project's source questions: {exc}")
-    create_tab, settings_tab, review_tab, run_tab, report_tab = st.tabs([
-        "1 · Questions", "Settings · μ & models", "2 · Distortion & review", "3 · Evaluate", "4 · Results"
+    create_tab, settings_tab, review_tab, run_tab, report_tab, history_tab = st.tabs([
+        "1 · Questions", "Settings · μ & models", "2 · Distortion & review", "3 · Evaluate", "4 · Results", "Runs & activity"
     ])
 
     with create_tab:
@@ -433,7 +645,7 @@ def main():
                 with st.expander("Saved scoring settings", expanded=True):
                     settings_scoring = _scoring_controls(st, f"{settings_key}_scoring", settings.get("scoring"))
                 with st.expander("Generator connection", expanded=True):
-                    generator_choices = (["mistral"] if settings["modality"] == "text" else []) + ui_providers
+                    generator_choices = ui_providers
                     generator_settings = _connection_settings(st, "Generator", generator_choices, settings["generator"], f"{settings_key}_generator")
                 with st.expander("Target connection", expanded=True):
                     target_settings = _connection_settings(st, "Target", ui_providers, settings["target"], f"{settings_key}_target")
@@ -477,13 +689,13 @@ def main():
                     generator_url = settings["generator"].get("base_url")
                     generation_key, generator_env, generation_ok = None, None, True
                 else:
-                    generator_providers = (["mistral"] if settings["modality"] == "text" else []) + ui_providers
+                    generator_providers = ui_providers
                     saved_generator = engine.get("vendor", "openai")
                     if saved_generator not in generator_providers:
                         saved_generator = "openai"
                     generator_provider = st.selectbox("Generator provider", generator_providers,
                         index=generator_providers.index(saved_generator),
-                        format_func=lambda p: "Mistral (batch generator)" if p == "mistral" else PROVIDER_SPECS[p]["label"],
+                        format_func=lambda p: PROVIDER_SPECS[p]["label"],
                         key=f"generator_provider_{selection}")
                     initial_model = engine.get("model_name", "") if generator_provider == saved_generator else ""
                     generator = st.text_input("Distortion model", initial_model, key=f"generator_model_{selection}_{generator_provider}")
@@ -491,23 +703,33 @@ def main():
                     generator_env = "MISTRAL_API_KEY" if generator_provider == "mistral" else PROVIDER_SPECS[generator_provider]["api_key_env"]
                     if generator_provider == saved_generator and generator_url == engine.get("api_base_url"):
                         generator_env = engine.get("api_key_env_var") or generator_env
+                    restored_generator = st.session_state.get(f"restored_generator_connection_{selection}", {})
+                    if (restored_generator.get("provider"), restored_generator.get("model"), restored_generator.get("base_url")) == (generator_provider, generator, generator_url):
+                        generator_env = restored_generator.get("api_key_env") or generator_env
                     generation_key = st.text_input("Generator API key", type="password", key=f"generator_key_{selection}_{generator_provider}_{generator_url}", help=f"Use {generator_env} or enter a key here." if generator_env else "Leave blank for an unauthenticated local server.")
                     generation_ok = st.checkbox("Send original question text to this generator. Provider charges may apply; review new wording before evaluation.", key=f"generation_consent_{selection}_{generator_provider}_{generator_url}_{generator}")
-                if st.button("Generate missing variants", disabled=not generation_ok):
+                if st.session_state.pop("generator_connection_loaded", False):
+                    st.success("Saved generator connection loaded. Enable generator consent before continuing missing variants in Runs & activity.")
+                def generate_selected():
                     try:
                         env_values = dotenv_values(project.project_dir / ".env")
                         key = generation_key or ((os.getenv(generator_env) or env_values.get(generator_env)) if generator_env else None)
+                        live = _runtime_progress(st, "Live generation progress", kind="generation")
                         with st.spinner("Generating variants. Large runs may take several minutes..."):
                             result = kernel.generate_variants(project, model=generator, api_key=key,
-                                provider=generator_provider, base_url=generator_url)
+                                provider=generator_provider, base_url=generator_url, event_callback=live)
                         if result.get("incomplete") or result.get("status") != "complete":
                             st.warning("Some variants are missing. Fill them in below or retry generation.")
                         else:
                             st.success("Variants generated. Review them before evaluation.")
+                        return result
                     except (ValueError, ImportError, NotImplementedError) as exc:
                         st.error(str(exc))
                     except Exception:
                         st.error("Generation did not complete. Check the provider, model, and key, then retry. Existing files are retained.")
+                    return None
+                if st.button("Generate missing variants", disabled=not generation_ok or (not asset_only and not generator.strip())):
+                    generate_selected()
             imported = st.file_uploader("Or import a complete variants CSV", type=["csv"], key="variants_upload")
             if imported is not None and st.button("Import variants"):
                 try:
@@ -621,10 +843,15 @@ def main():
             env_name = PROVIDER_SPECS[provider]["api_key_env"]
             if provider == saved_provider and base_url == saved_url:
                 env_name = target_config.get("api_key_env") or env_name
+            restored = st.session_state.get(f"restored_connection_{selection}", {})
+            if (restored.get("provider"), restored.get("model"), restored.get("base_url")) == (provider, target, base_url):
+                env_name = restored.get("api_key_env") or env_name
             key_help = f"Leave blank to use {env_name}." if env_name else "Leave blank for a local server with no authentication. No ambient cloud key is forwarded."
             target_key = st.text_input("Target API key", type="password", help=key_help, key=f"target_key_{selection}_{provider}_{base_url}")
             project_env = dotenv_values(project.project_dir / ".env")
             selected_key = target_key or ((os.getenv(env_name) or project_env.get(env_name)) if env_name else None)
+            if st.session_state.pop("run_connection_loaded", False):
+                st.success("Saved run connection loaded. Enter its key if needed and enable evaluation consent before resuming in Runs & activity.")
             compatible = True
             sample = None
             if settings["modality"] != "text":
@@ -652,6 +879,8 @@ def main():
                     st.error(str(exc))
                 except Exception:
                     st.error("Connection failed. Check the model ID, API key, endpoint, and whether the server is running. No benchmark was started.")
+            cost_estimate = _cost_calculator(st, kernel, project, provider, target, base_url,
+                generator_connection={"provider": generator_provider, "model": generator, "base_url": generator_url})
             approved_data = None
             try:
                 path = project.distorted_data_dir / "distortions_complete.csv"
@@ -665,22 +894,118 @@ def main():
                 st.warning(str(exc))
                 approved_data = None
             run_ok = st.checkbox("Send the reviewed questions, answer choices, and any assets to this endpoint. Provider charges may apply.", key=f"evaluation_consent_{selection}_{provider}_{base_url}_{target}")
-            if st.button("Run benchmark", type="primary", disabled=not run_ok or approved_data is None or not compatible):
+            def evaluate_selected(resume_run_id=None):
                 try:
-                    bar = st.progress(0.0)
+                    live = _runtime_progress(st, "Live evaluation progress")
                     with st.spinner("Evaluating each original and rewritten question..."):
                         outputs = kernel.evaluate(project, data=approved_data, model=target, provider=provider,
                             base_url=base_url, api_key=selected_key,
-                            progress_callback=lambda done, total: bar.progress(done / total))
+                            resume_run_id=resume_run_id, event_callback=live, cost_estimate=cost_estimate)
                     saved_summary = json.loads(Path(outputs["score"]).read_text(encoding="utf-8"))
                     if saved_summary.get("chameleon_score") is None:
                         st.warning("Run saved with incomplete or rejected data. The score is withheld; Results lists the failures.")
                     else:
                         st.success("Run saved. Open Results for the score, coverage, and failures.")
+                    return outputs
                 except (ValueError, ImportError, NotImplementedError) as exc:
                     st.error(str(exc))
                 except Exception:
-                    st.error("The run could not finish. Check the endpoint/model configuration and review input validation. No score is claimed for a failed run.")
+                    st.error("The run could not finish. Its saved request checkpoints and activity are available in Runs & activity. Fix the endpoint or model configuration before resuming; no final score is claimed for a failed run.")
+                return None
+
+            if st.button("Run benchmark", type="primary", disabled=not run_ok or approved_data is None or not compatible or not target.strip()):
+                evaluate_selected()
+
+    with history_tab:
+        if project is None:
+            st.info("Select a project to see its saved runs and activity.")
+        else:
+            st.subheader("Durable run history")
+            st.caption("Each request is checkpointed. Resuming preserves completed answers and retries only unfinished requests. A request interrupted after transmission may have been billed even when its response was not saved.")
+            if st.button("Refresh run history", key=f"history_refresh_{selection}"):
+                st.rerun()
+            try:
+                saved_runs = kernel.list_runs(project)
+                if not saved_runs:
+                    st.info("No checkpointed runs yet. Generate variants or start a benchmark from Evaluate.")
+                else:
+                    runs_by_id = {item["id"]: item for item in saved_runs}
+                    history_columns = ("id", "kind", "status", "model", "provider", "completed", "failed", "pending", "indeterminate", "total", "created_at", "updated_at")
+                    st.dataframe(pd.DataFrame([{key: item.get(key) for key in history_columns} for item in saved_runs]),
+                                 hide_index=True, use_container_width=True)
+                    chosen_run = st.selectbox("Run history", list(runs_by_id),
+                        format_func=lambda value: f"{value} · {runs_by_id[value].get('kind', 'evaluation')} · {runs_by_id[value].get('status', 'unknown')} · {runs_by_id[value].get('model', '')}",
+                        key=f"history_run_{selection}")
+                    record = kernel.run_status(project, chosen_run)
+                    generation_run = record.get("kind") == "generation"
+                    directory = _run_directory(project, record)
+                    st.write(f"Status: **{record.get('status', 'unknown')}** · Created: {record.get('created_at', 'unavailable')} · Updated: {record.get('updated_at', 'unavailable')}")
+                    counters = st.columns(4)
+                    if generation_run:
+                        counters[0].metric("Saved generated variants", f"{record.get('completed', 0):,} / {record.get('total', 0):,}")
+                        counters[1].metric("Unresolved generation slots", record.get("failed", 0))
+                        counters[2].metric("Generation attempts", record.get("usage_coverage", {}).get("requests", 0))
+                        counters[3].metric("Pending generation slots", record.get("pending", 0))
+                        st.caption("Continuing fills only missing variants or assets and creates a new generation journal. Completed wording and assets stay saved. Every new variant still needs semantic review.")
+                    else:
+                        counters[0].metric("Saved completed requests", f"{record.get('completed', 0):,} / {record.get('total', 0):,}")
+                        counters[1].metric("Saved correct answers", record.get("correct", "Unavailable"))
+                        counters[2].metric("Saved incorrect answers", record.get("incorrect", "Unavailable"))
+                        counters[3].metric("Saved request errors", record.get("failed", 0))
+                        st.caption(f"Pending: {record.get('pending', 0):,} · Indeterminate: {record.get('indeterminate', 0):,}. Completed responses, including invalid answer formats, are not sent again on resume.")
+                    _usage_cost(st, record)
+                    connection = _saved_run_connection(record)
+                    local_generation = generation_run and connection.get("provider") == "local"
+                    if local_generation:
+                        st.caption("Saved destination: local asset transform. No model connection or API consent is required.")
+                    else:
+                        st.caption(f"Saved destination: {connection.get('provider', record.get('provider', 'unknown'))} / {connection.get('model', record.get('model', 'unknown'))} · {connection.get('base_url') or 'native provider endpoint'}")
+                    load_col, resume_col = st.columns(2)
+                    if load_col.button("Load saved run connection", key=f"history_load_{selection}", disabled=not connection or local_generation):
+                        st.session_state["restore_run_connection"] = {"project": selection, "run_id": chosen_run}
+                        st.rerun()
+                    current_connection = (generator_provider, generator, generator_url) if generation_run else (provider, target, base_url)
+                    destination_matches = (connection.get("provider"), connection.get("model"), connection.get("base_url")) == current_connection
+                    if local_generation:
+                        destination_matches = asset_only and record.get("configuration", {}).get("modality") == settings["modality"]
+                    unfinished = sum(int(record.get(key, 0) or 0) for key in ("pending", "failed", "indeterminate"))
+                    if unfinished and not generation_run:
+                        partial = record.get("provisional_score_lower_bound")
+                        st.metric("Saved provisional score lower bound", "Unavailable" if partial is None else f"{partial:.1f} / 100")
+                        st.caption("This provisional lower bound counts unfinished responses as incorrect. It is not a completed benchmark score.")
+                    resumable = bool(record.get("can_resume", unfinished > 0))
+                    consent_ready = generation_ok if generation_run else run_ok
+                    inputs_ready = True if generation_run else approved_data is not None and compatible
+                    resume_ready = resumable and destination_matches and consent_ready and inputs_ready
+                    if resumable and not destination_matches:
+                        st.info("Load this run's saved connection before resuming. The provider, model and endpoint must match the original run.")
+                    if resumable and not consent_ready:
+                        st.info("Enable generator consent in Distortion & review before continuing." if generation_run else "Enable evaluation consent in Evaluate before resuming this run.")
+                    if resume_col.button("Resume missing variants" if generation_run else "Resume unfinished requests", type="primary", key=f"history_resume_{selection}", disabled=not resume_ready):
+                        outcome = generate_selected() if generation_run else evaluate_selected(resume_run_id=chosen_run)
+                        if outcome is not None:
+                            st.session_state[f"run_resumed_{selection}"] = True
+                            st.rerun()
+                    if st.session_state.pop(f"run_resumed_{selection}", False):
+                        st.success("Resume finished. Previously completed requests were preserved; the report and activity reflect the resumed run.")
+                    events = read_run_events(directory)
+                    with st.expander("Run activity and events", expanded=True):
+                        if events:
+                            columns = ("timestamp", "event", "row_id", "completed", "correct", "incorrect", "failed", "pending", "indeterminate", "total")
+                            event_rows = [{**event.get("snapshot", {}), **event} for event in events]
+                            st.dataframe(pd.DataFrame([{key: event.get(key) for key in columns} for event in event_rows]), hide_index=True, use_container_width=True)
+                            st.caption("Showing the last 200 events. The download contains the complete persisted event log.")
+                            with st.expander("Event details"):
+                                st.json(events, expanded=False)
+                        else:
+                            st.info("No persisted events are available for this run yet.")
+                    if (directory / "events.jsonl").is_file():
+                        st.download_button("Download event log", (directory / "events.jsonl").read_bytes(),
+                                           f"{selection}_{chosen_run}_events.jsonl", "application/x-ndjson", key=f"history_events_{selection}")
+                    st.download_button("Download run evidence", report_archive(directory), f"{selection}_{chosen_run}_evidence.zip",
+                                       "application/zip", key=f"history_evidence_{selection}")
+            except (ValueError, OSError, KeyError) as exc:
+                st.error(str(exc))
 
     with report_tab:
         if project is None:
@@ -707,6 +1032,13 @@ def main():
                     metric_columns[1].metric("Baseline accuracy", "Unavailable" if baseline is None else f"{baseline:.1%}")
                     metric_columns[2].metric("Response coverage", f"{coverage.get('completed', 0)} / {coverage.get('expected', 0)}")
                     metric_columns[3].metric("Reviewed variants", f"{review.get('approved', 0)} / {review.get('expected', 0)}")
+                    if (chosen.parent / "run.json").is_file():
+                        st.subheader("Usage and cost")
+                        _usage_cost(st, kernel.run_status(project, chosen.parent.name))
+                    if (chosen.parent / "estimate.json").is_file():
+                        with st.expander("Estimate saved before this run"):
+                            st.caption("These are the token and rate assumptions used before execution, not a provider invoice.")
+                            st.json(json.loads((chosen.parent / "estimate.json").read_text(encoding="utf-8")), expanded=False)
                     interval = summary.get("confidence_interval_95")
                     if interval:
                         st.caption(f"95% question-bootstrap interval: {interval[0]:.1f}–{interval[1]:.1f}. Conditional on this dataset and these variants.")

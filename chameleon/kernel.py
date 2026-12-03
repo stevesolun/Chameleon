@@ -368,7 +368,7 @@ class BenchmarkKernel:
 
     def generate_variants(
         self, project, model=None, api_key=None, *, provider=None, base_url=None,
-        progress_callback=None,
+        progress_callback=None, event_callback=None,
     ):
         if hasattr(project, "get_user_config"):
             saved = self.get_settings(project)["generator"]
@@ -379,12 +379,13 @@ class BenchmarkKernel:
             model, provider = model or "mistral-small-latest", provider or "mistral"
         return self._module(project.config.modality).generate_variants(
             project, model=model, api_key=api_key, provider=provider, base_url=base_url,
-            progress_callback=progress_callback,
+            progress_callback=progress_callback, **({"event_callback": event_callback} if event_callback is not None else {}),
         )
 
     def evaluate(
         self, project, data=None, model=None, *, provider=None, base_url=None,
         api_key=None, answer_fn=None, progress_callback=None, require_review=True,
+        resume_run_id=None, event_callback=None, cost_estimate=None,
     ):
         """Evaluate one registered module and save an auditable, isolated run.
 
@@ -402,4 +403,19 @@ class BenchmarkKernel:
             project, data=data, model=model, provider=provider, base_url=base_url,
             api_key=api_key, answer_fn=answer_fn, progress_callback=progress_callback,
             require_review=require_review,
+            **({"resume_run_id": resume_run_id} if resume_run_id is not None else {}),
+            **({"event_callback": event_callback} if event_callback is not None else {}),
+            **({"cost_estimate": cost_estimate} if cost_estimate is not None else {}),
         )
+
+    def list_runs(self, project):
+        from chameleon.runs import list_runs
+        return list_runs(project)
+
+    def run_status(self, project, run_id):
+        from chameleon.runs import run_status
+        return run_status(project, run_id)
+
+    def run_events(self, project, run_id, limit=1000):
+        from chameleon.runs import run_events
+        return run_events(project, run_id, limit=limit)

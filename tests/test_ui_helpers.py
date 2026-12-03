@@ -77,6 +77,41 @@ class TestUIInputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_transform_parameters(value)
 
+    def test_unknown_cost_is_distinct_from_explicit_zero(self):
+        from chameleon.ui import display_money
+        for value in (None, float("nan"), float("inf"), -1):
+            self.assertEqual(display_money(value), "Unavailable")
+        self.assertEqual(display_money(0), "USD 0.000000")
+        self.assertEqual(display_money(.125), "USD 0.125000")
+
+    def test_events_show_tail_and_keep_unreadable_evidence_line(self):
+        import json
+        from chameleon.ui import read_run_events
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            payload = "\n".join(json.dumps({"event": "row_completed", "row_id": i}) for i in range(5)) + "\nunfinished"
+            path.write_text(payload, encoding="utf-8")
+            events = read_run_events(directory, limit=3)
+            self.assertEqual([event.get("row_id") for event in events[:2]], [3, 4])
+            self.assertEqual(events[-1]["event"], "unreadable_log_line")
+            self.assertEqual(path.read_text(encoding="utf-8"), payload)
+
+    def test_report_archive_contains_runtime_evidence_and_excludes_symlinks(self):
+        from chameleon.ui import report_archive
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = {"run.json", "inputs.csv", "events.jsonl", "estimate.json", "generation_run.json", "generation_events.jsonl"}
+            for name in names:
+                (root / name).write_text("public evidence", encoding="utf-8")
+            (root / ".env").write_text("SECRET=private", encoding="utf-8")
+            try:
+                (root / "REPORT.md").symlink_to(root / ".env")
+            except OSError:
+                pass
+            with zipfile.ZipFile(io.BytesIO(report_archive(root))) as archive:
+                self.assertEqual(set(archive.namelist()), names)
+                self.assertNotIn(b"private", b"".join(archive.read(name) for name in archive.namelist()))
+
 
 class TestUIReviewHelpers(unittest.TestCase):
     def setUp(self):

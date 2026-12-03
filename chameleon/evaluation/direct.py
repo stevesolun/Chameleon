@@ -239,6 +239,7 @@ def evaluate_dataframe(
     progress_callback: Optional[Callable[[int, int], None]] = None,
     provider: str = "openai",
     answer_policy: str = "strict",
+    journal=None,
 ) -> pd.DataFrame:
     """Evaluate rows through a provider adapter or Python callable.
 
@@ -259,59 +260,20 @@ def evaluate_dataframe(
     model = _text(model)
     if not model:
         raise ValueError("Provide the target model name.")
-    adapter = create_target_adapter(
-        model=model, provider=provider, base_url=base_url, api_key=api_key, answer_fn=answer_fn,
-    )
+    from chameleon.runs import checkpoint_adapter
+    if journal is not None and not journal.pending_row_ids:
+        adapter = checkpoint_adapter(journal)
+    else:
+        adapter = create_target_adapter(
+            model=model, provider=provider, base_url=base_url, api_key=api_key, answer_fn=answer_fn,
+        )
+        if journal is not None:
+            journal.manifest["adapter_metadata"] = adapter.metadata
 
-    records = []
     try:
-        for position, row in result.iterrows():
-            options = json.loads(row["options_json"])
-            record = {
-                "target_model_name": model,
-                "target_model_answer": "",
-                "raw_model_answer": "",
-                "is_correct": None,
-                "evaluation_status": "api_error",
-                "evaluation_error": "",
-                "answer_format_valid": None,
-                "answer_parse_status": "not_evaluated",
-            }
-            try:
-                raw = adapter(row["distorted_question"], options)
-                if not isinstance(raw, str):
-                    raise TypeError("Target adapter must return a string")
-                parsed = parse_choice(raw, options, answer_policy)
-                answer = parsed.label
-                record.update(
-                    raw_model_answer=raw,
-                    target_model_answer=answer,
-                    is_correct=answer == row["answer"],
-                    evaluation_status="completed" if answer else "invalid_answer",
-                    answer_format_valid=parsed.format_compliant,
-                    answer_parse_status=parsed.status,
-                )
-            except Exception as exc:
-                # SDK messages may contain headers/URLs; store only the class name.
-                record["evaluation_error"] = type(exc).__name__
-            records.append(record)
-            if progress_callback is not None:
-                progress_callback(position + 1, len(result))
+        from chameleon.runs import evaluate_rows
+        return evaluate_rows(result, adapter, model, answer_policy,
+                             lambda row: adapter(row.distorted_question, json.loads(row.options_json)),
+                             journal=journal, progress_callback=progress_callback)
     finally:
         adapter.close()
-    for column in records[0]:
-        result[column] = [record[column] for record in records]
-    result["is_correct"] = pd.array(result["is_correct"], dtype="boolean")
-    result["answer_format_valid"] = pd.array(result["answer_format_valid"], dtype="boolean")
-    result["answer_policy"] = answer_policy
-    result["answer_parser_version"] = ANSWER_PARSER_VERSION
-    result["prompt_version"] = PROMPT_VERSION
-    result["evaluated_at"] = datetime.now(timezone.utc).isoformat()
-    result["response_source"] = "target_evaluation"
-    result["adapter"] = adapter.metadata["adapter"]
-    result["target_provider"] = adapter.metadata["provider"]
-    result["routed_model"] = adapter.metadata.get("routed_model", model)
-    result["generation_settings"] = adapter.metadata["generation_settings"]
-    result.attrs["run_metadata"] = {**adapter.metadata, "answer_policy": answer_policy,
-                                    "answer_parser_version": ANSWER_PARSER_VERSION}
-    return result

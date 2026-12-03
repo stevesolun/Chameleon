@@ -1,0 +1,339 @@
+{
+  "score_version": "chameleon-repeated-v2",
+  "fingerprint_version": "chameleon-inputs-v2",
+  "scoring": {
+    "aggregation": "trial_median",
+    "weighting": "uniform",
+    "answer_policy": "choice"
+  },
+  "model": "chameleon-ci",
+  "dataset_sha256": "781c814ac2dc0d8259c00c1ebd0eb71944f7218de116fd75008830b3b65c365e",
+  "experiment_sha256": "df3dde80980839715c600ed596162657cbc707bf08d4c044c041ad6d709c9c6f",
+  "experimental_design": {
+    "version": "chameleon-experiment-v1",
+    "modality": "text",
+    "axis": "question",
+    "question_mu_levels": [
+      0,
+      0.5,
+      1
+    ],
+    "media_mu_levels": [
+      0
+    ],
+    "transforms": [],
+    "coordinate_policy": "one common μ sweep; joint question_mu equals media_mu",
+    "settings": {
+      "axis": "question",
+      "levels": [
+        0,
+        0.5,
+        1
+      ],
+      "modality": "text",
+      "mu_generation": {
+        "method": "explicit"
+      },
+      "parameters": {},
+      "scoring": {
+        "aggregation": "trial_median",
+        "answer_policy": "choice",
+        "weighting": "uniform"
+      },
+      "seed": 0,
+      "transform": "paraphrase",
+      "transport": {
+        "max_asset_bytes": 8388608,
+        "max_table_chars": 100000,
+        "units": {}
+      },
+      "variants": 2
+    },
+    "observed_generators": [
+      {
+        "provider": "not recorded",
+        "model": "not recorded"
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "chameleon-ci"
+      }
+    ],
+    "question_origins": {
+      "edited_input": 10,
+      "model_generated_reviewed": 2
+    },
+    "scoring": {
+      "aggregation": "trial_median",
+      "weighting": "uniform",
+      "answer_policy": "choice"
+    },
+    "fingerprint_version": "chameleon-inputs-v2",
+    "trial_assignments": [
+      "generated_slot_v1"
+    ],
+    "answer_parser_version": "chameleon-choice-parser-v1"
+  },
+  "synthetic_demo": false,
+  "demo_dataset": false,
+  "question_count": 3,
+  "row_count": 15,
+  "sample_plan": {
+    "questions": 3,
+    "nonzero_mu_count": 2,
+    "variants_per_nonzero_mu": 2,
+    "baseline_requests": 3,
+    "distorted_requests": 12,
+    "total_requests": 15,
+    "formula": "Q * (1 + M * N)",
+    "substitution": "3 * (1 + 2 * 2) = 15"
+  },
+  "miu_levels": [
+    0,
+    0.5,
+    1
+  ],
+  "weights": [
+    {
+      "miu": 0,
+      "weight": 0.3333333333333333
+    },
+    {
+      "miu": 0.5,
+      "weight": 0.3333333333333333
+    },
+    {
+      "miu": 1,
+      "weight": 0.3333333333333333
+    }
+  ],
+  "formula": "100 * sum_mu(w(mu) * S(mu))",
+  "calculation": {
+    "per_mu": "A(mu,t) = sum_q(correct(q,mu,t)) / Q; S(mu) = median_t(A(mu,t))",
+    "weights": "w(mu) = 1 / (M + 1)",
+    "final": "100 * sum_mu(w(mu) * S(mu))",
+    "baseline": "S(0) = mean_q(correct(q,0)); one baseline response per question",
+    "median_tie": "For an even number of trials, median is the arithmetic mean of the two central trial accuracies."
+  },
+  "chameleon_score": 66.66666666666666,
+  "confidence_interval_95": [
+    0,
+    100
+  ],
+  "bootstrap": {
+    "unit": "original question (all associated variants kept together)",
+    "method": "percentile; recompute the configured level reducer in each resample",
+    "samples": 1000,
+    "seed": 42,
+    "scope": "question-sampling uncertainty on this fixed dataset; not model or paraphrase-generation randomness"
+  },
+  "coverage": {
+    "completed": 15,
+    "expected": 15,
+    "fraction": 1
+  },
+  "semantic_review": {
+    "approved": 12,
+    "expected": 12,
+    "rejected": 0
+  },
+  "answer_format": {
+    "compliant": 5,
+    "completed": 15,
+    "fraction": 0.3333333333333333,
+    "scored_correct_noncompliant": 10
+  },
+  "status": "complete",
+  "baseline_accuracy": 0.6666666666666666,
+  "answer_retention_on_baseline_correct": 1,
+  "answer_agreement_with_baseline": 0.6666666666666666,
+  "accuracy_by_miu": [
+    {
+      "miu": 0,
+      "accuracy": 0.6666666666666666,
+      "mean_accuracy": 0.6666666666666666,
+      "median_accuracy": 0.6666666666666666,
+      "question_median_accuracy": 0.6666666666666666,
+      "question_count": 3,
+      "trial_count": 1,
+      "variants_per_question": 1,
+      "completed": 3,
+      "expected": 3,
+      "correct": 2,
+      "incorrect": 1,
+      "invalid_answers": 0,
+      "request_errors": 0,
+      "weight": 0.3333333333333333,
+      "weighted_contribution": 22.222222222222218,
+      "format_compliant": 1,
+      "format_completed": 3,
+      "format_fraction": 0.3333333333333333,
+      "correct_noncompliant": 2,
+      "trials": [
+        {
+          "trial_index": 0,
+          "accuracy": 0.6666666666666666,
+          "correct": 2,
+          "completed": 3,
+          "expected": 3
+        }
+      ]
+    },
+    {
+      "miu": 0.5,
+      "accuracy": 0.6666666666666666,
+      "mean_accuracy": 0.6666666666666666,
+      "median_accuracy": 0.6666666666666666,
+      "question_median_accuracy": 0.6666666666666666,
+      "question_count": 3,
+      "trial_count": 2,
+      "variants_per_question": 2,
+      "completed": 6,
+      "expected": 6,
+      "correct": 4,
+      "incorrect": 2,
+      "invalid_answers": 0,
+      "request_errors": 0,
+      "weight": 0.3333333333333333,
+      "weighted_contribution": 22.222222222222218,
+      "format_compliant": 2,
+      "format_completed": 6,
+      "format_fraction": 0.3333333333333333,
+      "correct_noncompliant": 4,
+      "trials": [
+        {
+          "trial_index": 1,
+          "accuracy": 0.6666666666666666,
+          "correct": 2,
+          "completed": 3,
+          "expected": 3
+        },
+        {
+          "trial_index": 2,
+          "accuracy": 0.6666666666666666,
+          "correct": 2,
+          "completed": 3,
+          "expected": 3
+        }
+      ]
+    },
+    {
+      "miu": 1,
+      "accuracy": 0.6666666666666666,
+      "mean_accuracy": 0.6666666666666666,
+      "median_accuracy": 0.6666666666666666,
+      "question_median_accuracy": 0.6666666666666666,
+      "question_count": 3,
+      "trial_count": 2,
+      "variants_per_question": 2,
+      "completed": 6,
+      "expected": 6,
+      "correct": 4,
+      "incorrect": 2,
+      "invalid_answers": 0,
+      "request_errors": 0,
+      "weight": 0.3333333333333333,
+      "weighted_contribution": 22.222222222222218,
+      "format_compliant": 2,
+      "format_completed": 6,
+      "format_fraction": 0.3333333333333333,
+      "correct_noncompliant": 4,
+      "trials": [
+        {
+          "trial_index": 1,
+          "accuracy": 0.6666666666666666,
+          "correct": 2,
+          "completed": 3,
+          "expected": 3
+        },
+        {
+          "trial_index": 2,
+          "accuracy": 0.6666666666666666,
+          "correct": 2,
+          "completed": 3,
+          "expected": 3
+        }
+      ]
+    }
+  ],
+  "accuracy_by_condition": [
+    {
+      "axis": "baseline",
+      "question_mu": 0,
+      "media_mu": 0,
+      "miu": 0,
+      "accuracy": 0.6666666666666666,
+      "question_count": 3,
+      "completed": 3,
+      "expected": 3,
+      "mean_accuracy": 0.6666666666666666,
+      "median_accuracy": 0.6666666666666666
+    },
+    {
+      "axis": "question",
+      "question_mu": 0.5,
+      "media_mu": 0,
+      "miu": 0.5,
+      "accuracy": 0.6666666666666666,
+      "question_count": 3,
+      "completed": 6,
+      "expected": 6,
+      "mean_accuracy": 0.6666666666666666,
+      "median_accuracy": 0.6666666666666666
+    },
+    {
+      "axis": "question",
+      "question_mu": 1,
+      "media_mu": 0,
+      "miu": 1,
+      "accuracy": 0.6666666666666666,
+      "question_count": 3,
+      "completed": 6,
+      "expected": 6,
+      "mean_accuracy": 0.6666666666666666,
+      "median_accuracy": 0.6666666666666666
+    }
+  ],
+  "score_by_subject": [
+    {
+      "subject": "arithmetic",
+      "chameleon_score": 0,
+      "question_count": 1
+    },
+    {
+      "subject": "geography",
+      "chameleon_score": 100,
+      "question_count": 1
+    },
+    {
+      "subject": "science",
+      "chameleon_score": 100,
+      "question_count": 1
+    }
+  ],
+  "failure_counts": {
+    "wrong_at_baseline_and_rewrite": 4,
+    "baseline_wrong": 1
+  },
+  "warnings": [
+    "The score measures correctness under the supplied perturbations, not proof of understanding.",
+    "Compare runs only with matching dataset and experiment fingerprints, scoring version, aggregation, answer policy, prompt, and model generation settings.",
+    "μ is requested distortion intensity within this transform configuration; equal μ does not mean equal difficulty across modalities or transforms.",
+    "This is a small question sample; confidence intervals may be unstable or degenerate."
+  ],
+  "run_metadata": {
+    "model": "chameleon-ci",
+    "provider": "openai-compatible",
+    "adapter": "openai-compatible",
+    "prompt_version": "chameleon-single-choice-v1",
+    "max_retries": 0,
+    "generation_settings": "SDK/provider defaults; independent request for every row; no forced temperature",
+    "answer_policy": "choice",
+    "answer_parser_version": "chameleon-choice-parser-v1",
+    "endpoint": "http://127.0.0.1:8080/v1",
+    "routed_model": "chameleon-ci",
+    "benchmark_module": "text",
+    "evaluated_at": "2026-12-03T08:28:38.826496+00:00"
+  },
+  "created_at": "2026-12-03T08:28:38.995987+00:00"
+}

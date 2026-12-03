@@ -21,12 +21,14 @@ import json
 import math
 from pathlib import Path
 import re
+import time
 import wave
 
 from chameleon.models.providers import (
     PROMPT_VERSION, SYSTEM_PROMPT, create_target_adapter, get_provider_api_key,
     normalize_provider, provider_name,
 )
+from chameleon.models.usage import response_telemetry, validate_call_options
 
 
 MODALITIES = ("text", "image", "audio", "video", "time_series", "sensor")
@@ -54,6 +56,9 @@ def provider_capabilities(provider="openai"):
         if provider == "python":
             supported, transport = True, "python-callable"
             note = "The supplied Python callable must implement this modality."
+        elif provider == "mistral" and modality in ("image", "audio", "video"):
+            supported = False
+            note = "The shared Mistral adapter currently supports text and numeric CSV inputs only."
         elif provider == "openai-compatible" and modality in ("audio", "video"):
             note += " The server must implement this content type; OpenAI compatibility alone is insufficient."
         if not supported:
@@ -204,15 +209,19 @@ def _response_text(response):
 
 
 class MultimodalAdapter:
-    def __init__(self, model, provider, modality, settings, delegate=None, client=None, answer_fn=None):
+    def __init__(self, model, provider, modality, settings, delegate=None, client=None, answer_fn=None, call_options=None):
         self.model, self.provider, self.modality = model, provider, modality
         self.settings, self.delegate, self.client, self.answer_fn = settings, delegate, client, answer_fn
+        self.call_options = call_options or {"timeout_seconds": 60.0, "max_output_tokens": None}
+        self.last_call = None
+        self._response_telemetry = {}
         self.metadata = dict(delegate.metadata if delegate else {"model": model, "provider": provider})
         self.metadata.update({
             "modality": modality, "prompt_version": PROMPT_VERSION,
             "transport": provider_capabilities(provider)[modality]["transport"],
             "input_representation": {"video": "complete-video-file", "audio": "complete-pcm-wav", "image": "complete-image-file", "time_series": "complete-csv-text", "sensor": "complete-csv-text"}.get(modality, "text"),
             "max_asset_bytes": settings["max_asset_bytes"], "max_table_chars": settings["max_table_chars"],
+            "runtime": self.call_options,
         })
         if client is not None:
             self.metadata.update({"adapter": "openai-responses", "endpoint": "https://openrouter.ai/api/v1", "max_retries": 0})
@@ -234,6 +243,27 @@ class MultimodalAdapter:
         return [path]
 
     def __call__(self, question, choices, assets=None):
+        started = time.perf_counter()
+        previous = getattr(self.delegate, "last_call", None)
+        self._response_telemetry = {}
+        self.last_call = {"status": "running", "usage": {}, "usage_source": "unavailable",
+                          "request_id": None, "response_id": None, "cost": None, "cost_estimate": None}
+        try:
+            result = self._answer(question, choices, assets)
+            self.last_call["status"] = "completed"
+            return result
+        except BaseException as exc:
+            self.last_call.update(status="interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "error",
+                                  error_type=type(exc).__name__)
+            raise
+        finally:
+            observed = getattr(self.delegate, "last_call", None)
+            if isinstance(observed, dict) and observed is not previous:
+                self.last_call.update(observed)
+            self.last_call.update(self._response_telemetry)
+            self.last_call["latency_seconds"] = time.perf_counter() - started
+
+    def _answer(self, question, choices, assets=None):
         if not isinstance(question, str) or not question.strip() or not isinstance(choices, dict) or not 2 <= len(choices) <= 8:
             raise ValueError("Provide a question and 2 to 8 answer choices.")
         if any(not re.fullmatch(r"[A-H]", str(key)) or not isinstance(value, str) or not value.strip() for key, value in choices.items()):
@@ -255,11 +285,14 @@ class MultimodalAdapter:
         if self.client is not None:
             media = ({"type": "input_audio", "input_audio": {"data": encoded, "format": "wav"}} if self.modality == "audio" else
                      {"type": "input_video", "video_url": data_url})
+            options = {"max_output_tokens": self.call_options["max_output_tokens"]} if self.call_options["max_output_tokens"] is not None else {}
             response = self.client.responses.create(
                 model=self.model.removeprefix("openrouter/"), instructions=SYSTEM_PROMPT,
                 input=[{"role": "user", "content": [{"type": "input_text", "text": prompt}, media]}],
                 stream=False, store=False,
+                **options,
             )
+            self._response_telemetry = response_telemetry(response, currency="USD")
             return _response_text(response)
         if self.modality == "image":
             media = {"type": "image_url", "image_url": {"url": data_url}}
@@ -290,10 +323,13 @@ class MultimodalAdapter:
         self.close()
 
 
-def create_multimodal_adapter(model, provider="openai", modality="image", base_url=None, api_key=None, answer_fn=None, settings=None):
+def create_multimodal_adapter(model, provider="openai", modality="image", base_url=None, api_key=None, answer_fn=None, settings=None,
+                              timeout_seconds=60.0, max_output_tokens=None):
     """Create a destination-specific adapter without issuing discovery/inference."""
     if not isinstance(model, str) or not model.strip():
         raise ValueError("Provide the exact target model ID.")
+    timeout_seconds, max_output_tokens = validate_call_options(timeout_seconds, max_output_tokens)
+    call_options = {"timeout_seconds": timeout_seconds, "max_output_tokens": max_output_tokens}
     modality = getattr(modality, "value", modality)
     if modality not in MODALITIES:
         raise ValueError("Unknown modality: " + str(modality))
@@ -313,17 +349,18 @@ def create_multimodal_adapter(model, provider="openai", modality="image", base_u
         raise ValueError("video_fps is supported only by the native Gemini video route; it is never silently ignored.")
     model = model.strip()
     if provider == "python":
-        return MultimodalAdapter(model, provider, modality, settings, answer_fn=answer_fn)
+        return MultimodalAdapter(model, provider, modality, settings, answer_fn=answer_fn, call_options=call_options)
     if provider == "openrouter" and modality in ("audio", "video"):
         key = get_provider_api_key(provider, api_key)
         try:
             from openai import OpenAI
         except ImportError as exc:
             raise ImportError("Install the OpenAI-compatible client with chameleon-eval[openai].") from exc
-        client = OpenAI(api_key=key, base_url="https://openrouter.ai/api/v1", timeout=60.0, max_retries=0)
+        client = OpenAI(api_key=key, base_url="https://openrouter.ai/api/v1", timeout=timeout_seconds, max_retries=0)
         if not hasattr(client, "responses"):
             client.close()
             raise ImportError("OpenRouter audio/video requires openai>=1.66. Update the client before evaluation.")
-        return MultimodalAdapter(model, provider, modality, settings, client=client)
-    delegate = create_target_adapter(model, provider=provider, base_url=base_url, api_key=api_key)
-    return MultimodalAdapter(model, provider, modality, settings, delegate=delegate)
+        return MultimodalAdapter(model, provider, modality, settings, client=client, call_options=call_options)
+    delegate = create_target_adapter(model, provider=provider, base_url=base_url, api_key=api_key,
+                                     timeout_seconds=timeout_seconds, max_output_tokens=max_output_tokens)
+    return MultimodalAdapter(model, provider, modality, settings, delegate=delegate, call_options=call_options)

@@ -1214,6 +1214,7 @@ def cmd_status(args):
         status = {"project": project.config.project_name, "settings": settings,
                   "credential_file_present": (project.project_dir / ".env").is_file(), "files": {}}
         status["plan"] = project_request_plan(project, settings)
+        status["runs"] = kernel.list_runs(project)
         for name in Project.SUBDIRS:
             directory = project.project_dir / name
             status["files"][name] = sum(1 for path in directory.rglob("*") if path.is_file() and not path.name.startswith("."))
@@ -1277,6 +1278,7 @@ def cmd_analyze(args):
 def _run_project_distortions(args, project_path):
     """Use the same module dispatch as the dashboard, including media-only runs."""
     from chameleon.kernel import BenchmarkKernel
+    from chameleon.cli.reporting import execution_observer
     kernel = BenchmarkKernel(project_path.parent)
     project = kernel.load_project(project_path.name)
     config = project.get_user_config()
@@ -1298,15 +1300,21 @@ def _run_project_distortions(args, project_path):
         raise ValidationError("Supply --model with the exact model ID to use for paraphrasing.")
     api_key = None if media_only else project_api_key(project_path, key_name)
 
-    def report_progress(done, total):
-        if done == total or done % 50 == 0:
-            print(f"Processed {done:,} of {total:,} variants", flush=True)
-
-    print("Generating media variants locally" if media_only else f"Generating variants with {model_name} through {provider}", flush=True)
-    result = kernel.generate_variants(
-        project, model=model_name.strip(), api_key=api_key, provider=provider, base_url=base_url,
-        progress_callback=report_progress,
-    )
+    quiet = getattr(args, "json", False)
+    observer, observation = execution_observer(quiet=quiet)
+    if not quiet:
+        print("Generating media variants locally" if media_only else f"Generating variants with {model_name} through {provider}", flush=True)
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) if quiet else contextlib.nullcontext():
+            result = kernel.generate_variants(
+                project, model=model_name.strip(), api_key=api_key, provider=provider, base_url=base_url,
+                event_callback=observer,
+            )
+    except KeyboardInterrupt as error:
+        args.interrupted_run_id = getattr(error, "run_id", None) or observation["run_id"]
+        raise
     if not media_only:
         kernel.configure(project, generator={"provider": provider, "model": model_name.strip(),
                                            "base_url": base_url, "api_key_env": key_name})
@@ -1315,14 +1323,16 @@ def _run_project_distortions(args, project_path):
 
 def cmd_distort(args):
     """Generate distortions for project data using the unified runner."""
-    print_banner()
+    quiet = getattr(args, "json", False)
+    if not quiet:
+        print_banner()
     
     project_name = args.project
     projects_dir = Path(args.projects_dir)
     project_path = projects_dir / project_name
     
     if not project_path.exists():
-        print(f"❌ Project '{project_name}' not found")
+        print(f"Project '{project_name}' not found", file=sys.stderr)
         return 1
     
     try:
@@ -1331,15 +1341,17 @@ def cmd_distort(args):
         data_files = list(original_data_dir.glob("*.csv"))
         
         if not data_files:
-            print(f"\n❌ No data files found in {original_data_dir}")
-            print(f"   Run file upload first or copy CSV files manually.")
+            print(f"No data files found in {original_data_dir}. Import questions before generating variants.", file=sys.stderr)
             return 1
         
-        print(f"\n📁 Data files found: {len(data_files)}")
-        for f in data_files:
-            print(f"   • {f.name}")
+        if not quiet:
+            print(f"\n📁 Data files found: {len(data_files)}")
+            for f in data_files:
+                print(f"   • {f.name}")
         
         # Confirm
+        if quiet and not args.yes:
+            raise ValidationError("Use --yes with --json to run generation without a prompt.")
         if not args.yes:
             proceed = get_yes_no("\n   Start distortion generation?", default=True)
             if not proceed:
@@ -1347,46 +1359,64 @@ def cmd_distort(args):
                 return 0
         
         result = _run_project_distortions(args, project_path)
+        if quiet:
+            print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
         if result.get("status") != "complete" or result.get("incomplete", 0):
             print("Distortion generation is incomplete. Review the saved progress and rerun the command.", file=sys.stderr)
             print(f"   {project_command('distort', project_name, projects_dir)}", file=sys.stderr)
             return 1
         
-        print("\nReview the variants in the terminal or interface before evaluating the model.")
-        print(f"   {project_command('review', project_name, projects_dir)}")
-        print(f"   {project_command('ui', None, projects_dir)}")
-        print(f"   {project_command('evaluate', project_name, projects_dir)}")
+        if not quiet:
+            print("\nReview the variants in the terminal or interface before evaluating the model.")
+            print(f"   {project_command('review', project_name, projects_dir)}")
+            print(f"   {project_command('ui', None, projects_dir)}")
+            print(f"   {project_command('evaluate', project_name, projects_dir)}")
         
         return 0
         
+    except KeyboardInterrupt:
+        import shlex
+        import subprocess
+        options = []
+        for flag, field in (("--provider", "provider"), ("--model", "model"), ("--base-url", "base_url"), ("--api-key-env", "api_key_env")):
+            value = getattr(args, field, None)
+            if value is not None:
+                options.extend([flag, str(value)])
+        if args.yes:
+            options.append("--yes")
+        if quiet:
+            options.append("--json")
+        command = project_command("distort", project_name, projects_dir)
+        if options:
+            command += " " + (subprocess.list2cmdline(options) if os.name == "nt" else shlex.join(options))
+        if quiet:
+            print(json.dumps({"status": "interrupted", "run_id": getattr(args, "interrupted_run_id", None), "resume_command": command}, ensure_ascii=False))
+        else:
+            print("Generation interrupted. Continue from the last saved checkpoint with the same generator:", file=sys.stderr)
+            print(command, file=sys.stderr)
+        return 130
     except (ImportError, NotImplementedError, OSError, ValueError, ValidationError) as e:
         print(f"Could not generate distortions. {e}", file=sys.stderr)
         print(f"   {project_command('doctor', project_name, projects_dir)}", file=sys.stderr)
         return 1
-    except Exception as e:
-        print(f"\n❌ Error during distortion generation: {e}")
-        import traceback
-        traceback.print_exc()
+    except Exception:
+        print("Generation failed. Inspect runs --project NAME --logs --run RUN_ID and retry after checking the provider.", file=sys.stderr)
         return 1
 
 
 def _cmd_evaluate_direct(args, project_path, target):
-    """Evaluate a model directly and report the score."""
+    """Run or resume an evaluation, keeping machine-readable output separate."""
+    from chameleon.cli.reporting import execution_observer, render_report
+    quiet = getattr(args, "json", False)
     if not (project_path / "distorted_data" / "distortions_complete.csv").is_file():
         print("Generate and review the paraphrases before direct evaluation.", file=sys.stderr)
         print(f"   {project_command('distort', project_path.name, project_path.parent)}", file=sys.stderr)
         return 1
-
-    def report_progress(done, total):
-        if done == total or done % 50 == 0:
-            print(f"Processed {done:,} of {total:,} responses", flush=True)
-
+    observer, state = execution_observer(quiet=quiet)
     provider = "openai"
     try:
         from chameleon.kernel import BenchmarkKernel
-        from chameleon.cli.reporting import render_report
         from chameleon.models.providers import PROVIDER_SPECS
-
         model_override = getattr(args, "model", None)
         model_name = model_override if model_override is not None else target.get("name", "")
         if not isinstance(model_name, str):
@@ -1396,18 +1426,62 @@ def _cmd_evaluate_direct(args, project_path, target):
             target, provider=getattr(args, "provider", None), base_url=getattr(args, "base_url", None),
             api_key_env=getattr(args, "api_key_env", None),
         )
-
         api_key = project_api_key(project_path, key_name)
-
-        print(f"Evaluating {model} with {PROVIDER_SPECS[provider]['label']}", flush=True)
         kernel = BenchmarkKernel(project_path.parent)
         project = kernel.load_project(project_path.name)
-        paths = kernel.evaluate(
-            project, model=model, base_url=base_url, api_key=api_key,
-            progress_callback=report_progress, provider=provider,
-            require_review=not getattr(args, "allow_unreviewed", False),
-        )
+        resume = getattr(args, "resume", None)
+        from chameleon.models.pricing import estimate_project, validate_estimate
+        connection_overrides = {"target": {"provider": provider, "model": model, "base_url": base_url}}
+        estimate_file = getattr(args, "estimate_file", None)
+        if estimate_file is not None:
+            quote = json.loads(Path(estimate_file).expanduser().read_text(encoding="utf-8"))
+            quote = validate_estimate(project, quote, connection_overrides=connection_overrides)
+        elif resume:
+            quote = None  # Reuse the run's frozen quote; do not silently replace its prices.
+        else:
+            quote = estimate_project(project, connection_overrides=connection_overrides)
+        if not quiet:
+            print(f"Evaluating {model} with {PROVIDER_SPECS[provider]['label']}", flush=True)
+            if resume:
+                from chameleon.cli.reporting import render_run_status
+                print("Resuming saved run; connection and experiment must match:")
+                print(render_run_status(kernel.run_status(project, resume)))
+            elif quote is not None:
+                from chameleon.cli.reporting import render_estimate
+                print(render_estimate(quote))
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()) if quiet else contextlib.nullcontext():
+            paths = kernel.evaluate(
+                project, model=model, base_url=base_url, api_key=api_key,
+                progress_callback=lambda done, total: None, event_callback=observer, provider=provider,
+                resume_run_id=resume, cost_estimate=quote, require_review=not getattr(args, "allow_unreviewed", False),
+            )
         summary = json.loads(paths["score"].read_text(encoding="utf-8"))
+    except KeyboardInterrupt as error:
+        run_id = getattr(error, "run_id", None) or state["run_id"]
+        resume_command = project_command('evaluate', project_path.name, project_path.parent)
+        if run_id:
+            import shlex
+            import subprocess
+            resume_options = ["--resume", str(run_id)]
+            for flag, value in (("--model", getattr(args, "model", None)), ("--provider", getattr(args, "provider", None)),
+                                ("--base-url", getattr(args, "base_url", None)), ("--api-key-env", getattr(args, "api_key_env", None))):
+                if value is not None:
+                    resume_options.extend([flag, str(value)])
+            if getattr(args, "allow_unreviewed", False):
+                resume_options.append("--allow-unreviewed")
+            resume_command += " " + (subprocess.list2cmdline(resume_options) if os.name == "nt" else shlex.join(resume_options))
+        payload = {"status": "interrupted", "run_id": run_id, "resume_command": resume_command if run_id else None}
+        if quiet:
+            print(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+        else:
+            if run_id:
+                print("Evaluation interrupted. Completed responses are saved.", file=sys.stderr)
+                print(f"Resume with matching model settings: {resume_command}", file=sys.stderr)
+            else:
+                print("Evaluation interrupted before a saved run was created.", file=sys.stderr)
+        return 130
     except ImportError:
         extra = "openai" if provider in ("openai", "openai-compatible") else "providers"
         print(f"Install chameleon-eval[{extra}] to use the selected provider.", file=sys.stderr)
@@ -1415,8 +1489,7 @@ def _cmd_evaluate_direct(args, project_path, target):
     except (OSError, ValueError, TypeError, NotImplementedError, ValidationError) as error:
         print(f"Could not run direct evaluation. {error}", file=sys.stderr)
         return 1
-
-    print(render_report(paths["score"], failure_limit=getattr(args, "failures", 10)))
+    print(render_report(paths["score"], json_output=quiet, failure_limit=getattr(args, "failures", 10)))
     return 0 if summary.get("chameleon_score") is not None else 1
 
 
@@ -1425,14 +1498,15 @@ def cmd_evaluate(args):
     import yaml
     from dotenv import load_dotenv, set_key
     
-    print_banner()
+    if not getattr(args, "json", False):
+        print_banner()
     
     project_name = args.project
     projects_dir = Path(args.projects_dir)
     project_path = projects_dir / project_name
     
     if not project_path.exists():
-        print(f"❌ Project '{project_name}' not found")
+        print(f"Project '{project_name}' not found", file=sys.stderr)
         return 1
     
     # Load project config to get target model vendor
@@ -1456,6 +1530,9 @@ def cmd_evaluate(args):
     )
     if mode == "direct":
         return _cmd_evaluate_direct(args, project_path, target)
+    if getattr(args, "resume", None) or getattr(args, "json", False) or getattr(args, "estimate_file", None):
+        print("--resume, --estimate-file and --json require direct evaluation. Use --mode direct.", file=sys.stderr)
+        return 1
     if mode != "batch":
         print(f"Set target_model.mode to direct or batch in {config_path}.", file=sys.stderr)
         return 1
@@ -1900,6 +1977,7 @@ def main(argv: Optional[List[str]] = None):
     from chameleon.models.providers import PROVIDER_SPECS, provider_name
 
     providers = [name for name in PROVIDER_SPECS if name != "python"]
+    generator_providers = list(dict.fromkeys(["mistral", *providers]))
 
     def distortion_provider_id(value):
         return "mistral" if value.strip().lower() == "mistral" else provider_name(value)
@@ -1968,7 +2046,7 @@ def main(argv: Optional[List[str]] = None):
     init_parser.add_argument("--transform", help="Modality transform name (see modules and settings)")
     init_parser.add_argument("--parameters", help="Transform parameters as a JSON object")
     init_parser.add_argument("--seed", type=int, help="Reproducible media transform seed")
-    init_parser.add_argument("--generator-provider", choices=["mistral", *providers], type=distortion_provider_id, help="Defaults to target provider")
+    init_parser.add_argument("--generator-provider", choices=generator_providers, type=distortion_provider_id, help="Defaults to target provider")
     init_parser.add_argument("--generator-model", help="Defaults to target model")
     init_parser.add_argument("--generator-base-url", help="Compatible generator endpoint")
     init_parser.add_argument("--generator-api-key-env", help="Generator credential variable name")
@@ -2004,10 +2082,11 @@ def main(argv: Optional[List[str]] = None):
     distort_parser = add_command("distort", "Generate paraphrases with Mistral or a selected model")
     distort_parser.add_argument("--project", "-p", required=True, help="Project name")
     distort_parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation")
-    distort_parser.add_argument("--provider", choices=["mistral", *providers], type=distortion_provider_id, help="Paraphrase provider (defaults to project settings)")
+    distort_parser.add_argument("--provider", choices=generator_providers, type=distortion_provider_id, help="Paraphrase provider (defaults to project settings)")
     distort_parser.add_argument("--model", help="Paraphrase model ID")
     distort_parser.add_argument("--base-url", help="API base URL for an OpenAI-compatible paraphrase model")
     distort_parser.add_argument("--api-key-env", metavar="ENV_NAME", help="Credential environment variable for the paraphrase provider")
+    distort_parser.add_argument("--json", action="store_true", help="Machine-readable result; requires --yes and suppresses terminal progress")
     distort_parser.set_defaults(func=cmd_distort)
     
     # evaluate command
@@ -2020,6 +2099,9 @@ def main(argv: Optional[List[str]] = None):
     evaluate_parser.add_argument("--api-key-env", metavar="ENV_NAME", help="Key variable for direct mode (explicit for custom endpoints)")
     evaluate_parser.add_argument("--allow-unreviewed", action="store_true", help="Explicit exploratory evaluation; results remain provisional")
     evaluate_parser.add_argument("--failures", type=int, default=10, help="Number of failure pairs to print in the terminal")
+    evaluate_parser.add_argument("--resume", metavar="RUN_ID", help="Resume a saved direct run; input, model connection, and scoring must match")
+    evaluate_parser.add_argument("--estimate-file", type=Path, help="Use a matching quote saved from estimate --json; otherwise read cached prices without refreshing")
+    evaluate_parser.add_argument("--json", action="store_true", help="Machine-readable report without terminal progress")
     evaluate_parser.set_defaults(func=cmd_evaluate)
     
     # workflow command
@@ -2031,7 +2113,25 @@ def main(argv: Optional[List[str]] = None):
     workflow_parser.add_argument("--allow-unreviewed", action="store_true", help="Explicit exploratory evaluation after generation; otherwise review is required")
     workflow_parser.set_defaults(func=cmd_workflow)
     
-    from chameleon.cli.parity import cmd_settings, cmd_review, cmd_report, cmd_connect, cmd_modules
+    from chameleon.cli.parity import cmd_settings, cmd_review, cmd_report, cmd_connect, cmd_modules, cmd_runs, cmd_estimate
+    runs_parser = add_command("runs", "Inspect durable generation/evaluation progress and saved event logs")
+    runs_parser.add_argument("--project", "-p", required=True)
+    runs_parser.add_argument("--run", metavar="RUN_ID", help="Show one saved run; omit to list runs")
+    runs_parser.add_argument("--logs", action="store_true", help="Include redacted saved events; requires --run")
+    runs_parser.add_argument("--limit", type=int, default=1000, help="Maximum number of recent log events to return (default: 1000)")
+    runs_parser.add_argument("--json", action="store_true")
+    runs_parser.set_defaults(func=cmd_runs)
+
+    estimate_parser = add_command("estimate", "Estimate target and generator costs with explicit assumptions and pricing provenance")
+    estimate_parser.add_argument("--project", "-p", required=True)
+    estimate_parser.add_argument("--refresh-prices", action="store_true", help="Explicitly fetch current public pricing; otherwise use cached prices without network access")
+    for prefix, role in (("", "target"), ("generator-", "generator")):
+        estimate_parser.add_argument(f"--{prefix}input-tokens", type=int, help=f"Assumed input tokens per {role} request")
+        estimate_parser.add_argument(f"--{prefix}output-tokens", type=int, help=f"Assumed output tokens per {role} request")
+        estimate_parser.add_argument(f"--{prefix}input-rate", type=float, help=f"Manual {role} input price in USD per million tokens; supply output rate too")
+        estimate_parser.add_argument(f"--{prefix}output-rate", type=float, help=f"Manual {role} output price in USD per million tokens; supply input rate too")
+    estimate_parser.add_argument("--json", action="store_true")
+    estimate_parser.set_defaults(func=cmd_estimate)
     modules_parser = add_command("modules", "List executable modality modules")
     modules_parser.add_argument("--json", action="store_true", help="Machine-readable output")
     modules_parser.set_defaults(func=cmd_modules)
@@ -2051,7 +2151,7 @@ def main(argv: Optional[List[str]] = None):
     settings_parser.add_argument("--seed", type=int)
     settings_parser.add_argument("--reset-variants", action="store_true", help="Archive current variants when changing the distortion design; saved reports remain")
     for role in ("generator", "target"):
-        settings_parser.add_argument(f"--{role}-provider", choices=(["mistral", *providers] if role == "generator" else providers), type=(distortion_provider_id if role == "generator" else provider_name))
+        settings_parser.add_argument(f"--{role}-provider", choices=(generator_providers if role == "generator" else providers), type=(distortion_provider_id if role == "generator" else provider_name))
         settings_parser.add_argument(f"--{role}-model")
         settings_parser.add_argument(f"--{role}-base-url")
         settings_parser.add_argument(f"--{role}-api-key-env", help="Environment variable name, never a secret value")
@@ -2083,7 +2183,7 @@ def main(argv: Optional[List[str]] = None):
     connect_parser = add_command("connect", "Send one explicit diagnostic request to the configured model")
     connect_parser.add_argument("--project", "-p", required=True)
     connect_parser.add_argument("--role", choices=("target", "generator"), default="target")
-    connect_parser.add_argument("--provider", choices=["mistral", *providers], type=distortion_provider_id)
+    connect_parser.add_argument("--provider", choices=generator_providers, type=distortion_provider_id)
     connect_parser.add_argument("--model")
     connect_parser.add_argument("--base-url")
     connect_parser.add_argument("--api-key-env")
@@ -2128,6 +2228,8 @@ def main(argv: Optional[List[str]] = None):
                 raise ValidationError("The project must be inside --projects-dir; external project symlinks are not supported.")
         if getattr(args, "failures", 0) < 0:
             raise ValidationError("--failures must be zero or greater.")
+        if getattr(args, "limit", 1) < 1:
+            raise ValidationError("--limit must be a positive integer.")
     except (OSError, RuntimeError, ValueError, ValidationError) as exc:
         print(f"Invalid command options. {exc}", file=sys.stderr)
         return 1

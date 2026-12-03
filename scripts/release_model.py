@@ -5,6 +5,7 @@ Run download, serve (in a separate process), then journey. Outputs stay under
 """
 
 import argparse
+from collections import Counter
 import csv
 import hashlib
 import json
@@ -320,19 +321,108 @@ def journey(root, reviewed=None):
     assert reviewed_path.read_bytes() == before, "Complete reviewed generation must remain unchanged on resume"
     cli("evaluate", "-p", "real-generated")
     verify_report(kernel, project, evidence / "reviewed-report", approved=True)
-    cli("report", "-p", "real-generated")
+    terminal = cli("report", "-p", "real-generated")
+    (evidence / "terminal-report.txt").write_text(terminal.stdout, encoding="utf-8")
     cli("report", "-p", "real-generated", "--json")
     cli("status", "-p", "real-generated", "--json")
     cli("analyze", "-p", "real-generated")
+    resume_evidence = verify_durable_resume(kernel, project, evidence, cli)
+    estimates = verify_cost_estimates(cli)
+    (evidence / "cost-estimates.json").write_text(json.dumps(estimates, indent=2, ensure_ascii=False), encoding="utf-8")
     summary = {"generation_complete": bool(complete), "generated_semantics_reviewed": True,
                "review_repair_run": True, "retained_model_variants": retained, "reviewer_authored_repairs": repairs,
                "model": MODEL_ALIAS, "question_count": len(QUESTIONS),
                "mu": list(LEVELS), "variants_per_question_per_mu": VARIANTS,
                "expected_target_requests": len(QUESTIONS) * (1 + (len(LEVELS) - 1) * VARIANTS),
-               "live_requests": True, "mocked": False}
+               "live_requests": True, "mocked": False,
+               "durable_resume": resume_evidence, "cost_estimates_verified": True}
     (evidence / "journey.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print("REAL_MODEL_JOURNEY=" + json.dumps(summary), flush=True)
     assert retained > 0, "This journey must retain at least one inspected actual model paraphrase"
+
+
+def verify_durable_resume(kernel, project, evidence, cli):
+    """Interrupt real inference after durable commits, then resume in a new process."""
+    from chameleon.runs import RunInterrupted
+
+    expected = len(QUESTIONS) * (1 + (len(LEVELS) - 1) * VARIANTS)
+
+    def stop_after_two(completed, total):
+        assert total == expected
+        if completed == 2:
+            raise KeyboardInterrupt("Release check: interrupt after two committed responses")
+
+    try:
+        kernel.evaluate(project, progress_callback=stop_after_two)
+    except RunInterrupted as interrupted:
+        run_id = interrupted.run_id
+        partial = json.loads(Path(interrupted.reports["score"]).read_text(encoding="utf-8"))
+        assert partial["coverage"]["completed"] == 2
+        assert partial["coverage"]["expected"] == expected
+        assert partial["chameleon_score"] is None
+    else:
+        raise AssertionError("The deliberately interrupted run must report its resumable run ID")
+    status_before = kernel.run_status(project, run_id)
+    events_before = kernel.run_events(project, run_id)
+    committed_before = {event["row_id"]: event["result"] for event in events_before if event["event"] == "row_completed"}
+    assert len(committed_before) == 2
+    assert status_before["completed"] == 2
+    assert status_before["status"] == "interrupted"
+    assert status_before["can_resume"] is True
+    before_fingerprint = status_before["fingerprint"]
+    # A separate CLI process is essential: no in-memory adapter or result cache
+    # survives from the deliberately interrupted Python invocation.
+    cli("runs", "-p", "real-generated", "--run", run_id, "--logs", "--json")
+    cli("evaluate", "-p", "real-generated", "--resume", run_id)
+    status = kernel.run_status(project, run_id)
+    events = kernel.run_events(project, run_id)
+    attempts = Counter(event["row_id"] for event in events if event["event"] == "row_started")
+    completed = [event for event in events if event["event"] == "row_completed"]
+    assert len(attempts) == expected and set(attempts.values()) == {1}, "Resume repeated a committed request"
+    assert len(completed) == expected
+    final_records = {event["row_id"]: event["result"] for event in completed}
+    assert all(final_records[row_id] == record for row_id, record in committed_before.items())
+    assert status["fingerprint"] == before_fingerprint
+    assert status["status"] == "complete" and status["completed"] == expected
+    assert status["resume_count"] == 1 and status["skipped_completed"] == 2
+    usage = {name: sum(event.get("telemetry", {}).get("usage", {}).get(name, 0) for event in completed)
+             for name in ("input_tokens", "output_tokens", "total_tokens")}
+    assert all(value > 0 for value in usage.values()), "The real llama.cpp usage response must be retained"
+    assert {name: status["usage"][name] for name in usage} == usage, "Run usage must match the sum of actual request telemetry"
+    assert status["cost"]["reported_usd"] is None, "Local token usage must not invent a billed dollar charge"
+    assert status["cost"]["unavailable_requests"] == expected
+    identifiers = [event.get("telemetry", {}).get("response_id") for event in completed]
+    assert all(identifiers) and len(set(identifiers)) == expected
+    directory = Path(status["run_directory"])
+    shutil.copytree(directory, evidence / "resumed-report", dirs_exist_ok=True)
+    final_score = json.loads((directory / "score.json").read_text(encoding="utf-8"))
+    assert final_score["coverage"]["completed"] == expected and final_score["chameleon_score"] is not None
+    cli("runs", "-p", "real-generated", "--json")
+    cli("runs", "-p", "real-generated", "--run", run_id, "--logs", "--json")
+    result = {"run_id": run_id, "interrupted_after_completed": 2, "final_completed": expected,
+              "requests_started": sum(attempts.values()), "repeated_completed_requests": 0,
+              "resume_count": status["resume_count"], "input_fingerprint": status["input_fingerprint"],
+              "usage": usage, "reported_cost_usd": None,
+              "note": "Real requests; interruption occurred after durable response commit, not during an indeterminate in-flight request."}
+    (evidence / "durable-resume.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print("REAL_DURABLE_RESUME=" + json.dumps(result), flush=True)
+    return result
+
+
+def verify_cost_estimates(cli):
+    """Exercise unknown and explicit-zero local pricing without billing claims."""
+    unknown = json.loads(cli("estimate", "-p", "real-generated", "--json").stdout)
+    assert unknown["total_estimated_cost"] is None
+    assert unknown["target"]["estimated_cost"] is None
+    expected = len(QUESTIONS) * (1 + (len(LEVELS) - 1) * VARIANTS)
+    assert unknown["target"]["requests"] == expected
+    assert unknown["generator"]["requests"] == expected - len(QUESTIONS)
+    zero = json.loads(cli("estimate", "-p", "real-generated", "--input-rate", "0", "--output-rate", "0",
+                          "--generator-input-rate", "0", "--generator-output-rate", "0", "--json").stdout)
+    assert zero["total_estimated_cost"] == 0
+    assert zero["target"]["pricing"]["status"] == "manual"
+    assert zero["generator"]["pricing"]["status"] == "manual"
+    return {"unknown_endpoint_price": unknown, "explicit_manual_zero_api_price": zero}
 
 
 def verify_report(kernel, project, destination, approved):
@@ -355,7 +445,7 @@ def verify_report(kernel, project, destination, approved):
     assert isinstance(score["chameleon_score"], (float, int))
     assert len(score["dataset_sha256"]) == len(score["experiment_sha256"]) == 64
     rows = pd.read_csv(destination / "results.csv", keep_default_na=False,
-                       dtype={"raw_model_answer": str, "question_id": str, "distortion_id": str})
+                       dtype={"raw_model_answer": str, "question_id": str, "distortion_id": str}, float_precision="round_trip")
     assert len(rows) == expected
     assert rows.evaluation_status.isin(["completed", "invalid_answer"]).all()
     assert rows.response_source.eq("target_evaluation").all()

@@ -32,6 +32,7 @@ def _variants():
 
 @pytest.mark.parametrize("provider,model,prefixed,env", [
     ("anthropic", "claude-user-model", "anthropic/claude-user-model", "ANTHROPIC_API_KEY"),
+    ("mistral", "mistral-user-model", "mistral/mistral-user-model", "MISTRAL_API_KEY"),
     ("gemini", "gemini-user-model", "gemini/gemini-user-model", "GEMINI_API_KEY"),
     ("xai", "grok-user-model", "xai/grok-user-model", "XAI_API_KEY"),
     ("openrouter", "anthropic/claude-user-model", "openrouter/anthropic/claude-user-model", "OPENROUTER_API_KEY"),
@@ -116,7 +117,7 @@ def test_native_openai_has_explicit_destination(monkeypatch):
     adapter.close()
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "gemini", "xai", "openrouter", "python"])
+@pytest.mark.parametrize("provider", ["anthropic", "mistral", "gemini", "xai", "openrouter", "python"])
 def test_native_provider_rejects_unselected_custom_destination(provider):
     with pytest.raises(ValueError, match="Custom base URLs"):
         normalize_provider(provider, "https://custom.example/v1")
@@ -168,6 +169,7 @@ def test_native_provider_uses_same_score_and_export_schema(monkeypatch, tmp_path
 
 @pytest.mark.parametrize("provider,model", [
     ("anthropic", "claude-test-model"),
+    ("mistral", "mistral-test-model"),
     ("gemini", "gemini-test-model"),
     ("xai", "grok-test-model"),
     ("openrouter", "anthropic/claude-test-model"),

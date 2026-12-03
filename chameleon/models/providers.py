@@ -6,8 +6,10 @@ Local serving tools use their existing OpenAI-compatible HTTP interfaces.
 """
 
 import os
+import time
 from typing import Callable, Dict, Optional
 from urllib.parse import urlsplit
+from chameleon.models.usage import response_telemetry, validate_call_options
 
 PROMPT_VERSION = "chameleon-single-choice-v1"
 SYSTEM_PROMPT = (
@@ -18,6 +20,7 @@ SYSTEM_PROMPT = (
 PROVIDER_SPECS = {
     "openai": {"label": "OpenAI", "api_key_env": "OPENAI_API_KEY", "model_prefix": "", "adapter": "openai-compatible"},
     "anthropic": {"label": "Anthropic / Claude", "api_key_env": "ANTHROPIC_API_KEY", "model_prefix": "anthropic/", "adapter": "litellm"},
+    "mistral": {"label": "Mistral", "api_key_env": "MISTRAL_API_KEY", "model_prefix": "mistral/", "adapter": "litellm"},
     "gemini": {"label": "Google / Gemini", "api_key_env": "GEMINI_API_KEY", "model_prefix": "gemini/", "adapter": "litellm"},
     "xai": {"label": "xAI / Grok", "api_key_env": "XAI_API_KEY", "model_prefix": "xai/", "adapter": "litellm"},
     "openrouter": {"label": "OpenRouter", "api_key_env": "OPENROUTER_API_KEY", "model_prefix": "openrouter/", "adapter": "litellm"},
@@ -106,15 +109,34 @@ def _response_text(response) -> str:
 class TargetAdapter:
     """Callable inference connection whose public metadata contains no keys."""
 
-    def __init__(self, metadata, complete_fn=None, answer_fn=None, close_fn=None):
+    def __init__(self, metadata, complete_fn=None, answer_fn=None, close_fn=None, telemetry_fn=None):
         self.metadata = dict(metadata)
         self._complete_fn = complete_fn
         self._answer_fn = answer_fn
         self._close_fn = close_fn
+        self._telemetry_fn = telemetry_fn
+        self.last_call = None
+
+    def _invoke(self, function, *args):
+        started = time.perf_counter()
+        self.last_call = {"status": "running", "usage": {}, "usage_source": "unavailable",
+                          "request_id": None, "response_id": None, "cost": None, "cost_estimate": None}
+        try:
+            result = function(*args)
+            self.last_call["status"] = "completed"
+            return result
+        except BaseException as exc:
+            self.last_call.update(status="interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "error",
+                                  error_type=type(exc).__name__)
+            raise
+        finally:
+            if self._telemetry_fn is not None:
+                self.last_call.update(self._telemetry_fn() or {})
+            self.last_call["latency_seconds"] = time.perf_counter() - started
 
     def __call__(self, question: str, options: Dict[str, str]) -> str:
         if self._answer_fn is not None:
-            return self._answer_fn(question, dict(options))
+            return self._invoke(self._answer_fn, question, dict(options))
         options_text = "\n".join(f"{key}: {value}" for key, value in options.items())
         return self.complete([
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -125,7 +147,7 @@ class TargetAdapter:
         """Complete explicit messages for modules using the same connection."""
         if self._complete_fn is None:
             raise ValueError("A question/options Python callable does not implement generic chat completion.")
-        return self._complete_fn(messages)
+        return self._invoke(self._complete_fn, messages)
 
     def close(self):
         if self._close_fn is not None:
@@ -144,6 +166,8 @@ def create_target_adapter(
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
     answer_fn: Optional[Callable[[str, Dict[str, str]], str]] = None,
+    timeout_seconds: float = 60.0,
+    max_output_tokens: Optional[int] = None,
 ) -> TargetAdapter:
     """Create an adapter without model discovery or inference calls.
 
@@ -154,6 +178,7 @@ def create_target_adapter(
     if not isinstance(model, str) or not model.strip():
         raise ValueError("Provide the exact target model ID.")
     model = model.strip()
+    timeout_seconds, max_output_tokens = validate_call_options(timeout_seconds, max_output_tokens)
     provider = provider_name(provider)
     if answer_fn is not None:
         if provider not in ("openai", "python") or base_url:
@@ -168,6 +193,7 @@ def create_target_adapter(
         "model": model, "provider": provider, "adapter": spec["adapter"],
         "prompt_version": PROMPT_VERSION, "max_retries": 0,
         "generation_settings": "SDK/provider defaults; independent request for every row; no forced temperature",
+        "runtime": {"timeout_seconds": timeout_seconds, "max_output_tokens": max_output_tokens},
     }
     if provider == "python":
         if answer_fn is None:
@@ -184,13 +210,20 @@ def create_target_adapter(
         # Passing the official base explicitly also avoids an ambient URL
         # changing the destination while reusing an OpenAI credential.
         endpoint = base_url or "https://api.openai.com/v1"
-        client = OpenAI(api_key=key, base_url=endpoint, timeout=60.0, max_retries=0)
+        client = OpenAI(api_key=key, base_url=endpoint, timeout=timeout_seconds, max_retries=0)
         metadata["endpoint"] = endpoint
+        observed = {}
 
         def complete(messages):
-            return _response_text(client.chat.completions.create(model=model, messages=messages))
+            observed.clear()
+            options = {}
+            if max_output_tokens is not None:
+                options["max_completion_tokens" if provider == "openai" else "max_tokens"] = max_output_tokens
+            response = client.chat.completions.create(model=model, messages=messages, **options)
+            observed.update(response_telemetry(response))
+            return _response_text(response)
 
-        return TargetAdapter(metadata, complete_fn=complete, close_fn=client.close)
+        return TargetAdapter(metadata, complete_fn=complete, close_fn=client.close, telemetry_fn=lambda: dict(observed))
 
     try:
         from litellm import completion
@@ -199,17 +232,22 @@ def create_target_adapter(
     prefix = spec["model_prefix"]
     routed_model = model if model.startswith(prefix) else prefix + model
     metadata["routed_model"] = routed_model
+    observed = {}
 
     def complete(messages):
+        observed.clear()
+        options = {"max_tokens": max_output_tokens} if max_output_tokens is not None else {}
         response = completion(
             # Follow LiteLLM's documented prefix-only routing. Supplying both
             # a prefixed model and custom_llm_provider can bypass prefix
             # stripping in some versions and send an invalid upstream ID.
             model=routed_model,
             messages=messages, api_key=key,
-            num_retries=0, max_retries=0, timeout=60.0,
+            num_retries=0, max_retries=0, timeout=timeout_seconds,
             fallbacks=[], caching=False,
+            **options,
         )
+        observed.update(response_telemetry(response, source="sdk_normalized_response", currency="USD" if provider == "openrouter" else None))
         return _response_text(response)
 
-    return TargetAdapter(metadata, complete_fn=complete)
+    return TargetAdapter(metadata, complete_fn=complete, telemetry_fn=lambda: dict(observed))

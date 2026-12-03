@@ -170,8 +170,24 @@ class MediaReleaseJourneys(unittest.TestCase):
         self.assertEqual(settings["axis"], axis)
         self.assertEqual(settings["transform"], transform)
         with zipfile.ZipFile(io.BytesIO(report_archive(output["report"].parent))) as bundle:
-            self.assertEqual(set(bundle.namelist()), {"REPORT.md", "score.json", "results.csv", "failures.csv"})
+            expected_files = {"REPORT.md", "score.json", "results.csv", "failures.csv",
+                              "run.json", "inputs.csv", "events.jsonl"}
+            generation_files = {"generation_run.json": "run.json", "generation_events.jsonl": "events.jsonl"}
+            expected_files.update(name for name in generation_files if (output["report"].parent / name).is_file())
+            self.assertEqual(set(bundle.namelist()), expected_files)
             self.assertEqual(json.loads(bundle.read("score.json")), summary)
+            # These journeys generated variants before evaluation, so both
+            # snapshots must exist and exactly match that completed invocation.
+            for archived, source_name in generation_files.items():
+                self.assertIn(archived, expected_files)
+                self.assertEqual(bundle.read(archived), (Path(generated["run_directory"]) / source_name).read_bytes())
+            generation_manifest = json.loads(bundle.read("generation_run.json"))
+            self.assertEqual(generation_manifest["run_id"], generated["run_id"])
+            self.assertEqual(generation_manifest["kind"], "generation")
+            self.assertEqual(generation_manifest["completed"], 2)
+            generation_events = [json.loads(line) for line in bundle.read("generation_events.jsonl").splitlines()]
+            self.assertEqual(sum(event["event"] == "row_completed" for event in generation_events), 2)
+            self.assertTrue(all(event["run_id"] == generated["run_id"] for event in generation_events))
 
         before = reviewed.to_dict("records")
         with patch("chameleon.models.providers.create_target_adapter") as no_repeat_generator:
@@ -281,6 +297,98 @@ class MediaReleaseJourneys(unittest.TestCase):
         self.assertTrue(rows.loc[rows.miu.gt(0), "distorted_question"].eq("").all())
         self.assertTrue(rows.asset_path.ne("").all())
         return project, rows, rewrite
+
+    def test_local_generation_journal_resumes_without_repeating_saved_transforms(self):
+        from chameleon.media.transforms import transform_asset
+        frame, _, _, _ = self.fixture("image")
+        project = self.kernel.create_project(frame, "journal_local", "fixture", [0, .5, 1], variants=1,
+            modality="image", provider="python", experiment={"axis": "media", "transform": "brightness"})
+
+        def interrupt(done, total):
+            self.assertEqual(total, 2)
+            if done == 1:
+                raise KeyboardInterrupt
+
+        with patch("chameleon.models.providers.create_target_adapter") as adapter:
+            with self.assertRaises(KeyboardInterrupt):
+                self.kernel.generate_variants(project, progress_callback=interrupt)
+        adapter.assert_not_called()
+        first = self.kernel.load_variants(project)
+        saved = first.loc[first.miu.eq(.5)].iloc[0]
+        self.assertTrue(saved.asset_path)
+        journal_dir = next((project.results_dir / "generation").iterdir())
+        manifest = json.loads((journal_dir / "run.json").read_text())
+        self.assertEqual(manifest["status"], "interrupted")
+        self.assertEqual(manifest["completed"], 1)
+        events = [json.loads(line) for line in (journal_dir / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(sum(item["event"] == "transformation_completed" for item in events), 1)
+        self.assertFalse(any(item["event"].startswith("generation_attempt") for item in events))
+        with patch("chameleon.modules.media.transform_asset", wraps=transform_asset) as transform:
+            resumed = self.kernel.generate_variants(project)
+        self.assertEqual(transform.call_count, 1)
+        self.assertEqual(resumed["status"], "complete")
+        second = self.kernel.load_variants(project)
+        self.assertEqual(second.loc[second.miu.eq(.5), "asset_sha256"].iloc[0], saved.asset_sha256)
+        manifest = json.loads((Path(resumed["run_directory"]) / "run.json").read_text())
+        self.assertEqual(manifest["total"], 1)
+        self.assertEqual(manifest["configuration"]["skipped_completed_variants"], 1)
+        self.assertTrue(manifest["configuration"]["resumed_from_checkpoint"])
+        self.assertEqual(manifest["usage_coverage"]["requests"], 0)
+        self.assertEqual(manifest["cost"]["unavailable_requests"], 0)
+        self.assertTrue(all(value is None for value in manifest["usage"].values()))
+        with patch("chameleon.models.providers.create_target_adapter") as adapter, \
+                patch("chameleon.modules.media.transform_asset") as transform:
+            completed = self.kernel.generate_variants(project)
+        self.assertIsNone(completed["run_id"])
+        adapter.assert_not_called()
+        transform.assert_not_called()
+
+    def test_joint_generation_checkpoints_asset_before_interrupted_question_work(self):
+        from chameleon.media.transforms import transform_asset
+        from chameleon.modules.media import MediaModule
+        frame, _, rewrite, _ = self.fixture("image")
+        project = self.kernel.create_project(frame, "journal_joint", "fixture", [0, .5, 1], variants=1,
+            modality="image", provider="python", experiment={"axis": "joint", "transform": "brightness"})
+        adapter = Mock()
+        adapter.__enter__ = Mock(return_value=adapter)
+        adapter.__exit__ = Mock(return_value=False)
+        adapter.complete.return_value = rewrite
+        adapter.last_call = {"usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14},
+                             "usage_source": "provider_response", "latency_seconds": .01,
+                             "response_id": "fixture-response", "cost": None, "cost_estimate": None}
+
+        def interrupt(event):
+            if event["event"] == "transformation_completed":
+                raise KeyboardInterrupt
+
+        module = MediaModule("image")
+        with patch("chameleon.models.providers.create_target_adapter", return_value=adapter):
+            with self.assertRaises(KeyboardInterrupt):
+                module.generate_variants(project, model="fixture-generator", provider="openai", event_callback=interrupt)
+        adapter.complete.assert_not_called()
+        interrupted = self.kernel.load_variants(project)
+        saved_asset = interrupted.loc[interrupted.miu.eq(.5), "asset_sha256"].iloc[0]
+        self.assertTrue(saved_asset)
+        self.assertTrue(interrupted.loc[interrupted.miu.gt(0), "distorted_question"].eq("").all())
+        with patch("chameleon.models.providers.create_target_adapter", return_value=adapter), \
+                patch("chameleon.modules.media.transform_asset", wraps=transform_asset) as transform:
+            resumed = module.generate_variants(project, model="fixture-generator", provider="openai")
+        self.assertEqual(transform.call_count, 1)
+        self.assertEqual(adapter.complete.call_count, 2)
+        self.assertEqual(resumed["status"], "complete")
+        completed = self.kernel.load_variants(project)
+        self.assertEqual(completed.loc[completed.miu.eq(.5), "asset_sha256"].iloc[0], saved_asset)
+        events = [json.loads(line) for line in (Path(resumed["run_directory"]) / "events.jsonl").read_text().splitlines()]
+        attempts = [event for event in events if event["event"] == "generation_attempt_completed"]
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(all(event["accepted"] for event in attempts))
+        self.assertEqual(sum(event["telemetry"]["usage"]["total_tokens"] for event in attempts), 28)
+        self.assertEqual(sum(event["event"] == "transformation_completed" for event in events), 1)
+        manifest = json.loads((Path(resumed["run_directory"]) / "run.json").read_text())
+        self.assertEqual(manifest["usage"]["total_tokens"], 28)
+        self.assertEqual(manifest["usage_coverage"]["requests"], 2)
+        self.assertEqual(manifest["usage_coverage"]["reported_requests"], 2)
+        self.assertEqual(manifest["cost"]["unavailable_requests"], 2)
 
     def test_failed_joint_rewrites_keep_assets_and_allow_one_slot_repair(self):
         project, rows, rewrite = self.pending_image()

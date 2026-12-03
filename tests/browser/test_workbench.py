@@ -6,6 +6,7 @@ Ordinary regression runs neither launch a server nor download a model/browser.
 """
 
 import io
+import html
 import json
 import os
 from pathlib import Path
@@ -14,8 +15,10 @@ import socket
 import subprocess
 import sys
 import time
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 import zipfile
 
 import pandas as pd
@@ -242,6 +245,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
         expander(page, label, True)
     page.get_by_role("button", name="Save experiment settings", exact=True).click()
     expect(page.get_by_text("Settings saved. The UI and CLI now use these values.", exact=True)).to_be_visible()
+    page.screenshot(path=str(evidence / "ui-settings.png"), full_page=True)
 
     tab(page, "2 · Distortion & review")
     generate = page.get_by_role("button", name="Generate missing variants", exact=True)
@@ -294,6 +298,22 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     tab(page, "3 · Evaluate")
     page.get_by_role("button", name="Test model connection", exact=True).click()
     expect(page.get_by_text("Connection verified: the selected model returned a text response.", exact=True)).to_be_visible(timeout=120000)
+    expander(page, "Pre-run cost calculator")
+    page.get_by_role("button", name="Calculate estimate", exact=True).click()
+    expect(page.get_by_test_id("stMetric").filter(has=page.get_by_text("Estimated experiment cost", exact=True))).to_contain_text("Unavailable")
+    page.get_by_role("button", name="Refresh live prices", exact=True).click()
+    expect(page.get_by_text("Pricing refresh requested.", exact=False)).to_be_visible()
+    for role in ("target", "generator"):
+        check(page, "checkbox", f"Set {role} rates manually")
+        enter(page, f"{role.title()} input rate (USD per million tokens)", "NaN")
+        expect(page.get_by_role("button", name="Calculate estimate", exact=True)).to_be_disabled()
+        enter(page, f"{role.title()} input rate (USD per million tokens)", "0.2")
+        enter(page, f"{role.title()} output rate (USD per million tokens)", "0.8")
+    page.get_by_role("button", name="Calculate estimate", exact=True).click()
+    estimate_file = download(page, "Download cost estimate", evidence / "cost-estimate.json")
+    assert json.loads(estimate_file.read_text())["total_estimated_cost"] > 0
+    page.screenshot(path=str(evidence / "ui-cost-calculator.png"), full_page=True)
+    expander(page, "Pre-run cost calculator", False)
     run = page.get_by_role("button", name="Run benchmark", exact=True)
     expect(run).to_be_disabled()
     check(page, "checkbox", re.compile("Send the reviewed questions"))
@@ -302,6 +322,8 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     expect(page.get_by_text("Run saved. Open Results for the score, coverage, and failures.", exact=True)).to_be_visible(timeout=180000)
     tab(page, "4 · Results")
     expect(page.get_by_test_id("stMetric").filter(has=page.get_by_text("Chameleon Score", exact=True))).to_be_visible()
+    page.screenshot(path=str(evidence / "ui-results.png"), full_page=True)
+    expect(expander(page, "Estimate saved before this run")).to_contain_text("token_assumptions")
     expect(expander(page, "Score details and provenance")).to_contain_text("score_version")
     expect(page.get_by_role("heading", name="Accuracy and score contribution at each μ", exact=True)).to_be_visible()
     expect(expander(page, "Individual trial accuracies").get_by_test_id("stDataFrame")).to_be_visible()
@@ -310,7 +332,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     expect(expander(page, "Complete explanation and report").get_by_role("heading", name="Chameleon Benchmark Report", exact=True)).to_be_visible()
     bundle = download(page, "Download complete run", evidence / "ui-report.zip")
     with zipfile.ZipFile(bundle) as archive:
-        assert {"REPORT.md", "score.json", "results.csv", "failures.csv"} <= set(archive.namelist())
+        assert {"REPORT.md", "score.json", "results.csv", "failures.csv", "run.json", "inputs.csv", "events.jsonl", "estimate.json"} <= set(archive.namelist())
         summary = json.loads(archive.read("score.json"))
         results = pd.read_csv(io.BytesIO(archive.read("results.csv")))
         assert summary["coverage"]["expected"] == summary["coverage"]["completed"] == 3
@@ -321,6 +343,28 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
         assert results.target_model_name.eq(MODEL).all()
         assert set(results.miu) == {0, 1}
         (evidence / "score.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    tab(page, "Runs & activity")
+    select(page, "Run history", re.compile(" · evaluation · "))
+    expect(page.get_by_role("button", name="Resume unfinished requests", exact=True)).to_be_disabled()
+    expect(expander(page, "Event details")).to_contain_text("row_completed")
+    download(page, "Download event log", evidence / "ui-events.jsonl")
+    download(page, "Download run evidence", evidence / "ui-evidence.zip")
+    page.get_by_role("button", name="Refresh run history", exact=True).click()
+    settled(page)
+    page.screenshot(path=str(evidence / "ui-run-history.png"), full_page=True)
+    page.get_by_role("button", name="Load saved run connection", exact=True).click()
+    settled(page)
+    tab(page, "3 · Evaluate")
+    expect(page.get_by_role("checkbox", name=re.compile("Send the reviewed questions"))).not_to_be_checked()
+    expect(page.get_by_label("Target API key", exact=True)).to_have_value("")
+    transcript = Path(".release-test/evidence/terminal-report.txt")
+    if transcript.is_file():
+        transcript_page = page.context.new_page()
+        transcript_page.set_content("<html><head><meta charset='utf-8'></head><body style='background:#101820;color:#eaf2f8;padding:32px;font:16px/1.45 monospace'>"
+            "<h1 style='font:22px sans-serif'>Captured CLI output from the real local-model run</h1><pre style='white-space:pre-wrap'>"
+            + html.escape(transcript.read_text(encoding="utf-8")) + "</pre></body></html>")
+        transcript_page.screenshot(path=str(evidence / "cli-report.png"), full_page=True)
+        transcript_page.close()
     # Do not require a high score: poor model answers are legitimate benchmark
     # findings. The release gate is complete, real, attributed requests/reporting.
     print("REAL_UI_MODEL_RESULT", json.dumps({"model": MODEL, "score": summary["chameleon_score"], "coverage": summary["coverage"]}))
@@ -369,6 +413,11 @@ def test_image_upload_transform_preview_review_and_archive(workbench):
     assert transformed.semantic_review == "approved"
     assert transformed.asset_sha256 != transformed.original_asset_sha256
     assert transformed.question_mu == 0 and transformed.media_mu == 1
+    tab(page, "Runs & activity")
+    expect(page.get_by_text("Saved destination: local asset transform.", exact=False)).to_be_visible()
+    expect(page.get_by_role("button", name="Load saved run connection", exact=True)).to_be_disabled()
+    expect(page.get_by_role("button", name="Resume missing variants", exact=True)).to_be_disabled()
+    download(page, "Download run evidence", evidence / "image-generation-evidence.zip")
     tab(page, "Settings · μ & models")
     enter(page, "μ grid", "0,0.5,1")
     page.get_by_role("button", name="Save experiment settings", exact=True).click()
@@ -378,3 +427,97 @@ def test_image_upload_transform_preview_review_and_archive(workbench):
     expect(page.get_by_text("Settings saved. The UI and CLI now use these values.", exact=True)).to_be_visible()
     archived = list((scratch / "Projects" / "browser-images" / "variant_history").rglob("distortions_complete.csv"))
     assert len(archived) == 1
+
+
+def test_real_model_failure_history_and_resume_preserve_completed_requests(workbench):
+    """Inject one HTTP failure; both successful answers still come from the real model."""
+    from chameleon.kernel import BenchmarkKernel
+
+    page, evidence, scratch = workbench
+    requests = []
+
+    class OneFailureProxy(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(json.loads(body))
+            if len(requests) == 2:
+                payload = json.dumps({"error": {"message": "Release test injected interruption", "type": "release_fixture"}}).encode()
+                self.send_response(503)
+            else:
+                request = Request(ENDPOINT.rstrip("/") + "/chat/completions", body,
+                                  {"Content-Type": "application/json", "Authorization": "Bearer local-release"})
+                with urlopen(request, timeout=120) as response:
+                    payload = response.read()
+                    self.send_response(response.status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_):
+            pass
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), OneFailureProxy)
+    thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    thread.start()
+    try:
+        endpoint = f"http://127.0.0.1:{proxy.server_address[1]}/v1"
+        kernel = BenchmarkKernel(scratch / "Projects")
+        source = pd.DataFrame([{"question_id": "q1", "question": "What is 2 plus 2?",
+            "answer_options": '{"A":"3","B":"4"}', "correct_answer": "B"}])
+        project = kernel.create_project(source, "browser-recovery", MODEL, [0, 1], 1,
+            provider="openai-compatible", base_url=endpoint)
+        rows = pd.DataFrame([{"question_id": "q1", "question_text": source.question.iloc[0],
+            "distorted_question": wording, "options_json": source.answer_options.iloc[0], "answer": "B", "miu": mu}
+            for mu, wording in [(0, source.question.iloc[0]), (1, "Calculate the sum of 2 and 2.")]])
+        kernel.save_variants(project, rows)
+        kernel.review_variants(project, reviewer="Release fixture reviewer",
+            reason="Authored semantic match: identical sum, answer choices and answer B; no generated wording was approved automatically.")
+        page.reload()
+        select(page, "Project", "browser-recovery")
+        tab(page, "3 · Evaluate")
+        enter(page, "Target API key", "local-release-fixture")
+        check(page, "checkbox", re.compile("Send the reviewed questions"))
+        page.get_by_role("button", name="Run benchmark", exact=True).click()
+        expect(page.get_by_text("Run saved with incomplete or rejected data.", exact=False)).to_be_visible(timeout=180000)
+        assert len(requests) == 2
+        saved = kernel.list_runs(project)
+        assert len(saved) == 1 and saved[0]["completed"] == saved[0]["failed"] == 1
+        run_id = saved[0]["id"]
+        tab(page, "Runs & activity")
+        expect(page.get_by_test_id("stMetric").filter(has=page.get_by_text("Saved provisional score lower bound", exact=True))).to_be_visible()
+        page.screenshot(path=str(evidence / "ui-paused-run.png"), full_page=True)
+        download(page, "Download run evidence", evidence / "paused-evidence.zip")
+        page.get_by_role("button", name="Load saved run connection", exact=True).click()
+        settled(page)
+        expect(page.get_by_role("button", name="Resume unfinished requests", exact=True)).to_be_disabled()
+        tab(page, "3 · Evaluate")
+        expect(page.get_by_label("Target API key", exact=True)).to_have_value("")
+        expect(page.get_by_role("checkbox", name=re.compile("Send the reviewed questions"))).not_to_be_checked()
+        check(page, "checkbox", re.compile("Send the reviewed questions"))
+        tab(page, "Runs & activity")
+        page.get_by_role("button", name="Resume unfinished requests", exact=True).click()
+        expect(page.get_by_text("Resume finished.", exact=False)).to_be_visible(timeout=180000)
+        settled(page)
+        assert len(requests) == 3
+        assert requests[0]["messages"] != requests[1]["messages"]
+        assert requests[1]["messages"] == requests[2]["messages"]
+        assert len(kernel.list_runs(project)) == 1
+        complete = kernel.run_status(project, run_id)
+        assert complete["status"] == "complete" and complete["completed"] == 2 and complete["failed"] == 0
+        expect(page.get_by_role("button", name="Resume unfinished requests", exact=True)).to_be_disabled()
+        expect(expander(page, "Event details")).to_contain_text("row_failed")
+        log = download(page, "Download event log", evidence / "recovered-events.jsonl")
+        assert "local-release-fixture" not in log.read_text(encoding="utf-8")
+        download(page, "Download run evidence", evidence / "recovered-evidence.zip")
+        (evidence / "recovery-result.json").write_text(json.dumps({"model": MODEL, "real_responses": 2,
+            "injected_http_failures": 1, "total_http_attempts": len(requests), "run_id": run_id,
+            "completed": complete["completed"], "failed": complete["failed"],
+            "baseline_requested_once": True, "only_failed_rewrite_retried": True}, indent=2), encoding="utf-8")
+        page.screenshot(path=str(evidence / "ui-resumed-run.png"), full_page=True)
+        tab(page, "4 · Results")
+        expect(page.get_by_test_id("stMetric").filter(has=page.get_by_text("Response coverage", exact=True))).to_contain_text("2 / 2")
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        thread.join(timeout=10)

@@ -130,7 +130,7 @@ def project_api_key(project_path: Path, key_name: Optional[str]) -> Optional[str
 
 
 def generator_target_settings(engine, *, provider=None, base_url=None, api_key_env=None):
-    """Resolve a generation connection, including the Mistral Batch path."""
+    """Resolve a generation connection, including native Mistral credentials."""
     configured_provider = engine.get("vendor", "mistral")
     configured_url = engine.get("api_base_url") or engine.get("base_url")
     configured_key = engine.get("api_key_env_var")
@@ -430,9 +430,7 @@ def cmd_doctor(args):
     ]
     if not is_demo:
         for role, selected in (("Model evaluation", provider), ("Paraphrase generation", generator)):
-            if selected == "mistral":
-                module, extra = "mistralai", "mistral"
-            elif PROVIDER_SPECS[selected]["adapter"] == "litellm":
+            if PROVIDER_SPECS[selected]["adapter"] == "litellm":
                 module, extra = "litellm", "providers"
             else:
                 module, extra = "openai", "openai"

@@ -52,6 +52,18 @@ identical raw responses, with no additional inference. Formatting failures stay
 visible even when a verbose but unambiguous choice receives correctness credit.
 See [the score calculation](scoring.md) for formulas and a worked example.
 
+The journey also interrupts another real evaluation after two responses have
+been durably saved, then resumes it through a separate CLI process. It verifies
+that each of the fifteen planned row identities was requested once, that the
+first two stored responses remain unchanged, and that the journal's token totals
+equal the provider-reported usage on those requests. This adds fifteen actual
+target requests to the release check. It tests interruption after response
+commit; an in-flight request can remain indeterminate across a crash.
+
+Local endpoint costs are verified as unknown when no price was supplied. A
+separate explicit-zero manual-rate estimate is labeled as an assumption rather
+than a provider bill. The test does not call a paid cloud provider.
+
 The browser journey uploads questions, creates a project, changes settings,
 generates actual model drafts, edits and reviews wording, imports a changed
 review file, checks the connection, evaluates and downloads the report ZIP.
@@ -69,6 +81,8 @@ reviews the result and archives drafts when the experiment changes.
 | Dashboard | Streamlit widget journeys plus actual Chromium uploads, clicks, downloads and local-model HTTP requests |
 | Media | Every implemented transform and each question/media/joint axis using actual image, PCM WAV, FFmpeg video and numeric CSV assets |
 | Provider adapters | SDK serialization, routing, credential isolation, unsupported transport rejection; real local OpenAI-compatible inference |
+| Execution history | Real interruption after two committed responses, process restart, row-level resume without repeating saved successes, event history and usage reconciliation |
+| Costs | Unknown local prices stay unknown; explicit manual rates remain estimates; provider token telemetry is distinct from monetary charges |
 | Installation | Wheel in a clean environment outside the checkout; Docker build, launcher health check, persistence and installed media tests |
 | Platforms | Linux Python 3.9/3.11/3.12, macOS Python 3.12 and Windows Python 3.12 regression jobs; Linux x64 Docker and browser/model jobs |
 
@@ -80,8 +94,62 @@ the Docker release job includes it and runs these tests without that omission.
 
 GitHub Actions retains the `real-model-release-evidence` artifact for 30 days:
 model identity and hashes, original/generated/reviewed CSVs, command transcript,
-raw target responses, score JSON, answer-policy comparison, Markdown reports, browser screenshots and
+raw target responses, score JSON, answer-policy comparison, durable resume journal,
+reported token usage, cost estimates, Markdown reports, browser screenshots and
 Playwright traces. Keep or download these artifacts when publishing a release.
+
+For repository documentation, `scripts/export_release_evidence.py` emits only an
+allowlist of the public fixture's report, score JSON and named screenshots. Each
+base64 chunk includes a byte count and SHA-256 digest. It does not export general
+logs, user project paths or credentials. The [checked example](example-report.md)
+is a durable snapshot of real inference evidence.
+
+## Optional hosted-provider smoke checks
+
+Hosted requests are disabled by default. Each selected route sends one small
+public fixture, with a 64-output-token limit, a 30-second timeout and no automatic
+retries. Supply an exact model ID that supports the requested input; no model is
+guessed or silently substituted by Chameleon.
+
+| Provider | Credential environment variable | Exact text-model environment variable |
+| --- | --- | --- |
+| OpenAI | `OPENAI_API_KEY` | `CHAMELEON_LIVE_OPENAI_MODEL` |
+| Anthropic / Claude | `ANTHROPIC_API_KEY` | `CHAMELEON_LIVE_ANTHROPIC_MODEL` |
+| Gemini | `GEMINI_API_KEY` | `CHAMELEON_LIVE_GEMINI_MODEL` |
+| xAI / Grok | `XAI_API_KEY` | `CHAMELEON_LIVE_XAI_MODEL` |
+| OpenRouter | `OPENROUTER_API_KEY` | `CHAMELEON_LIVE_OPENROUTER_MODEL` |
+| Mistral | `MISTRAL_API_KEY` | `CHAMELEON_LIVE_MISTRAL_MODEL` |
+
+With the chosen credentials and model IDs already in the environment, run:
+
+```bash
+CHAMELEON_LIVE_PROVIDER_TESTS=1 python -m unittest tests.live.test_provider_smoke -v
+```
+
+For another modality, set `CHAMELEON_LIVE_<PROVIDER>_<MODALITY>_MODEL`, where the
+modality is `IMAGE`, `AUDIO`, `VIDEO`, `TIME_SERIES` or `SENSOR`. Mistral currently
+supports text and numeric CSV through this adapter; its image, audio and video
+routes explicitly skip. A real video fixture requires FFmpeg.
+
+In GitHub Actions, store keys as repository secrets and exact model IDs as
+repository variables with the names above. Enable the workflow's
+`live_providers` input, or set repository variable
+`CHAMELEON_LIVE_PROVIDER_TESTS=1` for trusted repository runs. Fork pull requests
+cannot enable paid calls. Optional repository variable
+`CHAMELEON_LIVE_MEDIA_MODELS_JSON` maps provider → modality → exact model ID, for
+example `{"gemini":{"image":"YOUR_EXACT_MODEL_ID"}}`.
+
+The `live-provider-smoke-evidence` artifact contains
+`provider-matrix.json`: 36 provider/modality entries with passed, failed or
+explicit skipped status. Missing credentials, missing model IDs, unsupported
+transports and disabled opt-in are not successful validation. No raw SDK
+diagnostics or credentials are exported.
+
+The release workflow separately refreshes the public OpenRouter and LiteLLM
+pricing catalogs, verifies exact lookups for six provider routes and retains
+`pricing-probe.json`. This makes no model requests and does not establish model
+availability or invoice accuracy. CI also retains the resolved Docker dependency
+versions, `pip check` result and unsuppressed `pip-audit` advisories.
 
 ## What a passing gate means
 

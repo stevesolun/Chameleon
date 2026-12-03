@@ -103,67 +103,34 @@ class TextModule:
         return data
 
     def generate_variants(
-        self, project, *, model, api_key=None, provider="mistral", base_url=None, progress_callback=None
+        self, project, *, model, api_key=None, provider="mistral", base_url=None, progress_callback=None, event_callback=None
     ):
-        """Generate through a provider adapter or the resumable Mistral runner."""
-        import pandas as pd
-        from chameleon.core.datasets import load_original_files
-        from chameleon.distortion.runner import DistortionConfig, DistortionRunner
-
-        if provider != "mistral":
-            from chameleon.distortion.generator import generate_project_variants
-            from chameleon.models.providers import PROVIDER_SPECS, normalize_provider, validate_endpoint
-            base_url = validate_endpoint(base_url)
-            provider = normalize_provider(provider, base_url)
-            result = generate_project_variants(
-                project, model=model, provider=provider, api_key=api_key, base_url=base_url,
-                progress_callback=progress_callback,
-            )
-            # Persist connection choices only after source/checkpoint validation.
-            engine = {"vendor": provider, "provider": provider, "model_name": model.strip(),
-                      "api_base_url": base_url, "base_url": base_url,
-                      "api_key_env_var": PROVIDER_SPECS[provider]["api_key_env"],
-                      "api_key_env": PROVIDER_SPECS[provider]["api_key_env"]}
-            project.update_user_config({"distortion": {"engine": engine}})
-            project.config.distortion_config.engine.vendor = provider
-            project.config.distortion_config.engine.model_name = model.strip()
-            project.config.distortion_config.engine.api_base_url = base_url
-            project.config.distortion_config.engine.api_key_env_var = engine["api_key_env_var"]
-            project._save_config()
-            return result
-        if base_url is not None:
-            raise ValueError("The Mistral runner uses its fixed provider endpoint; choose an OpenAI-compatible provider for custom URLs.")
-        if not api_key or not isinstance(api_key, str):
-            raise ValueError("Provide the Mistral API key for this generation operation.")
-        if not isinstance(model, str) or not model.strip():
-            raise ValueError("Provide the distortion model name.")
-        self.validate_input(load_original_files(sorted(project.original_data_dir.glob("*.csv"))))
-        path = project.distorted_data_dir / "distortions_complete.csv"
-        if path.exists():
-            existing = pd.read_csv(path, keep_default_na=False, dtype={"question_id": str}, float_precision="round_trip")
-            existing["semantic_review"] = "unreviewed"
-            existing.loc[existing.miu == 0, "semantic_review"] = "baseline"
-            existing.to_csv(path, index=False)
-        project.update_user_config({"distortion": {"engine": {
-            "vendor": provider, "provider": provider, "model_name": model.strip(),
-            "api_base_url": None, "base_url": None,
-            "api_key_env_var": "MISTRAL_API_KEY", "api_key_env": "MISTRAL_API_KEY",
-        }}})
-        project.config.distortion_config.engine.model_name = model.strip()
-        project.config.distortion_config.engine.vendor = "mistral"
-        project.config.distortion_config.engine.api_base_url = None
-        project.config.distortion_config.engine.api_key_env_var = "MISTRAL_API_KEY"
-        project._save_config()
-        settings = project.config.distortion_config
-        runner_config = DistortionConfig(
-            project.project_dir, settings.miu_values, settings.distortions_per_question,
-            model.strip(), api_key, max_retries_per_question=3,
+        """Generate through the shared, journaled provider adapter path."""
+        from chameleon.distortion.generator import generate_project_variants
+        from chameleon.models.providers import PROVIDER_SPECS, normalize_provider, validate_endpoint
+        base_url = validate_endpoint(base_url)
+        provider = normalize_provider(provider, base_url)
+        result = generate_project_variants(
+            project, model=model, provider=provider, api_key=api_key, base_url=base_url,
+            progress_callback=progress_callback, event_callback=event_callback,
         )
-        return DistortionRunner(runner_config).run(display_progress=False)
+        # Persist connection choices only after source/checkpoint validation.
+        engine = {"vendor": provider, "provider": provider, "model_name": model.strip(),
+                  "api_base_url": base_url, "base_url": base_url,
+                  "api_key_env_var": PROVIDER_SPECS[provider]["api_key_env"],
+                  "api_key_env": PROVIDER_SPECS[provider]["api_key_env"]}
+        project.update_user_config({"distortion": {"engine": engine}})
+        project.config.distortion_config.engine.vendor = provider
+        project.config.distortion_config.engine.model_name = model.strip()
+        project.config.distortion_config.engine.api_base_url = base_url
+        project.config.distortion_config.engine.api_key_env_var = engine["api_key_env_var"]
+        project._save_config()
+        return result
 
     def evaluate(
         self, project, *, data=None, model=None, provider=None, base_url=None,
         api_key=None, answer_fn=None, progress_callback=None, require_review=True,
+        resume_run_id=None, event_callback=None, cost_estimate=None,
     ):
         import pandas as pd
         from chameleon.benchmark import write_benchmark_report
@@ -188,12 +155,16 @@ class TextModule:
         data = self.validate_variants(project, data)
         if require_review and not data.semantic_review.isin(["approved", "baseline"]).all():
             raise ValueError("Approve every variant before running this benchmark, or explicitly choose exploratory unreviewed evaluation.")
-        results = evaluate_dataframe(
-            data, model=model, provider=provider, base_url=base_url,
-            api_key=api_key, answer_fn=answer_fn, progress_callback=progress_callback,
-            answer_policy=get_experiment_settings(project).get("scoring", {}).get("answer_policy", "strict"),
-        )
-        results["benchmark_module"] = self.module_id
-        results.attrs["experiment_settings"] = get_experiment_settings(project)
-        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]
-        return write_benchmark_report(results, project.results_dir / "direct" / run_id)
+        from chameleon.runs import RunJournal, run_directory, evaluation_configuration, finalize_evaluation
+        answer_policy = get_experiment_settings(project)["scoring"]["answer_policy"]
+        configuration = evaluation_configuration(project, model, provider, base_url, answer_policy, require_review)
+        from chameleon.runs import validate_run_estimate
+        cost_estimate = validate_run_estimate(project, cost_estimate, configuration, resume_run_id)
+        with RunJournal(run_directory(project, resume_run_id), inputs=data, configuration=configuration,
+                        resume=resume_run_id is not None, event_callback=event_callback, cost_estimate=cost_estimate) as journal:
+            results = evaluate_dataframe(
+                data, model=model, provider=provider, base_url=base_url,
+                api_key=api_key, answer_fn=answer_fn, progress_callback=progress_callback,
+                answer_policy=answer_policy, journal=journal,
+            )
+            return finalize_evaluation(project, results, journal, self.module_id)

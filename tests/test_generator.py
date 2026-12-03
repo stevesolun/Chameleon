@@ -1,6 +1,7 @@
 """Direct generation tests with a fake provider and real project checkpoints."""
 
 import tempfile
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -189,3 +190,64 @@ class TestDirectGenerator(unittest.TestCase):
         old.to_csv(self.checkpoint, index=False)
         self.generate([SECOND_REWRITE])
         self.assertEqual(self.read_checkpoint().trial_index.tolist(), ["0", "1", "2"])
+
+    def test_interrupt_after_a_slot_preserves_it_and_resume_only_requests_missing_slot(self):
+        def stop_after_first(done, total):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.generate([REWRITE], stop_after_first)
+        checkpoint = self.read_checkpoint()
+        self.assertEqual(checkpoint.distorted_question.tolist(), [ORIGINAL, REWRITE, ""])
+        manifests = list((self.project.results_dir / "generation").glob("*/run.json"))
+        self.assertEqual(len(manifests), 1)
+        self.assertEqual(json.loads(manifests[0].read_text())["status"], "interrupted")
+        result, complete = self.generate([SECOND_REWRITE])
+        self.assertEqual(complete.call_count, 1)
+        self.assertEqual(result["status"], "complete")
+        manifest = json.loads((Path(result["run_directory"]) / "run.json").read_text())
+        self.assertTrue(manifest["configuration"]["resumed_from_checkpoint"])
+        self.assertEqual(manifest["configuration"]["skipped_completed_variants"], 1)
+
+    def test_attempt_logs_preserve_rejected_output_usage_and_safe_error_class(self):
+        events = []
+        complete = Mock(side_effect=[ORIGINAL, REWRITE, SECOND_REWRITE])
+        usage = {"usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+                 "usage_source": "provider_response", "cost": {"amount": .001, "currency": "USD", "source": "provider"}}
+        adapter = TargetAdapter({}, complete_fn=complete, telemetry_fn=lambda: usage)
+        with patch("chameleon.distortion.generator.create_target_adapter", return_value=adapter):
+            result = generate_project_variants(self.project, "local", "openai-compatible", base_url="http://localhost:8000/v1",
+                                               event_callback=events.append)
+        saved = [json.loads(line) for line in (Path(result["run_directory"]) / "events.jsonl").read_text().splitlines()]
+        attempts = [event for event in saved if event["event"] == "generation_attempt_completed"]
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual([event["accepted"] for event in attempts], [False, True, True])
+        self.assertEqual(attempts[0]["raw_response"], ORIGINAL)
+        self.assertEqual(sum(event["telemetry"]["usage"]["input_tokens"] for event in attempts), 30)
+        self.assertTrue(all(event["kind"] == "generation" for event in events))
+        self.assertEqual(len([event for event in saved if event["event"] == "row_completed"]), 2)
+        manifest = json.loads((Path(result["run_directory"]) / "run.json").read_text())
+        self.assertEqual(manifest["usage_coverage"]["requests"], 3)
+        self.assertEqual(manifest["usage"]["input_tokens"], 30)
+        self.assertAlmostEqual(manifest["cost"]["reported_usd"], .003)
+        self.assertEqual(manifest["completed"], 2)
+        self.assertEqual(manifest["correct"], 0)
+        self.assertEqual(manifest["incorrect"], 0)
+
+    def test_generation_estimate_is_saved_and_uses_reported_tokens(self):
+        from chameleon.models.pricing import estimate_project
+        quote = estimate_project(self.project, manual_rates={"generator": {
+            "input_per_million": 2, "output_per_million": 5,
+        }}, connection_overrides={"generator": {
+            "provider": "openai-compatible", "model": "local", "base_url": "http://localhost:8000/v1",
+        }})
+        adapter = TargetAdapter({}, complete_fn=Mock(side_effect=[REWRITE, SECOND_REWRITE]), telemetry_fn=lambda: {
+            "usage": {"input_tokens": 10, "output_tokens": 2}, "usage_source": "provider_response",
+        })
+        with patch("chameleon.distortion.generator.create_target_adapter", return_value=adapter), \
+                patch("chameleon.models.pricing.estimate_project", return_value=quote):
+            result = generate_project_variants(self.project, "local", "openai-compatible", base_url="http://localhost:8000/v1")
+        directory = Path(result["run_directory"])
+        self.assertEqual(json.loads((directory / "estimate.json").read_text()), quote)
+        manifest = json.loads((directory / "run.json").read_text())
+        self.assertAlmostEqual(manifest["cost"]["estimated_usd"], .00006)
+        self.assertIsNone(manifest["cost"]["reported_usd"])

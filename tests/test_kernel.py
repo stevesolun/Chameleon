@@ -1,6 +1,7 @@
 """Real kernel routing and offline text lifecycle, with no provider calls."""
 
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -172,16 +173,37 @@ class TestKernel(unittest.TestCase):
             self.assertNotIn("never-persist-me", Path(path).read_text())
         self.assertFalse(any(key in self.kernel.__dict__ for key in ["api_key", "credentials"]))
 
-    def test_generation_routes_to_real_runner_without_storing_key(self):
+    def test_mistral_generation_uses_shared_journal_usage_progress_and_resume(self):
         project = self.project()
-        with patch("chameleon.distortion.runner.DistortionRunner") as runner:
-            runner.return_value.run.return_value = {"status": "incomplete", "incomplete": 1}
-            result = self.kernel.generate_variants(project, model="generator", provider="mistral", api_key="ephemeral-key")
+        responses = iter(["What is two plus two?"] * 3 + ["Adding two to two yields which number?"])
+        calls, progress, events = [], [], []
+
+        def completion(**kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=next(responses)))],
+                                   usage=SimpleNamespace(prompt_tokens=7, completion_tokens=3, total_tokens=10))
+
+        with patch.dict(sys.modules, {"litellm": SimpleNamespace(completion=completion)}):
+            result = self.kernel.generate_variants(project, model="generator", provider="mistral", api_key="ephemeral-key",
+                                                   progress_callback=lambda done, total: progress.append((done, total)),
+                                                   event_callback=events.append)
             self.assertEqual(result["status"], "incomplete")
-            self.assertEqual(runner.call_args.args[0].api_key, "ephemeral-key")
-            runner.return_value.run.assert_called_once_with(display_progress=False)
-        self.assertNotIn("ephemeral-key", (project.project_dir / "config.yaml").read_text())
-        with self.assertRaisesRegex(ValueError, "fixed provider endpoint"):
+            first = json.loads((Path(result["run_directory"]) / "run.json").read_text())
+            self.assertEqual(first["usage_coverage"]["requests"], 3)
+            self.assertEqual(first["usage"]["input_tokens"], 21)
+            result = self.kernel.generate_variants(project, model="generator", provider="mistral", api_key="ephemeral-key")
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(len(calls), 4)
+            self.kernel.generate_variants(project, model="generator", provider="mistral", api_key="ephemeral-key")
+            self.assertEqual(len(calls), 4)  # The completed CSV slot is not called again.
+        self.assertEqual(progress, [(1, 1)])
+        self.assertTrue(events)
+        self.assertTrue(all(event["kind"] == "generation" for event in events))
+        self.assertTrue(all(call["model"] == "mistral/generator" and call["api_key"] == "ephemeral-key" for call in calls))
+        for artifact in project.project_dir.rglob("*"):
+            if artifact.is_file() and artifact.suffix in (".json", ".jsonl", ".yaml", ".csv"):
+                self.assertNotIn("ephemeral-key", artifact.read_text())
+        with self.assertRaisesRegex(ValueError, "Custom base URLs"):
             self.kernel.generate_variants(project, provider="mistral", base_url="http://localhost:8000/v1", api_key="x")
 
     def test_local_generation_routes_through_adapter_and_requires_review(self):

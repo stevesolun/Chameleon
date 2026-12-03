@@ -79,7 +79,7 @@ class CliReleaseTests(unittest.TestCase):
     def test_every_command_exposes_help_without_side_effects(self):
         commands = ("demo", "ui", "init", "validate", "doctor", "list", "status", "analyze",
                     "distort", "evaluate", "workflow", "modules", "settings", "review", "report",
-                    "connect", "delete", "edit", "config", "help")
+                    "connect", "delete", "edit", "config", "runs", "estimate", "help")
         with patch("builtins.input", side_effect=AssertionError("Help must never prompt")):
             for command in commands:
                 with self.subTest(command=command):
@@ -246,13 +246,13 @@ class CliReleaseTests(unittest.TestCase):
         self.approve()
         (code, output, errors), answer = self.evaluate("B", TimeoutError("private transport detail"), "B")
         self.assertEqual(code, 1, errors)
-        self.assertEqual(answer.call_count, 3)
+        self.assertEqual(answer.call_count, 2)
         self.assertIn("Score withheld", output)
         self.assertNotIn("private transport detail", output + errors)
         report = json.loads(self.ok("report", "-p", "run", "--json"))
         self.assertEqual(report["summary"]["status"], "incomplete")
         self.assertIsNone(report["summary"]["chameleon_score"])
-        self.assertEqual(report["summary"]["coverage"]["completed"], 2)
+        self.assertEqual(report["summary"]["coverage"]["completed"], 1)
 
     def test_explicit_unreviewed_evaluation_is_labelled_provisional(self):
         self.create()
@@ -295,6 +295,29 @@ class CliReleaseTests(unittest.TestCase):
                 self.assertIn("Connection check failed", errors)
                 self.assertNotIn("private provider response", errors)
 
+    def test_native_mistral_generator_probe_and_dependency_guidance(self):
+        self.create()
+        self.ok("settings", "-p", "run", "--generator-provider", "mistral", "--generator-model", "mistral-small-latest")
+        complete = Mock(return_value="OK")
+        with patch.dict("os.environ", {"MISTRAL_API_KEY": "private-test-key"}), patch(
+            "chameleon.models.providers.create_target_adapter", return_value=TargetAdapter({}, complete_fn=complete)
+        ) as connect:
+            self.assertIn("Connection verified", self.ok("connect", "-p", "run", "--role", "generator"))
+        self.assertEqual(connect.call_args.kwargs["provider"], "mistral")
+        complete.assert_called_once()
+        with patch("chameleon.cli.onboarding.find_spec", return_value=None):
+            output = self.ok("doctor", "-p", "run")
+        self.assertIn("Paraphrase generation dependencies missing (litellm). Install chameleon-eval[providers].", output)
+
+    def test_provider_choices_are_unique(self):
+        import re
+        for command in ("init", "distort", "settings", "connect"):
+            with self.subTest(command=command):
+                output = self.ok(command, "--help")
+                for choices in re.findall(r"\{([^{}]+)\}", output):
+                    values = choices.replace("\n", "").replace(" ", "").split(",")
+                    self.assertEqual(len(values), len(set(values)), values)
+
     def test_invalid_failure_count_is_rejected_before_inference(self):
         self.create()
         self.generate()
@@ -306,7 +329,7 @@ class CliReleaseTests(unittest.TestCase):
         target.assert_not_called()
 
     def test_missing_projects_and_reports_return_clean_errors(self):
-        for command in ("status", "settings", "review", "report", "connect", "validate", "doctor", "distort", "evaluate", "analyze", "workflow", "delete", "edit", "config"):
+        for command in ("status", "settings", "review", "report", "connect", "validate", "doctor", "distort", "evaluate", "analyze", "workflow", "delete", "edit", "config", "runs", "estimate"):
             with self.subTest(command=command):
                 code, output, errors = self.invoke(command, "-p", "absent")
                 self.assertEqual(code, 1)

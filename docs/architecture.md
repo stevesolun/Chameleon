@@ -13,6 +13,8 @@ A **modality module** owns input validation, transformations and the checks requ
 | Media modules | Image, audio, video, time-series and sensor inputs; paired assets; media transformations and multimodal evaluation | [`modules/media.py`](../chameleon/modules/media.py), [`media/`](../chameleon/media/) |
 | Provider adapters | Selected provider credentials, model requests and transport capability checks | [`models/providers.py`](../chameleon/models/providers.py), [`models/multimodal.py`](../chameleon/models/multimodal.py) |
 | Scoring | Question-balanced accuracy, coverage, uncertainty, paired failure evidence and experiment fingerprints | [`benchmark.py`](../chameleon/benchmark.py) |
+| Run records | Persist inputs, attempts, responses and events; validate and resume interrupted evaluations | [`runs.py`](../chameleon/runs.py) |
+| Usage and pricing | Retain reported usage; estimate generator and target cost with explicit token assumptions and dated sources | [`models/pricing.py`](../chameleon/models/pricing.py) |
 | CLI | Parse commands, invoke the kernel and render settings/reports in the terminal | [`cli/`](../chameleon/cli/) |
 | Dashboard | Edit the same settings, preview assets, record reviews and display the same saved reports | [`ui.py`](../chameleon/ui.py) |
 
@@ -22,7 +24,7 @@ A **modality module** owns input validation, transformations and the checks requ
 2. **Configure.** Save the μ grid, number of variants, experiment axis, transform and parameters. Baseline μ = 0 remains unchanged. A settings change that invalidates saved variants requires an explicit reset; existing reports remain records of their original runs.
 3. **Generate.** Question changes use the selected text generator. Media changes use the modality's transformation with a recorded seed and parameters. The `joint` sweep changes both at the same μ. Each generated file has its own content hash and provenance.
 4. **Review.** Compare each presented question and asset with the original. Structural checks protect the fixed key and choices; a named reviewer decides whether the same answer is still valid. Approval is bound to the reviewed content, so edited content needs another review.
-5. **Evaluate.** The selected target receives the presented question, ordered choices and, for media projects, the presented asset. It does not receive the answer key or review rationale. Unsupported transport combinations fail explicitly.
+5. **Evaluate.** The selected target receives the presented question, ordered choices and, for media projects, the presented asset. It does not receive the answer key or review rationale. Unsupported transport combinations fail explicitly. Successful and invalid-format responses are saved as completed attempts; an interrupted run can resume unresolved rows after its saved input and connection checks pass.
 6. **Report.** Save one isolated run containing the exact results and experimental design. Both the dashboard and `chameleon report` read it. Transport failures, incorrect answers and unreviewed variants remain distinguishable.
 
 ## Shared Python API
@@ -50,3 +52,5 @@ Implement the lifecycle used by `BenchmarkModule`: `validate_input`, `create_pro
 An extension must define what remains unchanged, how μ maps to a reproducible transformation, how the target receives the input, and what evidence a reviewer must inspect. Reuse the common report fields and include modality-specific provenance. Never reuse a text transport by silently dropping an image, audio track or timestamp.
 
 See [modality inputs and transformations](modalities.md) for the built-in modules, input formats and model transport limits.
+
+See [saved runs, resume and costs](run-management.md) for execution history and the distinction between assumed budgets, catalog estimates and reported usage.

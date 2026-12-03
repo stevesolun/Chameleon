@@ -4,13 +4,12 @@ Chameleon benchmarks whether a model keeps answering correctly when the presenta
 
 The same kernel powers the **browser dashboard, CLI and Python API**. Executable modules cover **text, images, audio, video, time series and sensor tables**. Model connections reuse OpenAI and LiteLLM clients or an existing local server. Chameleon does not download or run a local model for you.
 
+See a [real local-model report](docs/example-report.md), the [score calculation](docs/scoring.md), and [saved runs, resume and costs](docs/run-management.md). The release fixture uses an actual 0.49B Qwen model with a 676 MB download. Its evidence records failed generation slots and reviewer corrections as well as the final responses.
+
 ## Start the dashboard
 
-These changes are on the development branch linked from [PR #1](https://github.com/stevesolun/Chameleon/pull/1). Until merged, check out that branch explicitly:
-
 ```bash
-git clone --branch codex/chameleon-benchmark-workbench \
-  https://github.com/stevesolun/Chameleon.git
+git clone https://github.com/stevesolun/Chameleon.git
 cd Chameleon
 python3 start.py
 ```
@@ -38,7 +37,7 @@ Use `--mode python` for native Python, `--port 8502` for another port, or `--che
 | μ grid | Values from 0 to 1, including the unchanged baseline at 0. Use a preset or enter a custom grid. |
 | Variants per level | N rewrites or transformed assets per question at each nonzero μ. Default N = 10; any positive integer is accepted. Baseline runs once per question. |
 | Axis | `question` changes wording; `media` changes the asset; `joint` changes both at the same μ. Text uses `question`. |
-| Transform and parameters | The modality-specific operation and its maximum severity. A μ of 1 means that configured maximum. |
+| Transform and parameters | The modality-specific operation and its severity limit. Media variants sample a seeded effective strength from 0.75 × μ to μ; the exact strength is recorded. |
 | Seed | Reproducibility for local random media transformations. Hosted model generation is not made deterministic by this seed. |
 | Generator | The model used to rewrite questions. Media-only transformations do not need it. |
 | Target | The model being evaluated. It must support the selected modality. |
@@ -141,6 +140,17 @@ chameleon report -p first-run --json > report.json
 Evaluation prints its report in the terminal. `report` reopens the latest saved run; use `--run RUN_ID` for an earlier one. The terminal report includes the Chameleon Score, confidence interval, baseline accuracy, response/review coverage, per-μ results and paired failures. It reads the same output as the dashboard. JSON output contains `run_directory`, `summary` and `failures`.
 
 Each run under `Projects/first-run/results/direct/` also contains `REPORT.md`, `score.json`, `results.csv` and `failures.csv`. Incomplete evaluations withhold the headline score. An explicit `--allow-unreviewed` run is exploratory and reports its provisional status.
+
+### 5. Inspect saved runs, resume and estimate costs
+
+```bash
+chameleon runs -p first-run
+chameleon runs -p first-run --run RUN_ID --logs
+chameleon evaluate -p first-run --resume RUN_ID
+chameleon estimate -p first-run
+```
+
+Resume keeps completed responses and retries unresolved rows in the same recorded run. A different experiment or target needs a new run. The cost calculator separates generator and target request counts, assumed tokens and pricing provenance; unknown prices remain unknown. Reports retain provider-reported token usage where available. See [run management and costs](docs/run-management.md) for details and flags.
 
 ## Run a media benchmark
 

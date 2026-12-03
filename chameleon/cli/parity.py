@@ -147,8 +147,6 @@ def cmd_connect(args):
             settings = user.get("distortion", {}).get("engine", {})
             provider, base_url, key_name = generator_target_settings(settings, provider=args.provider, base_url=args.base_url, api_key_env=args.api_key_env)
             model = args.model or settings.get("model_name")
-            if provider == "mistral":
-                raise ValueError("The legacy Mistral Batch generator has no direct connection probe. Select a direct provider for this check.")
         else:
             settings = user.get("target_model", {})
             provider, base_url, key_name = direct_target_settings(settings, provider=args.provider, base_url=args.base_url, api_key_env=args.api_key_env)
@@ -191,3 +189,73 @@ def cmd_modules(args):
         for module in modules:
             print(f"{module['id']}: {module['title']}\n  {module['description']}")
     return 0
+
+
+def cmd_runs(args):
+    """Inspect saved execution state without connecting to a model."""
+    from chameleon.cli.reporting import _safe, render_run_status
+    try:
+        if args.logs and not args.run:
+            raise ValueError("Use --run RUN_ID with --logs.")
+        kernel, project = _project(args)
+        if args.run:
+            run = kernel.run_status(project, args.run)
+            events = kernel.run_events(project, args.run, limit=args.limit) if args.logs else None
+            payload = {"run": run, "events": events} if args.logs else run
+            if args.json:
+                print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
+            else:
+                print(render_run_status(run))
+                if args.logs:
+                    print(f"\nLatest saved events (up to {args.limit:,}, oldest first)")
+                    for event in events:
+                        print(_safe(json.dumps(event, ensure_ascii=False, allow_nan=False)))
+        else:
+            runs = kernel.list_runs(project)
+            if args.json:
+                print(json.dumps(runs, indent=2, ensure_ascii=False, allow_nan=False))
+            elif not runs:
+                print("No saved runs. Start with distort or evaluate.")
+            else:
+                print("Saved runs")
+                for run in runs:
+                    print(render_run_status(run, compact=True))
+                print("Use runs --project NAME --run RUN_ID --logs to inspect a run's saved events.")
+        return 0
+    except (ValueError, TypeError, OSError, NotImplementedError) as exc:
+        print(f"Could not inspect saved runs. {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_estimate(args):
+    """Quote both model roles with explicit assumptions and pricing provenance."""
+    import math
+    from chameleon.cli.reporting import render_estimate
+    try:
+        from chameleon.models.pricing import estimate_project
+        _, project = _project(args)
+        assumptions, rates = {}, {}
+        for role, prefix in (("target", ""), ("generator", "generator_")):
+            selected = {}
+            for name in ("input_tokens", "output_tokens"):
+                value = getattr(args, prefix + name)
+                if value is not None:
+                    if value < 0:
+                        raise ValueError("Token assumptions must be nonnegative integers.")
+                    selected[name] = value
+            if selected:
+                assumptions[role] = selected
+            input_rate, output_rate = (getattr(args, prefix + name) for name in ("input_rate", "output_rate"))
+            if (input_rate is None) != (output_rate is None):
+                raise ValueError(f"Supply both input and output rates for the {role} model, in USD per million tokens.")
+            if input_rate is not None:
+                if any(not math.isfinite(rate) or rate < 0 for rate in (input_rate, output_rate)):
+                    raise ValueError("Manual rates must be finite nonnegative USD amounts per million tokens.")
+                rates[role] = {"input_per_million": input_rate, "output_per_million": output_rate, "currency": "USD"}
+        estimate = estimate_project(project, refresh_prices=args.refresh_prices,
+                                    token_assumptions=assumptions or None, manual_rates=rates or None)
+        print(json.dumps(estimate, indent=2, ensure_ascii=False, allow_nan=False) if args.json else render_estimate(estimate))
+        return 0
+    except (ValueError, TypeError, OSError, ImportError) as exc:
+        print(f"Could not estimate cost. {exc}", file=sys.stderr)
+        return 1

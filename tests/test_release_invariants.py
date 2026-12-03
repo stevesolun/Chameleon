@@ -172,13 +172,13 @@ class ReleaseInvariantTests(unittest.TestCase):
 
         output = self.kernel.evaluate(project, answer_fn=target)
         score = json.loads(output["score"].read_text(encoding="utf-8"))
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(score["coverage"]["completed"], 2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(score["coverage"]["completed"], 1)
         self.assertEqual(score["status"], "incomplete")
         self.assertIsNone(score["chameleon_score"])
         failures = pd.read_csv(output["failures"])
-        self.assertEqual(failures.evaluation_error.tolist(), ["TimeoutError"])
-        self.assertEqual(failures.failure_type.tolist(), ["request_failed_or_missing"])
+        self.assertEqual(failures.evaluation_error.fillna("").tolist(), ["TimeoutError", ""])
+        self.assertEqual(failures.failure_type.tolist(), ["request_failed_or_missing"] * 2)
         for path in output.values():
             self.assertNotIn("SECRET-RELEASE-FIXTURE", path.read_text(encoding="utf-8"))
 
