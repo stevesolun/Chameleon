@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -194,6 +195,87 @@ class ReleaseInvariantTests(unittest.TestCase):
         expected = summarize_results(rows, bootstrap_samples=100)
         actual = summarize_results(rows.sample(frac=1, random_state=13), bootstrap_samples=100)
         self.assertEqual(actual, expected)
+
+    def test_edited_wording_clears_stale_generator_attribution_only_on_changed_rows(self):
+        originals = pd.DataFrame([{
+            "question_id": "001", "question": "What is 2 plus 2?",
+            "answer_options": '{"A":"4","B":"5"}', "correct_answer": "A",
+        }])
+        project = self.kernel.create_project(originals, "attribution", "fixture-target", [0, .5, 1], provider="python")
+        rows = pd.DataFrame([{
+            "question_id": "001", "question_text": "What is 2 plus 2?", "options_json": '{"A":"4","B":"5"}',
+            "answer": "A", "miu": mu, "distortion_id": f"001-{mu}",
+            "distorted_question": text, "generator_provider": "fixture-generator" if mu else "",
+            "generator_model": "initial-generator" if mu else "", "generation_error": "" if mu else "",
+        } for mu, text in ((0, "What is 2 plus 2?"), (.5, "What is the sum of 2 and 2?"), (1, "Calculate 2 plus 2."))])
+        self.kernel.save_variants(project, rows)
+        reviewed = self.kernel.review_variants(project, reviewer="Fixture checker", reason="Equivalent arithmetic.")
+        changed = reviewed.copy()
+        changed.loc[changed.miu.eq(.5), "distorted_question"] = "Find the sum of 2 and 2."
+        changed.loc[changed.miu.eq(.5), "generation_error"] = "stale generator failure"
+        # Changing the slot ID at the same time must not preserve attribution.
+        changed.loc[changed.miu.eq(.5), "distortion_id"] = "edited-slot"
+        saved = self.kernel.save_variants(project, changed)
+        edited, untouched = saved[saved.miu.eq(.5)].iloc[0], saved[saved.miu.eq(1)].iloc[0]
+        self.assertEqual(edited.question_origin, "edited_input")
+        self.assertEqual((edited.generator_provider, edited.generator_model, edited.generation_error), ("", "", ""))
+        self.assertEqual(edited.semantic_review, "unreviewed")
+        self.assertEqual((untouched.generator_provider, untouched.generator_model, untouched.semantic_review),
+                         ("fixture-generator", "initial-generator", "approved"))
+        self.kernel.review_variants(project, reviewer="Fixture checker", reason="Reviewed the edited arithmetic.",
+                                    distortion_ids=["edited-slot"])
+        output = self.kernel.evaluate(project, answer_fn=lambda *args: "A")
+        score = json.loads(output["score"].read_text(encoding="utf-8"))
+        self.assertEqual(score["experimental_design"]["question_origins"]["edited_input"], 1)
+        exported = pd.read_csv(output["results"], keep_default_na=False)
+        self.assertEqual(exported.loc[exported.miu.eq(.5), "generator_model"].iloc[0], "")
+        self.assertEqual(exported.loc[exported.miu.eq(1), "generator_model"].iloc[0], "initial-generator")
+        from chameleon.cli.reporting import render_report
+        for report in (output["report"].read_text(encoding="utf-8"), render_report(output["report"].parent)):
+            self.assertIn("Reviewer-approved variants: 2 / 2", report)
+            self.assertNotIn("Human-approved", report)
+
+    def test_edited_media_question_replaces_generator_claim_with_edit_provenance(self):
+        originals = pd.DataFrame([{
+            "question_id": "001", "question": "How many samples are recorded?",
+            "answer_options": '{"A":"Three","B":"Four"}', "correct_answer": "A",
+            "asset_path": str(self.numeric_asset()), "invariants": "Exactly three sample rows remain.",
+        }])
+        project = self.kernel.create_project(originals, "media-edit", "fixture-target", [0, 1],
+                                            modality="sensor", experiment={"axis": "joint", "transform": "jitter"})
+
+        class Rewriter:
+            def complete(self, messages):
+                return "What is the count of recorded samples?"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+        with patch("chameleon.models.providers.create_target_adapter", return_value=Rewriter()):
+            self.assertEqual(self.kernel.generate_variants(project, model="fixture-generator")["status"], "complete")
+        self.approve(project)
+        rows = self.kernel.load_variants(project)
+        before = json.loads(rows.loc[rows.miu.eq(1), "provenance_json"].iloc[0])
+        original_transform = next(record for record in before if record["name"] == "jitter")
+        self.assertTrue(any(record.get("model") == "fixture-generator" for record in before))
+        rows.loc[rows.miu.eq(1), "distorted_question"] = "Count the samples recorded in this table."
+        saved = self.kernel.save_variants(project, rows)
+        variant = saved[saved.miu.eq(1)].iloc[0]
+        provenance = json.loads(variant.provenance_json)
+        edit = next(record for record in provenance if record["name"] == "question_rewrite")
+        self.assertEqual(edit["method"], "edited_input")
+        self.assertNotIn("model", edit)
+        self.assertNotIn("provider", edit)
+        self.assertIn(original_transform, provenance)
+        self.assertEqual(variant.semantic_review, "unreviewed")
+        self.assertEqual(variant.question_origin, "edited_input")
+        self.kernel.validate_variants(project, saved)
+        self.approve(project)
+        output = self.kernel.evaluate(project, answer_fn=lambda *args: "A")
+        self.assertIn("edited\\_input", output["report"].read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

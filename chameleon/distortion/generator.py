@@ -3,6 +3,7 @@
 import json
 import re
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -18,6 +19,51 @@ RESPONSE_PREFIX = re.compile(
     r"^(?:[-*#>]\s|`|\d+[.):]\s|(?:question|rewrite|rewritten question|paraphrase|answer)\s*:)",
     re.IGNORECASE,
 )
+_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_SIMPLE_ARITHMETIC = re.compile(
+    rf"(?:what is|calculate|compute|find)\s+({_NUMBER})\s*"
+    rf"(?:plus|minus|times|multiplied by|divided by|[+*/×÷−-])\s*({_NUMBER})\s*\??",
+    re.IGNORECASE,
+)
+
+
+def _solved_arithmetic(original, rewrite):
+    """Catch two observed answer substitutions, without claiming semantic review.
+
+    This deliberately recognizes only a simple numeric arithmetic source and
+    either a solved equation or a replacement asking about one new number.
+    Spelled numbers, unit conversions and general domain questions stay for
+    task-aware review rather than a broad, incorrect digit-preservation rule.
+    """
+    source = _SIMPLE_ARITHMETIC.fullmatch(original.strip())
+    if source is None:
+        return False
+    if re.fullmatch(rf"{_NUMBER}\s*[+*/×÷−-]\s*{_NUMBER}\s*=\s*{_NUMBER}\s*[.!]?", rewrite):
+        return True
+    identity = re.fullmatch(rf"(?:what is|what's)\s+({_NUMBER})\s*\?", rewrite, re.IGNORECASE)
+    return identity is not None and Decimal(identity.group(1)) not in {
+        Decimal(source.group(1)), Decimal(source.group(2)),
+    }
+
+
+def _rewrite_messages(original, level, slot):
+    """Make paraphrasing explicit in the final user turn, even for small models."""
+    task = (
+        "Rewrite this question using different wording. Do not answer or solve it. "
+        "Keep its meaning, names and quantities unchanged. Return only the rewritten question.\n\n"
+    )
+    return [
+        {"role": "system", "content": (
+            f"{DISTORTION_SYSTEM_PROMPT}\n\nIntensity μ={level}: {get_miu_rule(level)}\n"
+            f"Write one distinct paraphrase (variant {slot}). "
+            "Output one line without labels, numbering or an answer."
+        )},
+        {"role": "user", "content": task + "How many corners does a square have?"},
+        {"role": "assistant", "content": "A square has how many corners?"},
+        {"role": "user", "content": task + "What is 5 plus 7?"},
+        {"role": "assistant", "content": "What do you get when you add 5 and 7?"},
+        {"role": "user", "content": task + original},
+    ]
 
 
 def _checkpoint_version(path):
@@ -105,27 +151,34 @@ def _load_checkpoint(path, originals, expected):
 
 
 def _rewrite(adapter, original, level, slot, used):
+    messages = _rewrite_messages(original, level, slot)
+    if any(used):
+        messages[-1]["content"] += "\nAvoid these existing rewrites:\n" + "\n".join(sorted(value for value in used if value))
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        instructions = (
-            f"{DISTORTION_SYSTEM_PROMPT}\n\nIntensity μ={level}: {get_miu_rule(level)}\n"
-            f"Write one distinct paraphrase (variant {slot}, attempt {attempt}). "
-            "Return only the rewritten stem on one line as plain text, without labels or numbering."
-        )
         try:
-            response = adapter.complete([
-                {"role": "system", "content": instructions},
-                {"role": "user", "content": original},
-            ])
+            response = adapter.complete(messages)
         except Exception as error:
             reason = type(error).__name__
             continue
         reason = "InvalidRewrite"
         text = response.strip() if isinstance(response, str) else ""
-        if not text or len(text.splitlines()) != 1 or RESPONSE_PREFIX.match(text):
-            continue
-        result = validate_distortion(original, text, level)
-        if result.is_valid and result.distorted.strip().casefold() not in used:
-            return result.distorted, ""
+        format_ok = text and len(text.splitlines()) == 1 and not RESPONSE_PREFIX.match(text)
+        if format_ok:
+            result = validate_distortion(original, text, level)
+            if _solved_arithmetic(original, result.distorted):
+                reason = "AnsweredArithmeticInsteadOfRewrite"
+            elif result.is_valid and result.distorted.strip().casefold() not in used:
+                return result.distorted, ""
+        if attempt < MAX_ATTEMPTS:
+            # Feed back model text, never exception messages or provider diagnostics.
+            messages = messages + [
+                {"role": "assistant", "content": text[:2000]},
+                {"role": "user", "content": (
+                    "That is not a usable distinct paraphrase. Do not answer the question. "
+                    "Do not repeat it unchanged. Change only the wording, preserve the task, "
+                    "and output one plain-text line without labels. Rewrite this question:\n" + original
+                )},
+            ]
     return "", reason
 
 

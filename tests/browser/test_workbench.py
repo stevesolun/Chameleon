@@ -92,6 +92,15 @@ def tab(page, name):
     page.get_by_role("tab", name=name, exact=True).click()
 
 
+def check(page, role, label):
+    # Streamlit uses visually hidden native inputs inside React Aria labels.
+    # Click the label a person sees, then verify the native checked state.
+    control = page.get_by_role(role, name=label, exact=isinstance(label, str))
+    if not control.is_checked():
+        page.get_by_text(label, exact=isinstance(label, str)).click()
+    expect(control).to_be_checked()
+
+
 def select(page, label, option):
     container = page.get_by_test_id("stSelectbox").filter(has=page.get_by_text(label, exact=True))
     container.get_by_role("combobox").click()
@@ -145,7 +154,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     csv_path = scratch / "questions.csv"
     source.to_csv(csv_path, index=False)
     download(page, "Download CSV template", evidence / "template.csv")
-    page.get_by_role("radio", name="Custom μ grid", exact=True).check()
+    check(page, "radio", "Custom μ grid")
     enter(page, "μ values", "0,1")
     create(page, csv_path, "browser-real-model")
     tab(page, "Settings · μ & models")
@@ -156,7 +165,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     tab(page, "2 · Distortion & review")
     generate = page.get_by_role("button", name="Generate missing variants", exact=True)
     expect(generate).to_be_disabled()
-    page.get_by_role("checkbox", name=re.compile("Send original question text")).check()
+    check(page, "checkbox", re.compile("Send original question text"))
     expect(generate).to_be_enabled()
     generate.click()
     expect(page.get_by_text("Variant to inspect", exact=True)).to_be_visible(timeout=240000)
@@ -199,7 +208,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     expect(page.get_by_text("Connection verified: the selected model returned a text response.", exact=True)).to_be_visible(timeout=120000)
     run = page.get_by_role("button", name="Run benchmark", exact=True)
     expect(run).to_be_disabled()
-    page.get_by_role("checkbox", name=re.compile("Send the reviewed questions")).check()
+    check(page, "checkbox", re.compile("Send the reviewed questions"))
     expect(run).to_be_enabled()
     run.click()
     expect(page.get_by_text("Run saved. Open Results for the score, coverage, and failures.", exact=True)).to_be_visible(timeout=180000)
@@ -242,7 +251,7 @@ def test_image_upload_transform_preview_review_and_archive(workbench):
     source_path = scratch / "image-questions.csv"
     source.to_csv(source_path, index=False)
     select(page, "Modality", "Images")
-    page.get_by_role("radio", name="Custom μ grid", exact=True).check()
+    check(page, "radio", "Custom μ grid")
     enter(page, "μ values", "0,1")
     select(page, "What changes?", "Asset only")
     select(page, "Asset distortion", "Reduced brightness")
@@ -266,7 +275,7 @@ def test_image_upload_transform_preview_review_and_archive(workbench):
     enter(page, "μ grid", "0,0.5,1")
     page.get_by_role("button", name="Save experiment settings", exact=True).click()
     expect(page.get_by_text("Changing μ, variants or transforms requires resetting generated variants.", exact=False)).to_be_visible()
-    page.get_by_role("checkbox", name="Archive existing variants and their reviews if the experiment design changes", exact=True).check()
+    check(page, "checkbox", "Archive existing variants and their reviews if the experiment design changes")
     page.get_by_role("button", name="Save experiment settings", exact=True).click()
     expect(page.get_by_text("Settings saved. The UI and CLI now use these values.", exact=True)).to_be_visible()
     archived = list((scratch / "Projects" / "browser-images" / "variant_history").rglob("distortions_complete.csv"))

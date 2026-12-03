@@ -142,6 +142,32 @@ def write_questions(path):
                                  answer_options=json.dumps(choices), correct_answer=answer))
 
 
+def probe(root):
+    """Log actual answers to both prompt versions before the release journey."""
+    from chameleon.distortion.constants import DISTORTION_SYSTEM_PROMPT, get_miu_rule
+    from chameleon.distortion.generator import _rewrite_messages, _solved_arithmetic
+    from chameleon.models.providers import create_target_adapter
+    evidence = root / "evidence"
+    evidence.mkdir(parents=True, exist_ok=True)
+    observations = []
+    with create_target_adapter(MODEL_ALIAS, provider="openai-compatible", base_url=BASE_URL) as model:
+        for question_id, _, question, _, _ in QUESTIONS:
+            versions = {
+                "bare-question": [
+                    {"role": "system", "content": DISTORTION_SYSTEM_PROMPT + "\n" + get_miu_rule(0.5)},
+                    {"role": "user", "content": question},
+                ],
+                "explicit-task-and-examples": _rewrite_messages(question, 0.5, 1),
+            }
+            for version, messages in versions.items():
+                response = model.complete(messages)
+                record = {"question_id": question_id, "question": question, "prompt_version": version,
+                          "response": response, "arithmetic_answer_substitution": _solved_arithmetic(question, response.strip())}
+                observations.append(record)
+                print("PROMPT_PROBE=" + json.dumps(record, ensure_ascii=False), flush=True)
+    (evidence / "prompt-probe.json").write_text(json.dumps(observations, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 def journey(root, reviewed=None):
     import pandas as pd
     from chameleon.kernel import BenchmarkKernel
@@ -266,13 +292,15 @@ def verify_report(kernel, project, destination, approved):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["download", "serve", "journey"])
+    parser.add_argument("action", choices=["download", "serve", "probe", "journey"])
     parser.add_argument("--root", type=Path, default=Path(".release-test"))
     parser.add_argument("--reviewed", type=Path, help="Exact generated wording and reviewer decision JSON")
     args = parser.parse_args()
     root = args.root.resolve()
     if args.action == "journey":
         journey(root, args.reviewed)
+    elif args.action == "probe":
+        probe(root)
     elif args.action == "download":
         download(root)
     else:

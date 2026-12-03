@@ -110,7 +110,8 @@ class CliReleaseTests(unittest.TestCase):
         self.assertEqual(code, 0, errors)
         self.assertEqual(complete.call_count, 2)
         for call in complete.call_args_list:
-            self.assertEqual(call.args[0][1]["content"], "What is two plus two?")
+            self.assertTrue(call.args[0][-1]["content"].endswith("What is two plus two?"))
+            self.assertIn("Do not answer or solve it", call.args[0][-1]["content"])
             self.assertNotIn('"B":"4"', str(call.args))
         before = json.loads(self.ok("status", "-p", "run", "--json"))
         self.assertEqual(before["variants"]["rows"], 3)

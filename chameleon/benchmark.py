@@ -20,6 +20,7 @@ DESIGN_VERSION = "chameleon-experiment-v1"
 MEDIA_COLUMNS = [
     "asset_path", "asset_sha256", "original_asset_path", "original_asset_sha256",
     "invariants", "transform", "provenance_json", "generator_provider", "generator_model",
+    "question_origin",
 ]
 
 
@@ -133,6 +134,9 @@ def _experimental_design(data):
             model = "not recorded" if pd.isna(model) or not str(model).strip() else str(model)
             generators.add((provider, model))
         design["observed_generators"] = [{"provider": provider, "model": model} for provider, model in sorted(generators)]
+    if "question_origin" in variants:
+        origins = variants.question_origin.fillna("").astype(str).replace("", "not recorded")
+        design["question_origins"] = {str(origin): int(count) for origin, count in origins.value_counts().items()}
     return design
 
 
@@ -289,7 +293,7 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
                                   "original_asset_sha256", "invariants", "transform", "provenance_json"]
             if column in data
         ]
-    fingerprint_columns += [column for column in ("generator_provider", "generator_model") if column in data]
+    fingerprint_columns += [column for column in ("generator_provider", "generator_model", "question_origin") if column in data]
     fingerprint = data[fingerprint_columns].sort_values(
         ["question_id", "miu", "distortion_id"]
     ).to_json(orient="records", force_ascii=False, double_precision=15)
@@ -306,11 +310,11 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
     ]
     if design["modality"] != "text":
         warnings += [
-            "Media transformations may alter answer-relevant evidence. Human task-aware review is required; structural validation does not prove semantic equivalence.",
+            "Media transformations may alter answer-relevant evidence. Task-aware semantic review is required; structural validation does not prove semantic equivalence.",
             "A report preserves asset hashes and provenance but does not re-open or re-validate the local media files.",
         ]
     if approved != len(variants):
-        warnings.append("Some variants lack human semantic approval; treat the score as provisional.")
+        warnings.append("Some variants lack semantic review approval; treat the score as provisional.")
     if len(data["question_id"].unique()) < 30:
         warnings.append("This is a small question sample; confidence intervals may be unstable or degenerate.")
     if completed != count:
@@ -450,7 +454,7 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         f"Experiment fingerprint: `{summary['experiment_sha256']}`", "",
         f"Coverage: {summary['coverage']['completed']} / {summary['coverage']['expected']} requests.",
         f"Original questions: {summary['question_count']}. μ levels: {', '.join(map(str, summary['miu_levels']))}.",
-        f"Human-approved variants: {summary['semantic_review']['approved']} / {summary['semantic_review']['expected']}.", "",
+        f"Reviewer-approved variants: {summary['semantic_review']['approved']} / {summary['semantic_review']['expected']}.", "",
     ]
     if summary["synthetic_demo"]:
         lines[2:2] = ["**SYNTHETIC DEMO. Fixture answers, not a real model benchmark.**", ""]
@@ -465,6 +469,8 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         lines.append(f"- {_md(name)}: {_md(json.dumps(value, ensure_ascii=False, sort_keys=True))}")
     for generator in summary["experimental_design"].get("observed_generators", []):
         lines.append(f"- Observed generator: {_md(generator['provider'])} / {_md(generator['model'])}")
+    for origin, count in summary["experimental_design"].get("question_origins", {}).items():
+        lines.append(f"- Question wording origin: {_md(origin)} ({count} variants)")
     for name in ["input_representation", "transport", "video_sampling", "video_fps", "max_asset_bytes", "max_table_chars"]:
         if name in summary["run_metadata"]:
             lines.append(f"- {_md(name)}: {_md(summary['run_metadata'][name])}")

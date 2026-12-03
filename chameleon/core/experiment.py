@@ -1,4 +1,4 @@
-"""Shared experiment settings and content-bound human review decisions."""
+"""Shared experiment settings and content-bound semantic review decisions."""
 
 import hashlib
 import json

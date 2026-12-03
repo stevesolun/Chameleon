@@ -54,7 +54,11 @@ jobs:
           cat .release-test/evidence/server.log
           exit 1
       - name: Run the real CLI benchmark journey
-        run: python scripts/release_model.py journey --root .release-test
+        # Keep the public probe separate from the benchmark's fixed prompts.
+        # Its outputs help diagnose small-model instruction-following failures.
+        run: |
+          python scripts/release_model.py probe --root .release-test
+          python scripts/release_model.py journey --root .release-test
       - name: Run real browser journeys and retain traces
         if: ${{ !cancelled() && steps.model-server.outcome == 'success' && hashFiles('tests/browser/test_*.py') != '' }}
         run: python -m pytest tests/browser -v --junitxml=.release-test/browser-junit.xml
@@ -70,4 +74,5 @@ jobs:
             .release-test/*.log
             .release-test/*metadata*.json
           if-no-files-found: warn
+          include-hidden-files: true
           retention-days: 30

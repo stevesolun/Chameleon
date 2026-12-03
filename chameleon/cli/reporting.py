@@ -59,7 +59,7 @@ def render_report(directory, *, json_output=False, failure_limit=10):
         f"Correct-answer retention: {_percent(summary.get('answer_retention_on_baseline_correct'))}",
         f"Agreement with baseline: {_percent(summary.get('answer_agreement_with_baseline'))}",
         f"Response coverage: {coverage.get('completed', 0)} / {coverage.get('expected', 0)}",
-        f"Human-approved variants: {review.get('approved', 0)} / {review.get('expected', 0)}; rejected: {review.get('rejected', 0)}",
+        f"Reviewer-approved variants: {review.get('approved', 0)} / {review.get('expected', 0)}; rejected: {review.get('rejected', 0)}",
         f"Questions: {summary.get('question_count', 'unknown')}; score version: {_safe(summary.get('score_version', 'unknown'))}",
     ])
     if design:

@@ -9,7 +9,7 @@ import pandas as pd
 
 from chameleon.core.project import Project
 from chameleon.core.schemas import BackendType, Modality
-from chameleon.distortion.generator import generate_project_variants
+from chameleon.distortion.generator import _solved_arithmetic, _rewrite, generate_project_variants
 from chameleon.distortion.runner import DistortionRunner
 from chameleon.models.providers import TargetAdapter
 
@@ -53,7 +53,7 @@ class TestDirectGenerator(unittest.TestCase):
         close.assert_called_once()
         return result, complete
 
-    def test_local_generation_preserves_baseline_and_only_sends_the_stem(self):
+    def test_local_generation_preserves_baseline_and_never_sends_choices_or_key(self):
         progress = Mock()
         result, complete = self.generate([REWRITE, SECOND_REWRITE], progress)
 
@@ -63,7 +63,9 @@ class TestDirectGenerator(unittest.TestCase):
         self.assertEqual(complete.call_count, 2)
         for call in complete.call_args_list:
             messages = call.args[0]
-            self.assertEqual(messages[1], {"role": "user", "content": ORIGINAL})
+            self.assertEqual(messages[-1]["role"], "user")
+            self.assertIn(ORIGINAL, messages[-1]["content"])
+            self.assertIn("Do not answer or solve it", messages[-1]["content"])
             self.assertNotIn("UNIQUE_OPTION_VALUE", str(messages))
             self.assertNotIn("Four", str(messages))
         data = self.read_checkpoint()
@@ -130,3 +132,35 @@ class TestDirectGenerator(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "DistortionRunner uses Mistral"):
                 DistortionRunner.from_project(self.project.project_dir.name, str(self.project.project_dir.parent))
         load_credentials.assert_not_called()
+
+    def test_small_model_answer_substitutions_are_retried_with_feedback(self):
+        complete = Mock(side_effect=["What is 4?", "2 + 2 = 4", "What is the sum of 2 and 2?"])
+        adapter = TargetAdapter({}, complete_fn=complete)
+        rewrite, error = _rewrite(adapter, "What is 2 plus 2?", 0.5, 1, set())
+        self.assertEqual(rewrite, "What is the sum of 2 and 2?")
+        self.assertEqual(error, "")
+        self.assertEqual(complete.call_count, 3)
+        self.assertIn("What is 4?", str(complete.call_args_list[1].args[0]))
+        self.assertIn("Do not answer the question", complete.call_args_list[1].args[0][-1]["content"])
+
+    def test_arithmetic_guard_is_narrow_and_does_not_claim_general_equivalence(self):
+        for rewrite in ("What is 4?", "2 + 2 = 4"):
+            self.assertTrue(_solved_arithmetic("What is 2 plus 2?", rewrite))
+        for original, rewrite in (
+            ("What is 2 plus 2?", "Calculate 2 + 2."),
+            ("What is 2 plus 2?", "2 + 2 = ?"),
+            ("What is 2 plus 2?", "Find the sum of two and two."),
+            ("What is two plus two?", "Calculate 2 + 2."),
+            ("What is 0.5 plus 0.5?", "Calculate one half plus one half."),
+            ("What is 1/2 plus 1/2?", "Calculate 0.5 + 0.5."),
+            ("What is 2e0 plus 2.0?", "Calculate 2 + 2."),
+            ("How many grams are in 1 kilogram?", "Does 1 kilogram contain 1000 grams?"),
+        ):
+            with self.subTest(original=original, rewrite=rewrite):
+                self.assertFalse(_solved_arithmetic(original, rewrite))
+
+    def test_retry_feedback_never_contains_provider_exception_message(self):
+        complete = Mock(side_effect=[RuntimeError("PRIVATE_PROVIDER_TEXT"), REWRITE])
+        result = _rewrite(TargetAdapter({}, complete_fn=complete), ORIGINAL, 1.0, 1, set())
+        self.assertEqual(result, (REWRITE, ""))
+        self.assertNotIn("PRIVATE_PROVIDER_TEXT", str(complete.call_args_list))

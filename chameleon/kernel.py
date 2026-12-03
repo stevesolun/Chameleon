@@ -168,16 +168,44 @@ class BenchmarkKernel:
 
     def save_variants(self, project, data, question_ids=None):
         """Save edits without trusting approval labels imported from another file."""
+        import json
         import pandas as pd
         from chameleon.core.experiment import REVIEW_FIELDS, variant_fingerprint, validate_review_bindings, write_variants_atomic
         candidate = self.validate_variants(project, data, question_ids)
         path = project.distorted_data_dir / "distortions_complete.csv"
         old = self.load_variants(project) if path.is_file() else pd.DataFrame()
         decisions = {}
+        old_groups, old_wording = set(), set()
         if not old.empty:
             for _, row in validate_review_bindings(old).iterrows():
+                group = (str(row.question_id), float(row.miu))
+                old_groups.add(group)
+                old_wording.add((*group, str(row.distorted_question)))
                 if row.semantic_review in ("approved", "rejected"):
                     decisions[variant_fingerprint(row)] = {key: row.get(key, "") for key in REVIEW_FIELDS}
+        # A saved generator produced the previous stem, not a subsequent edit.
+        # Match wording as well as question/level so changing a slot ID cannot
+        # leave stale attribution attached to newly supplied text.
+        for index, row in candidate.iterrows():
+            group = (str(row.question_id), float(row.miu))
+            if row.miu == 0 or group not in old_groups or (*group, str(row.distorted_question)) in old_wording:
+                continue
+            if "question_origin" not in candidate:
+                candidate["question_origin"] = ""
+            candidate.at[index, "question_origin"] = "edited_input"
+            for field in ("generator_provider", "generator_model", "generation_error"):
+                if field in candidate:
+                    candidate.at[index, field] = ""
+            if "provenance_json" in candidate and float(row.get("question_mu", 0)) > 0:
+                provenance = json.loads(row.provenance_json)
+                # Media validation already requires a question_rewrite record.
+                # Retain transform provenance and mark the final wording as an
+                # edit, without claiming that its importer was a human or LLM.
+                provenance = [record for record in provenance
+                              if not isinstance(record, dict) or record.get("name") != "question_rewrite"]
+                provenance.append({"name": "question_rewrite", "version": "chameleon-question-edit-v1",
+                                   "mu": float(row.get("question_mu", row.miu)), "method": "edited_input"})
+                candidate.at[index, "provenance_json"] = json.dumps(provenance, sort_keys=True)
         for field in REVIEW_FIELDS:
             candidate[field] = "unreviewed" if field == "semantic_review" else ""
         for index, row in candidate.iterrows():
