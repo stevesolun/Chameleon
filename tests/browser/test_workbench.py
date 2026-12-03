@@ -109,6 +109,19 @@ def tab(page, name):
     page.get_by_role("tab", name=name, exact=True).click()
 
 
+def expander(page, label, expanded=True):
+    settled(page)
+    container = page.get_by_test_id("stExpander").filter(has=page.get_by_text(label, exact=True))
+    details = container.locator("details")
+    if (details.get_attribute("open") is not None) != expanded:
+        container.locator("summary").click()
+    if expanded:
+        expect(details).to_have_attribute("open", "")
+    else:
+        expect(details).not_to_have_attribute("open", "")
+    return container
+
+
 def check(page, role, label):
     # Streamlit uses visually hidden native inputs inside React Aria labels.
     # Click the label a person sees, then verify the native checked state.
@@ -122,14 +135,34 @@ def check(page, role, label):
 def select(page, label, option):
     settled(page)
     container = page.get_by_test_id("stSelectbox").filter(has=page.get_by_text(label, exact=True))
-    container.get_by_role("combobox").click()
+    control = container.locator("input")
+    dropdown = page.get_by_test_id("stSelectboxVirtualDropdown")
     try:
-        page.get_by_role("option", name=option, exact=isinstance(option, str)).click()
+        # Match Streamlit's own selectbox helper: focus/click followed by
+        # ArrowDown opens a freshly mounted searchable dropdown reliably.
+        # Only retry opening the menu; never replace or force an option choice.
+        for attempt in range(3):
+            if control.get_attribute("aria-expanded") != "true":
+                control.click()
+                if control.get_attribute("aria-expanded") != "true":
+                    control.press("ArrowDown")
+            try:
+                expect(dropdown).to_be_visible(timeout=2000)
+                break
+            except AssertionError:
+                if attempt == 2:
+                    raise
+                control.press("Escape")
+                settled(page)
+        if isinstance(option, str):
+            control.fill(option)
+        dropdown.get_by_role("option", name=option, exact=isinstance(option, str)).click()
     except Exception:
         print("SELECT_DIAGNOSTIC", label, str(option), "options=", page.get_by_role("option").all_text_contents(),
               "widget=", container.inner_text())
         raise
     settled(page)
+    expect(control).to_have_value(option)
 
 
 def enter(page, label, value):
@@ -191,6 +224,9 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     create(page, csv_path, "browser-real-model")
     tab(page, "Settings · μ & models")
     expect(page.get_by_label("μ grid", exact=True)).to_have_value("0, 1")
+    for label in ("Saved settings as JSON", "Generator connection", "Target connection"):
+        expander(page, label, False)
+        expander(page, label, True)
     page.get_by_role("button", name="Save experiment settings", exact=True).click()
     expect(page.get_by_text("Settings saved. The UI and CLI now use these values.", exact=True)).to_be_visible()
 
@@ -245,7 +281,11 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     run.click()
     expect(page.get_by_text("Run saved. Open Results for the score, coverage, and failures.", exact=True)).to_be_visible(timeout=180000)
     tab(page, "4 · Results")
-    expect(page.get_by_text("Chameleon Score", exact=True)).to_be_visible()
+    expect(page.get_by_test_id("stMetric").filter(has=page.get_by_text("Chameleon Score", exact=True))).to_be_visible()
+    expect(expander(page, "Score details and provenance")).to_contain_text("score_version")
+    expect(expander(page, "Every answer and failure").get_by_test_id("stDataFrame")).to_be_visible()
+    expander(page, "Complete explanation and report", False)
+    expect(expander(page, "Complete explanation and report").get_by_role("heading", name="Chameleon Benchmark Report", exact=True)).to_be_visible()
     bundle = download(page, "Download complete run", evidence / "ui-report.zip")
     with zipfile.ZipFile(bundle) as archive:
         assert {"REPORT.md", "score.json", "results.csv", "failures.csv"} <= set(archive.namelist())
@@ -295,6 +335,7 @@ def test_image_upload_transform_preview_review_and_archive(workbench):
     expect(page.get_by_text("Variants generated. Review them before evaluation.", exact=True)).to_be_visible()
     select(page, "Variant to inspect", re.compile("μ=1"))
     expect(page.get_by_test_id("stImage")).to_have_count(2)
+    expect(expander(page, "Transform and asset provenance")).to_contain_text("asset_sha256")
     expect(page.get_by_label("Question presented to the model", exact=True)).to_be_disabled()
     review(page, "Known authored two-rectangle fixture: brightness changes pixel intensity while retaining both separate rectangles and answer B.")
     csv_path = download(page, "Download variants for external review", evidence / "image-variants.csv")
