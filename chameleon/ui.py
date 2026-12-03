@@ -1,0 +1,1482 @@
+"""Local browser workspace backed by the same benchmark kernel as the CLI."""
+
+import argparse
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+from importlib.util import find_spec
+from pathlib import Path, PurePosixPath
+
+
+def launch(projects_dir="Projects", port=8501):
+    """Launch an optional UI bound to this machine, not the public network."""
+    if find_spec("streamlit") is None:
+        print('Install the browser UI: python -m pip install "chameleon-eval[ui,analysis]"')
+        print('From a source checkout: python -m pip install -e ".[ui,analysis]"')
+        return 1
+    return subprocess.call([
+        sys.executable, "-m", "streamlit", "run", str(Path(__file__).resolve()),
+        "--server.address", "127.0.0.1", "--server.port", str(port),
+        "--browser.gatherUsageStats", "false", "--", "--projects-dir",
+        str(Path(projects_dir).expanduser().resolve()),
+    ])
+
+
+def create_benchmark_project(data, name, model, projects_dir, levels, variants, provider="openai", base_url=None,
+                             modality="text", experiment=None, mu_generation=None, scoring=None, generator=None):
+    """Compatibility helper; lifecycle behavior lives in the shared kernel."""
+    from chameleon.kernel import BenchmarkKernel
+    kernel = BenchmarkKernel(projects_dir)
+    existed = (kernel.projects_dir / name).exists()
+    if generator is not None:
+        from chameleon.core.experiment import normalize_connection
+        generator = normalize_connection(generator, generator=True)
+    created = kernel.create_project(
+        data, name, model, levels, variants, provider=provider, base_url=base_url,
+        modality=modality, experiment=experiment,
+        mu_generation=mu_generation, scoring=scoring,
+    )
+    try:
+        if generator is not None:
+            kernel.configure(created, generator=generator)
+        return kernel.load_project(name)
+    except Exception:
+        # Only this freshly reserved project can be rolled back. Never remove
+        # a pre-existing project if a settings write or reload fails.
+        if not existed and created.project_dir.parent.resolve() == kernel.projects_dir.resolve() and not created.project_dir.is_symlink():
+            import shutil
+            shutil.rmtree(created.project_dir)
+        raise
+
+
+def check_model_connection(model, provider, base_url=None, api_key=None, *, modality="text", sample=None, transport=None):
+    """Send one explicit diagnostic request through the real selected adapter."""
+    if modality == "text":
+        from chameleon.models.providers import create_target_adapter
+        with create_target_adapter(model, provider=provider, base_url=base_url, api_key=api_key) as adapter:
+            response = adapter.complete([{"role": "user", "content": "Reply with the word OK."}])
+    else:
+        from chameleon.models.multimodal import create_multimodal_adapter
+        if sample is None:
+            raise ValueError("Add a question with an asset to test this modality.")
+        with create_multimodal_adapter(model, provider=provider, modality=modality,
+                                      base_url=base_url, api_key=api_key, settings=transport) as adapter:
+            response = adapter(sample["question"], sample["choices"], sample["assets"])
+    if not response.strip():
+        raise ValueError("The model returned no text. Check that this model supports text chat completions.")
+    return True
+
+
+def validate_reviewed_variants(project, data, question_ids=None):
+    """Use the selected module's shared source/answer/grid invariants."""
+    from chameleon.kernel import BenchmarkKernel
+    return BenchmarkKernel(project.project_dir.parent).validate_variants(project, data, question_ids)
+
+
+def report_archive(directory):
+    """Make a download of one run's public result files, never project credentials."""
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for name in ("REPORT.md", "score.json", "results.csv", "run_metadata.json", "failures.csv",
+                     "run.json", "inputs.csv", "events.jsonl", "estimate.json",
+                     "generation_run.json", "generation_events.jsonl"):
+            path = Path(directory) / name
+            if path.is_file() and not path.is_symlink():
+                bundle.writestr(name, path.read_bytes())
+    return archive.getvalue()
+
+
+def display_money(value, currency="USD"):
+    """Unknown is never formatted as a zero charge."""
+    if value is None:
+        return "Unavailable"
+    amount = float(value)
+    if not math.isfinite(amount) or amount < 0:
+        return "Unavailable"
+    return f"{currency} {amount:,.6f}"
+
+
+def read_run_events(directory, limit=200):
+    """Read recent persisted redacted events without changing their evidence file."""
+    path = Path(directory) / "events.jsonl"
+    if not path.is_file():
+        return []
+    events = []
+    with path.open("rb") as stream:
+        stream.seek(0, 2)
+        position, tail = stream.tell(), b""
+        while position and tail.count(b"\n") <= limit:
+            size = min(position, 65536)
+            position -= size
+            stream.seek(position)
+            tail = stream.read(size) + tail
+        for line in tail.splitlines()[-limit:]:
+            try:
+                event = json.loads(line)
+                if isinstance(event, dict):
+                    events.append(event)
+            except (TypeError, ValueError, UnicodeDecodeError):
+                events.append({"event": "unreadable_log_line", "note": "The original evidence file is retained."})
+    return events
+
+
+def _cost_calculator(st, kernel, project, provider, model, base_url, *, generator_connection=None, design=None):
+    from chameleon.models.pricing import DEFAULT_TOKEN_ASSUMPTIONS, estimate_project
+
+    selection = project.config.project_name if project is not None else "setup"
+    prefix = f"cost_{selection}"
+    assumptions, rates, errors = {}, {}, []
+    with st.expander("Pre-run cost calculator" if project is not None else "Pre-create cost calculator", expanded=True):
+        st.caption("Full experiment estimate, including generation and target evaluation. Token counts below are assumptions, not measured usage or billed charges. Local endpoint cost remains unknown unless you enter rates.")
+        for role in ("target", "generator"):
+            title = role.title()
+            left, right = st.columns(2)
+            assumptions[role] = {
+                "input_tokens": left.number_input(f"{title} input tokens per request", min_value=0,
+                    value=DEFAULT_TOKEN_ASSUMPTIONS[role]["input_tokens"], step=1, key=f"{prefix}_{role}_input_tokens"),
+                "output_tokens": right.number_input(f"{title} output tokens per request", min_value=0,
+                    value=DEFAULT_TOKEN_ASSUMPTIONS[role]["output_tokens"], step=1, key=f"{prefix}_{role}_output_tokens"),
+            }
+            if st.checkbox(f"Set {role} rates manually", key=f"{prefix}_{role}_manual"):
+                incoming = st.text_input(f"{title} input rate (USD per million tokens)", key=f"{prefix}_{role}_input_rate")
+                outgoing = st.text_input(f"{title} output rate (USD per million tokens)", key=f"{prefix}_{role}_output_rate")
+                try:
+                    parsed = [float(incoming), float(outgoing)]
+                    if not all(math.isfinite(value) and value >= 0 for value in parsed):
+                        raise ValueError
+                    rates[role] = {"input_per_million": parsed[0], "output_per_million": parsed[1], "currency": "USD"}
+                except (ValueError, OverflowError):
+                    errors.append(f"{title}: enter both nonnegative finite rates. Enter 0 explicitly only when that assumption is appropriate.")
+        for error in errors:
+            st.error(error)
+        overrides = {"target": {"provider": provider, "model": model, "base_url": base_url}}
+        if generator_connection is not None:
+            overrides["generator"] = generator_connection
+        signature = hashlib.sha256(json.dumps({"settings": kernel.get_settings(project) if project is not None else design, "connections": overrides,
+            "assumptions": assumptions, "manual_rates": rates}, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        calculate_column, refresh_column = st.columns(2)
+        calculate = calculate_column.button("Calculate estimate", key=f"{prefix}_calculate", disabled=bool(errors) or not model.strip())
+        refresh = refresh_column.button("Refresh live prices", key=f"{prefix}_refresh", disabled=bool(errors) or not model.strip(),
+            help="Explicitly refresh the public pricing catalogs for supported hosted providers. Custom endpoints require manual rates; enabled overrides take precedence.")
+        if calculate or refresh:
+            try:
+                with st.spinner("Calculating from your assumptions and selected price source..."):
+                    options = dict(refresh_prices=refresh, token_assumptions=assumptions, manual_rates=rates,
+                                   connection_overrides=overrides)
+                    if project is not None:
+                        estimate = estimate_project(project, **options)
+                    else:
+                        from chameleon.models.pricing import estimate_design
+                        estimate = estimate_design(design["question_count"], design["settings"],
+                            cache_dir=kernel.projects_dir / ".pricing", **options)
+                st.session_state[f"{prefix}_result"] = {"signature": signature, "estimate": estimate}
+                if refresh:
+                    st.info("Pricing refresh requested. Each source, retrieval time, and any unavailable price are shown below. Manual rates and custom endpoints do not trigger catalog lookups.")
+            except (ValueError, OSError, RuntimeError) as exc:
+                st.error(f"The estimate could not be calculated: {exc}")
+        stored = st.session_state.get(f"{prefix}_result", {})
+        estimate = stored.get("estimate") if stored.get("signature") == signature and not errors else None
+        if estimate is None:
+            st.info("Calculate an estimate for the current settings. Refresh is explicit; opening this calculator makes no external request.")
+            return None
+        st.metric("Estimated experiment cost", display_money(estimate.get("total_estimated_cost"), estimate.get("currency", "USD")))
+        for role in ("target", "generator"):
+            quote = estimate[role]
+            price = quote.get("pricing", {})
+            st.markdown(f"**{role.title()}: {quote['provider']} / {quote['model']}**")
+            st.write(f"{quote['requests']:,} planned requests · {quote['estimated_input_tokens']:,.0f} assumed input tokens · "
+                     f"{quote['estimated_output_tokens']:,.0f} assumed output tokens · {display_money(quote.get('estimated_cost'))}")
+            st.caption(f"Price status: {price.get('status', 'unknown')} · Source: {price.get('source_url') or 'unavailable'} · Retrieved: {price.get('retrieved_at') or 'not retrieved'}")
+            if price.get("note"):
+                st.caption(price["note"])
+            if role == "generator":
+                st.caption(f"Generator retry ceiling: {quote.get('max_attempt_requests', quote['requests']):,} attempts · "
+                           f"estimated cost at that ceiling: {display_money(quote.get('max_attempt_estimated_cost'))}.")
+        for warning in estimate.get("warnings", []):
+            st.warning(warning)
+        st.download_button("Download cost estimate", json.dumps(estimate, indent=2, ensure_ascii=False),
+                           f"{selection}_estimate.json", "application/json", key=f"{prefix}_download")
+        return estimate
+
+
+def _runtime_progress(st, title, *, kind="evaluation"):
+    """Render runtime events as they arrive; the kernel owns every statistic."""
+    st.markdown(f"**{title}**")
+    progress = st.progress(0.0, text="Waiting for the first persisted event...")
+    panel = st.empty()
+    from collections import deque
+    recent = deque(maxlen=5)
+
+    def update(event):
+        event = dict(event or {})
+        recent.append(event)
+        total = int(event.get("total", 0) or 0)
+        completed = int(event.get("completed", 0) or 0)
+        failed = int(event.get("failed", event.get("errors", 0)) or 0)
+        attempted = completed + failed
+        progress.progress(min(1.0, attempted / total) if total else 0.0,
+                          text=f"{completed:,} completed · {failed:,} errors · {max(0, total - attempted):,} pending / {total:,} total")
+        with panel.container():
+            columns = st.columns(4)
+            if kind == "generation":
+                columns[0].metric("Saved variants", f"{completed:,} / {total:,}")
+                columns[1].metric("Unresolved variants", failed)
+                columns[2].metric("Generator requests", event.get("usage_coverage", {}).get("requests", "Unavailable"))
+                columns[3].metric("Pending variants", event.get("pending", max(0, total - attempted)))
+                st.caption("Progress covers this generation attempt. Saved variants still require semantic review; existing completed variants are retained when continuing.")
+            else:
+                columns[0].metric("Completed requests", f"{completed:,} / {total:,}")
+                columns[1].metric("Correct answers", event.get("correct", "Unavailable"))
+                columns[2].metric("Incorrect answers", event.get("incorrect", "Unavailable"))
+                columns[3].metric("Request errors", failed)
+                lower_bound = event.get("provisional_score_lower_bound")
+                st.metric("Provisional score lower bound", "Unavailable" if lower_bound is None else f"{lower_bound:.1f} / 100")
+                st.caption("Provisional only: pending or failed answers are treated as incorrect for this running lower bound. The completed report determines the final score.")
+            _usage_cost(st, event)
+            st.caption(f"Latest event: {event.get('event', 'status')} · {event.get('timestamp', event.get('updated_at', ''))}")
+            st.json(list(recent), expanded=False)
+    return update
+
+
+def _usage_cost(st, status):
+    usage = status.get("usage") or {}
+    cost = status.get("cost") or {}
+    if not isinstance(usage, dict):
+        usage = {}
+    if not isinstance(cost, dict):
+        cost = {}
+    token_label = lambda value: "unavailable" if value is None else f"{value:,}"
+    coverage = status.get("usage_coverage") or {}
+    attempts = coverage.get("requests", 0)
+    sources = ", ".join(status.get("usage_sources") or []) or "unavailable"
+    st.caption(f"Reported token totals: input {token_label(usage.get('input_tokens'))} · output {token_label(usage.get('output_tokens'))} · "
+               f"total {token_label(usage.get('total_tokens'))}. Usage sources: {sources}.")
+    st.caption(f"Usage coverage: {coverage.get('reported_requests', 0):,} / {attempts:,} attempts reported any tokens; "
+               f"input {coverage.get('input_tokens', 0):,} / {attempts:,}, output {coverage.get('output_tokens', 0):,} / {attempts:,}, "
+               f"total {coverage.get('total_tokens', 0):,} / {attempts:,}. "
+               f"Unreported: {coverage.get('unavailable_requests', 0):,}; unresolved requests: {coverage.get('unresolved_requests', 0):,}. Partial totals exclude unknown usage.")
+    st.caption(f"Provider-reported cost: {display_money(cost.get('reported_usd'))} ({cost.get('reported_requests', 0):,} attempts) · "
+               f"Usage-based cost estimate: {display_money(cost.get('estimated_usd'))} ({cost.get('estimated_requests', 0):,} attempts). "
+               f"Cost unavailable for {cost.get('unavailable_requests', 0):,} attempts. Unknown or incomplete cost is not zero; estimates are not billed charges.")
+
+
+def _run_directory(project, record):
+    value = Path(record["run_directory"])
+    directory = (value if value.is_absolute() else project.project_dir / value).resolve()
+    try:
+        directory.relative_to(project.project_dir.resolve())
+    except ValueError as exc:
+        raise ValueError("Run evidence must stay inside the selected project.") from exc
+    if not directory.is_dir():
+        raise ValueError("The saved run evidence directory is missing.")
+    return directory
+
+
+def _saved_run_connection(record):
+    configuration = record.get("configuration", {})
+    if record.get("kind") == "generation":
+        return {key: configuration.get(key) for key in ("model", "provider", "base_url", "api_key_env")}
+    return dict(configuration.get("target", {}))
+
+
+def _draft_field(key):
+    """Allow only setup values; credentials, file widgets and sessions stay out."""
+    exact = {"setup_mode", "setup_step", "setup_input_method", "questions_csv", "new_modality",
+             "new_project_name", "new_variants", "new_axis", "new_transform", "new_seed",
+             "create_provider", "create_url", "create_same_generator", "create_generator_provider", "create_generator_url"}
+    prefixes = ("new_mu", "new_scoring_", "new_parameters_", "create_model_", "create_generator_model_")
+    return key in exact or key.startswith(prefixes) or bool(re.fullmatch(
+        r"cost_setup_(target|generator)_(input_tokens|output_tokens|manual|input_rate|output_rate)", key))
+
+
+def _draft_digest(state, files):
+    uploads = [{"slot": item["slot"], "name": item["name"], "sha256": hashlib.sha256(item["data"]).hexdigest()} for item in files]
+    return hashlib.sha256(json.dumps({"state": state, "uploads": uploads}, sort_keys=True).encode()).hexdigest()
+
+
+def _validate_draft_values(values):
+    from chameleon.models.providers import PROVIDER_SPECS
+    enums = {
+        "setup_mode": {"Guided setup", "All settings"}, "setup_input_method": {"Upload CSV", "Paste CSV"},
+        "new_modality": {"text", "image", "audio", "video", "time_series", "sensor"},
+        "new_mu_preset": {"Default: 10 nonzero μ levels", "Range μ grid", "Random μ grid", "Custom μ grid"},
+        "new_axis": {"question", "media", "joint"}, "new_scoring_aggregation": {"trial_median", "mean", "question_median"},
+        "new_scoring_weighting": {"uniform", "severity"}, "new_scoring_answer_policy": {"choice", "strict"},
+        "create_provider": set(PROVIDER_SPECS) - {"python"}, "create_generator_provider": set(PROVIDER_SPECS) - {"python"},
+    }
+    for key, value in values.items():
+        if key in enums:
+            valid = isinstance(value, str) and value in enums[key]
+        elif key == "setup_step":
+            valid = type(value) is int and 0 <= value <= 3
+        elif key in ("new_variants", "new_mu_random_count"):
+            valid = type(value) is int and 1 <= value <= (2**53 - 1)
+        elif key == "new_seed":
+            valid = type(value) is int and 0 <= value < 2**32
+        elif key.endswith(("_input_tokens", "_output_tokens")):
+            valid = type(value) is int and 0 <= value <= (2**53 - 1)
+        elif key == "create_same_generator" or key.endswith("_manual"):
+            valid = type(value) is bool
+        else:
+            valid = isinstance(value, str)
+        if not valid:
+            raise ValueError(f"Saved setup field {key} has an unsupported value. Discard this draft or repair its configuration before resuming.")
+    if values.get("new_modality", "text") != "text" and "new_transform" in values:
+        from chameleon.media.transforms import available_transforms
+        if values["new_transform"] not in available_transforms(values["new_modality"]):
+            raise ValueError("Saved asset transform does not match the saved modality. Discard or repair this draft before resuming.")
+
+
+def _initialize_draft(st, store):
+    if st.session_state.pop("_reset_setup", False):
+        st.session_state["_setup_epoch"] = int(st.session_state.get("_setup_epoch", 0)) + 1
+        for key in list(st.session_state):
+            if _draft_field(key) or key.startswith(("_draft_", "new_assets_", "setup_questions_upload", "questions_csv_reset", "cost_setup_")):
+                del st.session_state[key]
+    if not st.session_state.get("_draft_initialized"):
+        try:
+            draft = store.load()
+            st.session_state["_draft_revision"] = (draft or {}).get("revision")
+            st.session_state["_draft_updated"] = (draft or {}).get("updated_at")
+            values = {key: value for key, value in (draft or {}).get("state", {}).items() if _draft_field(key)}
+            _validate_draft_values(values)
+            st.session_state["_draft_values"] = values
+            st.session_state["_draft_files"] = (draft or {}).get("uploads", [])
+            st.session_state["_draft_revision"] = (draft or {}).get("revision")
+            st.session_state["_draft_updated"] = (draft or {}).get("updated_at")
+            if draft:
+                st.session_state["_draft_restored"] = True
+            st.session_state["_draft_initialized"] = True
+        except (ValueError, OSError) as exc:
+            st.session_state["_draft_error"] = str(exc)
+            st.session_state["_draft_blocked"] = True
+    for key, value in st.session_state.get("_draft_values", {}).items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+
+def _draft_uploads(st, slot):
+    streams = []
+    for item in st.session_state.get("_draft_files", []):
+        if item["slot"] == slot:
+            stream = io.BytesIO(item["data"])
+            stream.name = item["name"]
+            streams.append(stream)
+    return streams
+
+
+def _save_setup_draft(st, store, uploaded=None, assets=None):
+    if st.session_state.get("_draft_blocked"):
+        return
+    values = dict(st.session_state.get("_draft_values", {}))
+    values.update({key: st.session_state[key] for key in st.session_state if _draft_field(key)})
+    files = list(st.session_state.get("_draft_files", []))
+    if uploaded is not None and hasattr(uploaded, "getvalue") and isinstance(uploaded.getvalue(), bytes):
+        files = [item for item in files if item["slot"] != "questions"]
+        files.append({"slot": "questions", "name": uploaded.name, "data": uploaded.getvalue()})
+    if assets:
+        files = [item for item in files if item["slot"] != "assets"]
+        files.extend({"slot": "assets", "name": item.name, "data": item.getvalue()} for item in assets)
+    digest = _draft_digest(values, files)
+    prior = st.session_state.get("_draft_digest")
+    if prior == digest:
+        return
+    pristine = prior is None and not st.session_state.get("_draft_revision") and not files and not values.get("questions_csv")
+    st.session_state["_draft_values"] = values
+    if pristine:
+        st.session_state["_draft_digest"] = digest
+        return
+    try:
+        metadata = store.save(values, uploads=files, expected_revision=st.session_state.get("_draft_revision"))
+        st.session_state["_draft_files"] = files
+        st.session_state["_draft_revision"] = metadata["revision"]
+        st.session_state["_draft_updated"] = metadata.get("updated_at")
+        st.session_state["_draft_digest"] = digest
+        st.session_state.pop("_draft_error", None)
+    except (ValueError, OSError) as exc:
+        from chameleon.storage import DraftConflictError
+        if isinstance(exc, DraftConflictError):
+            st.session_state["_draft_blocked"] = True
+        st.session_state["_draft_error"] = str(exc)
+        st.error("Setup draft was not saved: " + str(exc))
+        if isinstance(exc, DraftConflictError):
+            st.rerun()
+
+
+def _vault_key(st, provider, base_url):
+    session = st.session_state.get("_vault_session")
+    if session is None:
+        return None
+    try:
+        return session.get(provider, base_url=base_url)
+    except (ValueError, OSError) as exc:
+        session.lock()
+        st.session_state.pop("_vault_session", None)
+        st.error("Saved keys could not be read safely. The vault was locked; unlock it again before retrying. " + str(exc))
+        st.stop()
+
+
+def _credential_controls(st, projects_dir, providers):
+    from chameleon.storage import CredentialVault
+    from chameleon.models.providers import PROVIDER_SPECS
+    vault = CredentialVault(projects_dir)
+    with st.expander("Encrypted API key storage", expanded=True):
+        st.caption("Optional encrypted storage on this computer or Docker volume. Unlock with your passphrase for this browser session. No accounts; passphrases are never saved.")
+        if st.session_state.pop("_vault_clear_fields", False):
+            st.session_state["vault_passphrase"] = ""
+            st.session_state["vault_passphrase_confirm"] = ""
+            for key in list(st.session_state):
+                if key.startswith("vault_entry_secret_"):
+                    st.session_state[key] = ""
+        session = st.session_state.get("_vault_session")
+        if session is None:
+            exists = vault.exists()
+            with st.form("vault_unlock_form"):
+                passphrase = st.text_input("Vault passphrase", type="password", key="vault_passphrase", help="Use at least 12 characters. Keep this passphrase: it cannot be recovered from the encrypted file.")
+                confirmation = st.text_input("Confirm vault passphrase", type="password", key="vault_passphrase_confirm") if not exists else None
+                unlock = st.form_submit_button("Unlock saved keys" if exists else "Create encrypted key vault")
+            if unlock:
+                try:
+                    if not exists and passphrase != confirmation:
+                        raise ValueError("The passphrases do not match. Re-enter them before creating the vault.")
+                    st.session_state["_vault_session"] = vault.unlock(passphrase, create=not exists)
+                    st.session_state["_vault_clear_fields"] = True
+                    st.rerun()
+                except (ValueError, OSError, ImportError) as exc:
+                    st.error(str(exc))
+        else:
+            st.success("Key vault unlocked for this browser session.")
+            if st.button("Lock saved keys", key="vault_lock"):
+                session.lock()
+                del st.session_state["_vault_session"]
+                for key in list(st.session_state):
+                    if key.startswith(("target_key_", "generator_key_")):
+                        st.session_state[key] = ""
+                    if key.startswith(("evaluation_consent_", "generation_consent_")):
+                        st.session_state[key] = False
+                active = st.session_state.get("active_project")
+                if active:
+                    for role in ("target", "generator"):
+                        epoch_key = f"credential_epoch_{active}_{role}"
+                        st.session_state[epoch_key] = int(st.session_state.get(epoch_key, 0)) + 1
+                st.session_state["_vault_clear_fields"] = True
+                st.rerun()
+            provider = st.selectbox("Saved-key provider", providers, format_func=lambda value: PROVIDER_SPECS[value]["label"], key="vault_provider")
+            url = st.text_input("Saved-key API base URL", "http://localhost:1234/v1", key="vault_base_url") if provider == "openai-compatible" else None
+            try:
+                existing = session.get(provider, base_url=url)
+                st.caption("A key is saved for this exact provider and endpoint." if existing else "No saved key for this provider and endpoint.")
+                destination = hashlib.sha256(json.dumps([provider, url]).encode()).hexdigest()[:16]
+                entry_key = f"vault_entry_secret_{st.session_state.get('_vault_entry_epoch', 0)}_{destination}"
+                with st.form("vault_entry_form_" + entry_key):
+                    entered_key = st.text_input("API key to save", type="password", key=entry_key)
+                    save_key = st.form_submit_button("Replace saved API key" if existing else "Save API key")
+                if save_key:
+                    session.set(provider, entered_key, base_url=url)
+                    st.session_state["_vault_entry_epoch"] = st.session_state.get("_vault_entry_epoch", 0) + 1
+                    st.session_state["_vault_clear_fields"] = True
+                    st.rerun()
+                if st.button("Delete saved API key", key="vault_delete", disabled=existing is None):
+                    session.delete(provider, base_url=url)
+                    st.session_state["_vault_clear_fields"] = True
+                    st.rerun()
+                st.caption("Unlocked keys are used only for their saved destination when you explicitly run generation, evaluation or a connection test. Typed session keys and named environment variables take precedence.")
+            except (ValueError, OSError) as exc:
+                st.error(str(exc))
+
+
+def parse_mu_grid(value):
+    """Use the shared grid parser, including its automatic μ=0 baseline."""
+    from chameleon.core.design import parse_mu_levels
+    return parse_mu_levels(value)
+
+
+def format_mu(value):
+    """Shortest round-trippable float label without collapsing close μ values."""
+    number = float(value)
+    return str(int(number)) if number.is_integer() else repr(number)
+
+
+def _mu_controls(st, prefix, settings=None):
+    from chameleon.core.design import DEFAULT_MU_SPEC, mu_generation_config, parse_mu_levels
+
+    if settings is None:
+        mode = st.radio("Distortion grid", ["Default: 10 nonzero μ levels", "Range μ grid", "Random μ grid", "Custom μ grid"],
+                        key=f"{prefix}_mu_preset")
+        saved = {}
+    else:
+        saved = settings.get("mu_generation", {})
+        modes = ["Custom μ grid", "Range μ grid", "Random μ grid"]
+        mode = st.radio("μ grid source", modes, index={"range": 1, "random": 2}.get(saved.get("method"), 0),
+                        key=f"{prefix}_mu_mode")
+    seed = int(saved.get("seed", 42))
+    if mode.startswith("Default"):
+        spec = DEFAULT_MU_SPEC
+    elif mode == "Range μ grid":
+        spec = st.text_input("μ range (start-end:step)", saved.get("spec", DEFAULT_MU_SPEC), key=f"{prefix}_mu_range")
+    elif mode == "Random μ grid":
+        count = st.number_input("Number of random nonzero μ levels", min_value=1,
+                                value=int(saved.get("count", 10)), step=1, key=f"{prefix}_mu_random_count")
+        seed_text = st.text_input("μ sampling seed", str(seed), key=f"{prefix}_mu_random_seed",
+                                  help="Any integer, including negative values. Use the same seed to reproduce the sampled grid.")
+        try:
+            seed = int(seed_text)
+        except ValueError as exc:
+            raise ValueError("The μ sampling seed must be an integer.") from exc
+        spec = f"random:{int(count)}"
+        st.caption("The seed reproduces this grid. The exact sampled μ values are saved with the project and reused for each model.")
+    else:
+        default = ", ".join(format_mu(value) for value in settings["levels"]) if settings is not None else "0.1, 0.25, 0.5, 0.75, 1"
+        spec = st.text_input("μ grid" if settings is not None else "μ values", default,
+                            key=f"{prefix}_mu" if settings is not None else f"{prefix}_mu_values",
+                            help="Enter nonzero values in (0, 1], or a range such as 0-1:0.1. The unchanged μ=0 baseline is always included.")
+    if settings is not None and mode == "Random μ grid" and saved.get("method") == "random" and int(count) == saved.get("count") and int(seed) == saved.get("seed"):
+        levels = list(settings["levels"])
+    else:
+        levels = parse_mu_levels(spec, seed=int(seed))
+    st.caption(f"{len(levels) - 1:,} nonzero μ levels + one unchanged μ=0 baseline.")
+    with st.expander("Full μ grid" if settings is None else "Full configured μ grid"):
+        st.code(", ".join(format_mu(value) for value in levels), language=None)
+    return levels, mu_generation_config(spec, seed=int(seed))
+
+
+def _request_plan(st, question_count, levels, variants):
+    from chameleon.core.design import benchmark_plan
+    plan = benchmark_plan(question_count, levels, int(variants))
+    st.caption(
+        f"Target requests per model: {plan['question_count']:,} × (1 + {plan['nonzero_mu_count']:,} × {plan['variants_per_mu']:,}) "
+        f"= {plan['target_requests']:,}. {plan['baseline_requests']:,} baselines + {plan['distorted_requests']:,} distorted questions."
+    )
+    return plan
+
+
+def _scoring_controls(st, prefix, current=None, *, new_project=False):
+    from chameleon.core.design import normalize_scoring
+    scoring = normalize_scoring(current, new_project=new_project)
+    methods = {
+        "trial_median": "Median of N trial accuracies",
+        "mean": "Mean accuracy",
+        "question_median": "Mean of per-question medians",
+    }
+    aggregation = st.selectbox("Accuracy aggregation", list(methods), index=list(methods).index(scoring["aggregation"]),
+                               format_func=methods.get, key=f"{prefix}_aggregation")
+    st.caption("A trial contains one variant of every question at one μ. The default takes the median of the N trial accuracies. μ=0 uses one unchanged baseline per question.")
+    weights = {"uniform": "Equal weight for every μ", "severity": "Severity weighting: exp(2μ)"}
+    weighting = st.selectbox("Weight across μ levels", list(weights), index=list(weights).index(scoring["weighting"]),
+                             format_func=weights.get, key=f"{prefix}_weighting")
+    policies = {"choice": "Accept an exact label or matching choice text", "strict": "Require the choice label"}
+    answer_policy = st.selectbox("Answer matching", list(policies), index=list(policies).index(scoring["answer_policy"]),
+                                 format_func=policies.get, key=f"{prefix}_answer_policy")
+    st.caption("Answer correctness and response-format adherence are reported separately. The report shows each μ's accuracy, weight, and contribution to the score.")
+    return {"aggregation": aggregation, "weighting": weighting, "answer_policy": answer_policy}
+
+
+def parse_transform_parameters(value):
+    try:
+        parameters = json.loads(value)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Transform parameters must be valid JSON.") from exc
+    if not isinstance(parameters, dict):
+        raise ValueError("Transform parameters must be a JSON object.")
+    return parameters
+
+
+def stage_uploaded_assets(data, uploads, directory, *, max_bytes=512 * 1024 * 1024, max_files=5000):
+    """Resolve media manifest references only to explicitly uploaded files.
+
+    ZIP members are copied individually after path, size and symlink checks.
+    An upload cannot name arbitrary host files or escape its staging directory.
+    """
+    if "asset_path" not in data:
+        raise ValueError("Media questions need an asset_path column matching the uploaded file names.")
+    root = Path(directory).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    files = {}
+    total = 0
+
+    def write(name, payload):
+        nonlocal total
+        if not isinstance(name, str) or not name or "\\" in name or ":" in name:
+            raise ValueError("Use relative asset names with forward slashes.")
+        relative = PurePosixPath(name)
+        if relative.is_absolute() or str(relative) == "." or any(part in ("..", "") for part in relative.parts):
+            raise ValueError("Uploaded asset paths cannot be absolute or contain '..'.")
+        normalized = str(relative)
+        if normalized in files:
+            raise ValueError(f"Duplicate uploaded asset: {normalized}")
+        if len(files) >= max_files or total + len(payload) > max_bytes:
+            raise ValueError("Uploaded assets exceed the file count or uncompressed size limit.")
+        destination = root.joinpath(*relative.parts)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(payload)
+        files[normalized] = str(destination)
+        total += len(payload)
+
+    for upload in uploads or []:
+        payload = upload.getvalue() if hasattr(upload, "getvalue") else upload.read()
+        if str(upload.name).lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(payload)) as bundle:
+                for entry in bundle.infolist():
+                    if entry.is_dir():
+                        continue
+                    if (entry.external_attr >> 16) & 0o170000 == 0o120000:
+                        raise ValueError("Asset archives cannot contain symbolic links.")
+                    if entry.file_size + total > max_bytes:
+                        raise ValueError("Asset archive exceeds the uncompressed size limit.")
+                    write(entry.filename, bundle.read(entry))
+        else:
+            write(str(upload.name), payload)
+    staged = data.copy()
+    missing = sorted(set(staged.asset_path.astype(str)) - set(files))
+    if missing:
+        raise ValueError("Upload the referenced assets: " + ", ".join(missing[:8]))
+    staged["asset_path"] = staged.asset_path.map(files)
+    return staged
+
+
+def resolve_project_asset(project, value):
+    """Preview only assets within the selected project."""
+    root = project.project_dir.resolve()
+    path = Path(str(value))
+    path = (path if path.is_absolute() else root / path).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("The asset must be inside the selected project.") from exc
+    if not path.is_file():
+        raise ValueError("The project asset is missing: " + path.name)
+    return path
+
+
+def _preview_asset(st, project, value, modality, caption):
+    import pandas as pd
+    st.markdown(f"**{caption}**")
+    path = resolve_project_asset(project, value)
+    if modality == "image":
+        st.image(path.read_bytes(), caption=path.name)
+    elif modality == "audio":
+        st.audio(path.read_bytes(), format="audio/wav")
+    elif modality == "video":
+        st.video(path.read_bytes())
+    else:
+        st.dataframe(pd.read_csv(path).head(200), hide_index=True, use_container_width=True)
+        st.caption("Preview: first 200 rows. The evaluator reads the full asset within its size limit.")
+
+
+def _experiment_controls(st, modality, prefix, current=None):
+    current = current or {}
+    if modality == "text":
+        return {"axis": "question", "transform": "paraphrase", "seed": int(current.get("seed", 42)), "parameters": {}}
+    from chameleon.media.transforms import available_transforms, default_transform
+    transforms = available_transforms(modality)
+    axes = ["question", "media", "joint"]
+    axis = st.selectbox("What changes?", axes, index=axes.index(current.get("axis", "question")),
+        format_func=lambda a: {"question": "Question wording only", "media": "Asset only", "joint": "Question and asset together"}[a],
+        key=f"{prefix}_axis")
+    names = list(transforms)
+    saved = current.get("transform") or default_transform(modality)
+    transform = st.selectbox("Asset distortion", names, index=names.index(saved) if saved in names else 0,
+        format_func=lambda t: transforms[t]["label"], key=f"{prefix}_transform", disabled=axis == "question")
+    st.caption("μ=0 keeps the exact original. Joint sweeps use μ for both question and asset. μ=1 applies the configured maximum; semantic preservation still requires review.")
+    defaults = {name: spec["default"] for name, spec in transforms[transform].get("parameters", {}).items()}
+    parameters = current.get("parameters") if transform == saved and current.get("parameters") else defaults
+    raw = st.text_area("Asset distortion parameters (JSON)", json.dumps(parameters, indent=2),
+        key=f"{prefix}_parameters_{transform}", disabled=axis == "question")
+    with st.expander("Parameter meanings and limits"):
+        st.json(transforms[transform].get("parameters", {}))
+    seed = st.number_input("Media transform seed", min_value=0, max_value=4294967295,
+        value=int(current.get("seed", 42)), step=1, key=f"{prefix}_seed")
+    return {"axis": axis, "transform": transform, "seed": int(seed), "parameters": parse_transform_parameters(raw)}
+
+
+def _connection_settings(st, name, providers, settings, prefix):
+    from chameleon.models.providers import PROVIDER_SPECS
+    saved = settings.get("provider", "openai")
+    if saved not in providers:
+        saved = providers[0]
+    provider = st.selectbox(f"{name} provider", providers, index=providers.index(saved), key=f"{prefix}_provider",
+        format_func=lambda p: "Mistral" if p == "mistral" else PROVIDER_SPECS[p]["label"])
+    model = st.text_input(f"{name} model ID", settings.get("model", "") if provider == saved else "", key=f"{prefix}_model_{provider}")
+    url = st.text_input(f"{name} base URL", settings.get("base_url") or "http://localhost:1234/v1", key=f"{prefix}_url") if provider == "openai-compatible" else None
+    default_env = "MISTRAL_API_KEY" if provider == "mistral" else PROVIDER_SPECS[provider]["api_key_env"]
+    saved_env = settings.get("api_key_env") if provider == saved and url == settings.get("base_url") else None
+    env = st.text_input(f"{name} API key environment variable", saved_env or default_env or "", key=f"{prefix}_env_{provider}_{url}", help="Variable name only. Never paste the secret API key into project settings.")
+    return {"provider": provider, "model": model, "base_url": url, "api_key_env": env or None}
+
+
+def main():
+    import pandas as pd
+    import streamlit as st
+
+    from chameleon.core.project import list_projects
+    from chameleon.core.experiment import validate_review_bindings
+    from chameleon.kernel import BenchmarkKernel
+    from chameleon.storage import DraftStore
+    from chameleon.models.providers import PROVIDER_SPECS
+    from dotenv import dotenv_values
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--projects-dir", default="Projects")
+    args, _ = parser.parse_known_args()
+    projects_dir = Path(args.projects_dir).expanduser().resolve()
+    kernel = BenchmarkKernel(projects_dir)
+    ui_providers = [p for p in PROVIDER_SPECS if p != "python"]
+    st.set_page_config(page_title="Chameleon | Robustness benchmark", page_icon="🦎", layout="wide")
+    draft_store = DraftStore(projects_dir)
+    _initialize_draft(st, draft_store)
+    st.title("🦎 Chameleon")
+    st.markdown("**Same task. Controlled changes. How well does your model hold up?**")
+    st.caption("One correct answer • Fixed answer choices • Question and asset distortions • μ = 0 to 1")
+    refresh = st.session_state.pop("refresh_connections", None)
+    if refresh:
+        prefixes = (f"generator_provider_{refresh}", f"generator_model_{refresh}_", f"generator_url_{refresh}",
+                    f"provider_{refresh}", f"target_model_{refresh}_", f"target_url_{refresh}")
+        for key in list(st.session_state):
+            if key.startswith(prefixes):
+                del st.session_state[key]
+    with st.sidebar:
+        st.header("Your workspace")
+        st.caption(str(projects_dir))
+        st.caption("Active modules: " + ", ".join(m["title"] for m in kernel.list_modules()))
+        projects = [p["name"] for p in list_projects(projects_dir) if not p.get("error")]
+        if "pending_project" in st.session_state:
+            st.session_state["active_project"] = st.session_state.pop("pending_project")
+        selection = st.selectbox("Project", ["Create a new project", *projects], key="active_project")
+        st.divider()
+        st.markdown("1. Add your questions\n2. Generate and review variants\n3. Connect a model\n4. Explore failures")
+        _credential_controls(st, projects_dir, ui_providers)
+    project = kernel.load_project(selection) if selection in projects else None
+    settings = kernel.get_settings(project) if project is not None else None
+    restore = st.session_state.pop("restore_run_connection", None)
+    if restore and project is not None and restore.get("project") == selection:
+        try:
+            restore_record = kernel.run_status(project, restore["run_id"])
+            connection = _saved_run_connection(restore_record)
+            if not connection.get("provider") or not connection.get("model"):
+                raise ValueError("The selected run has no saved model connection.")
+            generation_restore = restore_record.get("kind") == "generation"
+            epoch_key = f"credential_epoch_{selection}_{'generator' if generation_restore else 'target'}"
+            st.session_state[epoch_key] = int(st.session_state.get(epoch_key, 0)) + 1
+            for key in list(st.session_state):
+                prefixes = (f"generator_key_{selection}_", f"generation_consent_{selection}_") if generation_restore else (f"target_key_{selection}_", f"evaluation_consent_{selection}_")
+                if key.startswith(prefixes):
+                    # Deleting a mounted widget's state allows the browser to
+                    # restore its old value. Explicit values reset both sides.
+                    st.session_state[key] = "" if key.startswith(prefixes[0]) else False
+            st.session_state[f"generator_provider_{selection}" if generation_restore else f"provider_{selection}"] = connection["provider"]
+            role = "generator" if generation_restore else "target"
+            st.session_state[f"{role}_model_{selection}_{connection['provider']}"] = connection["model"]
+            if connection.get("base_url"):
+                st.session_state[f"{role}_url_{selection}"] = connection["base_url"]
+            st.session_state[f"restored_{'generator_' if generation_restore else ''}connection_{selection}"] = connection
+            st.session_state["generator_connection_loaded" if generation_restore else "run_connection_loaded"] = True
+        except (ValueError, OSError) as exc:
+            st.error(str(exc))
+    question_count = None
+    if settings is not None:
+        st.info(f"**{settings['modality']}** · {len(settings['levels']) - 1:,} nonzero μ levels + baseline · "
+                f"N = {settings['variants']:,} variant(s) per question per nonzero μ · {settings['axis']} changes · "
+                f"Target: {settings['target']['provider']} / {settings['target']['model']}")
+        st.caption("The Settings tab shows and edits the same saved experiment used by the CLI.")
+        with st.expander("Saved μ values"):
+            st.code(", ".join(format_mu(value) for value in settings["levels"]), language=None)
+        try:
+            from chameleon.core.datasets import load_original_files
+            question_count = len(load_original_files(sorted(project.original_data_dir.glob("*.csv"))))
+            _request_plan(st, question_count, settings["levels"], settings["variants"])
+        except (ValueError, OSError) as exc:
+            st.warning(f"The request plan cannot be calculated from this project's source questions: {exc}")
+    create_tab, settings_tab, review_tab, run_tab, report_tab, history_tab = st.tabs([
+        "1 · Questions", "Settings · μ & models", "2 · Distortion & review", "3 · Evaluate", "4 · Results", "Runs & activity"
+    ])
+
+    with create_tab:
+        st.subheader("Create your benchmark")
+        st.write("Add your questions, connect models, and choose the experiment before creating a project. Creating it makes no model request.")
+        if project is not None:
+            st.success(f"{project.config.project_name} is selected. Continue in Distortion & review to generate variants, or create another project below.")
+        if st.session_state.get("setup_completion_notice"):
+            st.warning(st.session_state.pop("setup_completion_notice"))
+        draft_status = st.empty()
+        def show_draft_status():
+            if st.session_state.get("_draft_updated"):
+                draft_status.info(f"Setup draft {'restored' if st.session_state.get('_draft_restored') else 'saved'} locally · {st.session_state['_draft_updated']}. Questions, uploaded assets and setup choices survive a browser or server restart. API keys are excluded.")
+        show_draft_status()
+        if st.session_state.get("_draft_error"):
+            st.error("Setup draft needs attention: " + st.session_state["_draft_error"])
+            if st.button("Reload saved setup draft", key="draft_reload"):
+                st.session_state["_reset_setup"] = True
+                st.rerun()
+        if st.button("Discard saved setup draft", key="draft_discard", disabled=not (st.session_state.get("_draft_revision") or st.session_state.get("_draft_error"))):
+            try:
+                draft_store.clear()
+                st.session_state["_reset_setup"] = True
+                st.rerun()
+            except (ValueError, OSError) as exc:
+                st.error("The saved draft could not be discarded safely. " + str(exc))
+        mode = st.radio("Setup mode", ["Guided setup", "All settings"], horizontal=True, key="setup_mode")
+        guided = mode == "Guided setup"
+        step = int(st.session_state.get("setup_step", 0))
+        steps = ["Questions and modality", "Model connections", "Experiment settings", "Review and create"]
+        if guided:
+            st.progress((step + 1) / len(steps), text=f"Step {step + 1} of 4 · {steps[step]}")
+            st.caption("Use Back and Continue to move through setup. Drafts save locally as you edit, including uploaded questions and assets.")
+        modules = {module["id"]: module for module in kernel.list_modules()}
+        frame, uploaded, assets, data_error = None, None, [], None
+        with st.expander("1 · Questions and modality", expanded=not guided or step == 0):
+            modality_names = ["text", *[name for name in modules if name != "text"]]
+            modality = st.selectbox("Modality", modality_names, format_func=lambda name: modules[name]["title"], key="new_modality")
+            st.caption(modules[modality]["description"])
+            name = st.text_input("Project name", "my_benchmark", key="new_project_name")
+            template = 'question_id,subject,question,answer_options,correct_answer\nmath_1,Math,What is 2 plus 2?,"{""A"":""3"",""B"":""4""}",B\n'
+            if modality != "text":
+                suffix = {"image": "png", "audio": "wav", "video": "mp4", "time_series": "csv", "sensor": "csv"}[modality]
+                template = ('question_id,subject,question,answer_options,correct_answer,asset_path,invariants\n'
+                            f'item_1,My domain,Replace with your question,"{{""A"":""First answer"",""B"":""Second answer""}}",A,asset.{suffix},Describe what the distortion must preserve\n')
+            st.download_button("Download CSV template", template, "questions.csv", "text/csv")
+            setup_epoch = st.session_state.get("_setup_epoch", 0)
+            method_key = f"setup_input_method_reset{setup_epoch}" if setup_epoch else "setup_input_method"
+            methods = ["Upload CSV", "Paste CSV"]
+            input_method = st.radio("Add questions", methods, horizontal=True, key=method_key,
+                index=methods.index(st.session_state.get("setup_input_method", "Upload CSV")))
+            if setup_epoch:
+                st.session_state["setup_input_method"] = input_method
+            if input_method == "Upload CSV":
+                uploaded = st.file_uploader("Questions CSV", type=["csv"], key=f"setup_questions_upload_{setup_epoch}_{st.session_state.get('_questions_upload_epoch', 0)}")
+                saved_questions = _draft_uploads(st, "questions")
+                if uploaded is None and saved_questions:
+                    uploaded = saved_questions[0]
+                    st.caption("Using saved questions file: " + uploaded.name)
+                    if st.button("Remove saved questions file", key="draft_remove_questions"):
+                        st.session_state["_draft_files"] = [item for item in st.session_state["_draft_files"] if item["slot"] != "questions"]
+                        st.session_state["_questions_upload_epoch"] = st.session_state.get("_questions_upload_epoch", 0) + 1
+                        st.rerun()
+            else:
+                pasted_key = f"questions_csv_reset{setup_epoch}" if setup_epoch else "questions_csv"
+                pasted = st.text_area("Paste your questions CSV", value=st.session_state.get("questions_csv", ""), height=180, key=pasted_key,
+                    help="Use the same columns as the downloadable template. Your data stays local until you run generation or evaluation.")
+                if setup_epoch:
+                    st.session_state["questions_csv"] = pasted
+                uploaded = io.StringIO(pasted) if pasted.strip() else None
+            assets = st.file_uploader("Assets referenced by asset_path (files or ZIP)", accept_multiple_files=True,
+                key=f"new_assets_{modality}_{setup_epoch}_{st.session_state.get('_assets_upload_epoch', 0)}", help="Paths in the CSV must match uploaded file names or relative paths inside the ZIP.") if modality != "text" else []
+            if modality != "text" and not assets:
+                assets = _draft_uploads(st, "assets")
+                if assets:
+                    st.caption("Using saved assets: " + ", ".join(item.name for item in assets))
+                    if st.button("Remove saved assets", key="draft_remove_assets"):
+                        st.session_state["_draft_files"] = [item for item in st.session_state["_draft_files"] if item["slot"] != "assets"]
+                        st.session_state["_assets_upload_epoch"] = st.session_state.get("_assets_upload_epoch", 0) + 1
+                        st.rerun()
+            if uploaded is not None:
+                try:
+                    uploaded.seek(0)
+                    frame = pd.read_csv(uploaded, dtype=str, keep_default_na=False)
+                    if modality == "text":
+                        frame = kernel.validate_input(frame, modality=modality)
+                    if frame.empty:
+                        raise ValueError("Add at least one question.")
+                    st.dataframe(frame, hide_index=True, use_container_width=True)
+                except (ValueError, OSError) as exc:
+                    data_error = str(exc)
+                    frame = None
+                    st.error(data_error)
+            else:
+                st.info("Upload or paste a CSV to begin. The template shows the required columns.")
+
+        with st.expander("2 · Model connections", expanded=not guided or step == 1):
+            st.caption("Choose your target model and the model that rewrites question wording. Save API keys in the encrypted sidebar vault, enter them later for one session, or use environment variables. Setup drafts never contain secret values.")
+            create_provider = st.selectbox("Target provider", ui_providers, format_func=lambda p: PROVIDER_SPECS[p]["label"], key="create_provider")
+            create_url = st.text_input("Target API base URL", "http://localhost:1234/v1", key="create_url") if create_provider == "openai-compatible" else None
+            model = st.text_input("Target model name", key=f"create_model_{create_provider}", help="Use the exact model ID served by your provider or local server.")
+            same_generator = st.checkbox("Use the target connection for generation", value=True, key="create_same_generator")
+            if same_generator:
+                new_generator = {"provider": create_provider, "model": model, "base_url": create_url}
+                st.caption("Generation and evaluation use the same connection. You can choose a separate generator here or change either connection later in Settings.")
+            else:
+                generator_provider_new = st.selectbox("Generator provider", ui_providers, format_func=lambda p: PROVIDER_SPECS[p]["label"], key="create_generator_provider")
+                generator_model_new = st.text_input("Generator model name", key=f"create_generator_model_{generator_provider_new}")
+                generator_url_new = st.text_input("Generator API base URL", "http://localhost:1234/v1", key="create_generator_url") if generator_provider_new == "openai-compatible" else None
+                new_generator = {"provider": generator_provider_new, "model": generator_model_new, "base_url": generator_url_new}
+            connection_error = None
+            try:
+                from chameleon.core.experiment import normalize_connection
+                new_target = normalize_connection({"provider": create_provider, "model": model, "base_url": create_url})
+                new_generator = normalize_connection(new_generator, generator=True)
+            except ValueError as exc:
+                connection_error = str(exc)
+                new_target = {"provider": create_provider, "model": model, "base_url": create_url}
+                if not guided or step == 1:
+                    st.info(connection_error)
+            if modality != "text":
+                from chameleon.models.multimodal import provider_capabilities
+                capability = provider_capabilities(create_provider)[modality]
+                (st.info if capability["supported"] else st.warning)(capability["note"])
+                if not capability["supported"]:
+                    connection_error = capability["note"]
+
+        with st.expander("3 · Experiment settings", expanded=not guided or step == 2):
+            levels, mu_generation, experiment, design_error = None, None, None, None
+            try:
+                levels, mu_generation = _mu_controls(st, "new")
+                experiment = _experiment_controls(st, modality, "new")
+            except (ValueError, KeyError) as exc:
+                design_error = str(exc)
+                st.error(design_error)
+            from chameleon.core.design import DEFAULT_VARIANTS
+            variants = st.number_input("Variants per question per nonzero μ (N)", min_value=1, value=DEFAULT_VARIANTS, step=1, key="new_variants")
+            st.caption("μ=0 is the unchanged baseline. Higher μ asks for a stronger change under the selected transform.")
+            with st.expander("Scoring settings", expanded=True):
+                new_scoring = _scoring_controls(st, "new_scoring", new_project=True)
+            if frame is not None and levels is not None:
+                _request_plan(st, len(frame), levels, variants)
+            if experiment and experiment["axis"] == "media":
+                st.info("Asset-only transforms run locally. The generator connection is saved for future wording experiments but is not called for this design.")
+
+        def validate_setup_data():
+            if frame is None:
+                raise ValueError(data_error or "Upload or paste a valid questions CSV before continuing.")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+                raise ValueError("Project name must start with a letter or number and contain only letters, numbers, underscores or hyphens.")
+            if (projects_dir / name).exists():
+                raise ValueError("That project name already exists. Choose a new name or select the existing project in the sidebar.")
+            if modality != "text":
+                with tempfile.TemporaryDirectory(prefix="chameleon-check-upload-") as directory:
+                    staged = stage_uploaded_assets(frame, assets, directory)
+                    kernel.validate_input(staged, modality=modality)
+
+        with st.expander("4 · Review and create", expanded=not guided or step == 3):
+            if frame is None or levels is None or experiment is None or connection_error:
+                st.info("Complete the questions, model connections and experiment settings to see the final plan.")
+            else:
+                plan = _request_plan(st, len(frame), levels, variants)
+                st.write(f"**{name}** · {modules[modality]['title']} · {len(frame):,} questions · {len(levels) - 1:,} nonzero μ levels · N={variants:,}")
+                st.write(f"Target: **{new_target['provider']} / {new_target['model']}** · Generator: **{new_generator['provider']} / {new_generator['model']}**")
+                st.caption(f"Scoring: {new_scoring['aggregation']} · μ weights: {new_scoring['weighting']} · answer matching: {new_scoring['answer_policy']}.")
+                generation_count = 0 if experiment["axis"] == "media" else plan["distorted_requests"]
+                st.caption(f"{generation_count:,} wording variants to generate; generator retries can add requests. {plan['target_requests']:,} target responses per model. Semantic review is required before evaluation.")
+                preview = {"question_count": len(frame), "settings": {"modality": modality, "axis": experiment["axis"],
+                    "levels": levels, "variants": int(variants), "target": new_target, "generator": new_generator}}
+                _cost_calculator(st, kernel, None, create_provider, model, create_url,
+                    generator_connection={key: new_generator.get(key) for key in ("provider", "model", "base_url")}, design=preview)
+            submitted = st.button("Create project", type="primary", key="create_submit",
+                disabled=(guided and step != 3) or frame is None or levels is None or experiment is None or bool(connection_error))
+            if submitted:
+                try:
+                    validate_setup_data()
+                    with tempfile.TemporaryDirectory(prefix="chameleon-upload-") as directory:
+                        staged = stage_uploaded_assets(frame, assets, directory) if modality != "text" else frame
+                        created = create_benchmark_project(staged, name, model, projects_dir, levels, variants,
+                            create_provider, create_url, modality=modality, experiment=experiment,
+                            mu_generation=mu_generation, scoring=new_scoring, generator=new_generator)
+                    st.session_state["pending_project"] = created.config.project_name
+                    try:
+                        draft_store.clear(expected_revision=st.session_state.get("_draft_revision"))
+                    except (ValueError, OSError):
+                        st.session_state["setup_completion_notice"] = "Project created successfully. The saved draft changed in another session or could not be cleared, so it was retained. Reload or discard it explicitly if needed."
+                    st.session_state["_reset_setup"] = True
+                    st.rerun()
+                except (ValueError, OSError, zipfile.BadZipFile) as exc:
+                    st.error(str(exc))
+        if guided:
+            previous, following = st.columns(2)
+            if previous.button("Back", key="setup_back", disabled=step == 0):
+                st.session_state["setup_step"] = step - 1
+                _save_setup_draft(st, draft_store, uploaded, assets)
+                st.rerun()
+            if following.button("Continue to " + steps[min(step + 1, 3)].lower(), key="setup_next", disabled=step == 3):
+                try:
+                    validate_setup_data()
+                    if step >= 1 and connection_error:
+                        raise ValueError(connection_error)
+                    if step >= 2 and (levels is None or experiment is None):
+                        raise ValueError(design_error or "Complete the experiment settings before continuing.")
+                    st.session_state["setup_step"] = step + 1
+                    _save_setup_draft(st, draft_store, uploaded, assets)
+                    st.rerun()
+                except (ValueError, OSError, zipfile.BadZipFile) as exc:
+                    st.error(str(exc))
+        _save_setup_draft(st, draft_store, uploaded, assets)
+        show_draft_status()
+
+    with settings_tab:
+        if project is None:
+            st.info("Create or select a project to inspect its saved settings. Set μ and modality above when creating it.")
+        else:
+            st.subheader("Actual experiment settings")
+            st.caption("These values are saved to the project and shared with the CLI. API key values are never stored here.")
+            with st.expander("Saved settings as JSON"):
+                st.json(settings)
+            settings_key = f"settings_{selection}"
+            settings_variants = st.number_input("Variants per nonzero μ (N)", min_value=1,
+                value=int(settings["variants"]), step=1, key=f"{settings_key}_variants")
+            try:
+                settings_levels, settings_mu_generation = _mu_controls(st, settings_key, settings)
+                if question_count is not None:
+                    _request_plan(st, question_count, settings_levels, settings_variants)
+                settings_experiment = _experiment_controls(st, settings["modality"], settings_key, settings)
+                with st.expander("Saved scoring settings", expanded=True):
+                    settings_scoring = _scoring_controls(st, f"{settings_key}_scoring", settings.get("scoring"))
+                with st.expander("Generator connection", expanded=True):
+                    generator_choices = ui_providers
+                    generator_settings = _connection_settings(st, "Generator", generator_choices, settings["generator"], f"{settings_key}_generator")
+                with st.expander("Target connection", expanded=True):
+                    target_settings = _connection_settings(st, "Target", ui_providers, settings["target"], f"{settings_key}_target")
+                transport_settings = None
+                if settings["modality"] != "text":
+                    transport_raw = st.text_area("Model transport settings (JSON)", json.dumps(settings.get("transport", {}), indent=2),
+                        key=f"{settings_key}_transport", help="Asset byte limit, numeric table character limit, optional Gemini video FPS, and channel units. Limits are checked before sending; provider limits still apply.")
+                    transport_settings = parse_transform_parameters(transport_raw)
+                has_variants = (project.distorted_data_dir / "distortions_complete.csv").exists()
+                reset = st.checkbox("Archive existing variants and their reviews if the experiment design changes", key=f"{settings_key}_reset") if has_variants else False
+                if has_variants:
+                    st.caption("Changing μ, variant count, axis, transform, parameters or seed requires new variants. Saved result runs remain available.")
+                if st.button("Save experiment settings", type="primary", key="save_settings"):
+                    kernel.configure(project, levels=settings_levels, variants=int(settings_variants),
+                        **settings_experiment, generator=generator_settings, target=target_settings,
+                        transport=transport_settings, reset_variants=reset,
+                        mu_generation=settings_mu_generation, scoring=settings_scoring)
+                    st.session_state["settings_saved"] = True
+                    st.session_state["refresh_connections"] = selection
+                    st.rerun()
+                if st.session_state.pop("settings_saved", False):
+                    st.success("Settings saved. The UI and CLI now use these values.")
+            except (ValueError, KeyError, OSError) as exc:
+                st.error(str(exc))
+
+    with review_tab:
+        if project is None:
+            st.info("Create or select a project first.")
+        else:
+            st.subheader("Preserve the question's meaning")
+            st.write("Inspect each variant against the original and choices. Fix ambiguous rewrites, changed facts, lost negations, or hints to the correct answer before approving.")
+            variants_path = project.distorted_data_dir / "distortions_complete.csv"
+            user_config = project.get_user_config()
+            with st.expander("Generate variants", expanded=not variants_path.exists()):
+                engine = user_config.get("distortion", {}).get("engine", {})
+                asset_only = settings["modality"] != "text" and settings["axis"] == "media"
+                if asset_only:
+                    st.info("Asset-only distortion runs locally. The question stays unchanged and no generator API call is made.")
+                    generator_provider = settings["generator"]["provider"]
+                    generator = settings["generator"]["model"]
+                    generator_url = settings["generator"].get("base_url")
+                    generation_key, generator_env, generation_ok = None, None, True
+                else:
+                    generator_providers = ui_providers
+                    saved_generator = engine.get("vendor", "openai")
+                    if saved_generator not in generator_providers:
+                        saved_generator = "openai"
+                    generator_provider = st.selectbox("Generator provider", generator_providers,
+                        index=generator_providers.index(saved_generator),
+                        format_func=lambda p: PROVIDER_SPECS[p]["label"],
+                        key=f"generator_provider_{selection}")
+                    initial_model = engine.get("model_name", "") if generator_provider == saved_generator else ""
+                    generator = st.text_input("Distortion model", initial_model, key=f"generator_model_{selection}_{generator_provider}")
+                    generator_url = st.text_input("Generator API base URL", engine.get("api_base_url") or "http://localhost:1234/v1", key=f"generator_url_{selection}") if generator_provider == "openai-compatible" else None
+                    generator_env = "MISTRAL_API_KEY" if generator_provider == "mistral" else PROVIDER_SPECS[generator_provider]["api_key_env"]
+                    if generator_provider == saved_generator and generator_url == engine.get("api_base_url"):
+                        generator_env = engine.get("api_key_env_var") or generator_env
+                    restored_generator = st.session_state.get(f"restored_generator_connection_{selection}", {})
+                    if (restored_generator.get("provider"), restored_generator.get("model"), restored_generator.get("base_url")) == (generator_provider, generator, generator_url):
+                        generator_env = restored_generator.get("api_key_env") or generator_env
+                    generator_epoch = st.session_state.get(f"credential_epoch_{selection}_generator", 0)
+                    generator_suffix = f"_reset{generator_epoch}" if generator_epoch else ""
+                    generation_key = st.text_input("Generator API key", type="password", key=f"generator_key_{selection}_{generator_provider}_{generator_url}{generator_suffix}", help=f"Use {generator_env} or enter a key here." if generator_env else "Leave blank for an unauthenticated local server.")
+                    generation_ok = st.checkbox("Send original question text to this generator. Provider charges may apply; review new wording before evaluation.", key=f"generation_consent_{selection}_{generator_provider}_{generator_url}_{generator}{generator_suffix}")
+                    if _vault_key(st, generator_provider, generator_url):
+                        st.caption("An unlocked encrypted key is available for this exact generator provider and endpoint.")
+                if st.session_state.pop("generator_connection_loaded", False):
+                    st.success("Saved generator connection loaded. Enable generator consent before continuing missing variants in Runs & activity.")
+                def generate_selected():
+                    try:
+                        env_values = dotenv_values(project.project_dir / ".env")
+                        key = generation_key or ((os.getenv(generator_env) or env_values.get(generator_env)) if generator_env else None) or _vault_key(st, generator_provider, generator_url)
+                        live = _runtime_progress(st, "Live generation progress", kind="generation")
+                        with st.spinner("Generating variants. Large runs may take several minutes..."):
+                            result = kernel.generate_variants(project, model=generator, api_key=key,
+                                provider=generator_provider, base_url=generator_url, event_callback=live)
+                        if result.get("incomplete") or result.get("status") != "complete":
+                            st.warning("Some variants are missing. Fill them in below or retry generation.")
+                        else:
+                            st.success("Variants generated. Review them before evaluation.")
+                        return result
+                    except (ValueError, ImportError, NotImplementedError) as exc:
+                        st.error(str(exc))
+                    except Exception:
+                        st.error("Generation did not complete. Check the provider, model, and key, then retry. Existing files are retained.")
+                    return None
+                if st.button("Generate missing variants", disabled=not generation_ok or (not asset_only and not generator.strip())):
+                    generate_selected()
+            imported = st.file_uploader("Or import a complete variants CSV", type=["csv"], key="variants_upload")
+            if imported is not None and st.button("Import variants"):
+                try:
+                    imported.seek(0)
+                    candidate = pd.read_csv(imported, keep_default_na=False, dtype={"question_id": str})
+                    kernel.save_variants(project, candidate)
+                    st.success("Imported. New or changed variants require review; imported approval labels are not trusted.")
+                except (ValueError, OSError) as exc:
+                    st.error(str(exc))
+            if variants_path.exists():
+                try:
+                    data = validate_review_bindings(kernel.load_variants(project))
+                    if data.empty:
+                        raise ValueError("The variants CSV has no data rows.")
+                    selected_q = st.selectbox("Review question", data.question_id.drop_duplicates().tolist())
+                    mask = data.question_id == selected_q
+                    question_rows = data.loc[mask].copy()
+                    if "distortion_id" not in question_rows:
+                        question_rows = kernel.validate_variants(project, question_rows, question_ids=[selected_q])
+                        question_rows.index = data.loc[mask].index
+                        data.loc[mask, "distortion_id"] = question_rows.distortion_id.to_numpy()
+                    original = question_rows.iloc[0]
+                    st.markdown("**Original question**")
+                    st.text(original.question_text)
+                    st.json(json.loads(original.options_json))
+                    st.caption(f"Correct answer: {original.answer}. This key is never passed to the target model.")
+                    if settings["modality"] != "text":
+                        st.markdown("**Task invariants to preserve**")
+                        st.text(str(original.get("invariants", "")))
+                    table_columns = [column for column in ("distortion_id", "trial_index", "miu", "question_mu", "media_mu", "axis", "transform", "distorted_question", "semantic_review", "reviewer", "review_reason") if column in question_rows]
+                    review_table = question_rows[table_columns].copy()
+                    for column in ("miu", "question_mu", "media_mu"):
+                        if column in review_table:
+                            review_table[column] = review_table[column].map(lambda value: format_mu(value) if str(value).strip() else "")
+                    st.dataframe(review_table, hide_index=True, use_container_width=True)
+                    row_index = st.selectbox("Variant to inspect", question_rows.index.tolist(),
+                        format_func=lambda i: f"μ={format_mu(data.loc[i, 'miu'])} · {data.loc[i, 'distortion_id']}",
+                        key=f"variant_{selection}_{selected_q}")
+                    row = data.loc[row_index]
+                    assets_ready = True
+                    if settings["modality"] != "text":
+                        left, right = st.columns(2)
+                        with left:
+                            try:
+                                _preview_asset(st, project, row.get("original_asset_path", row.asset_path), settings["modality"], "Original asset")
+                            except (ValueError, OSError) as exc:
+                                assets_ready = False
+                                st.warning(f"Original asset unavailable: {exc} Generate missing variants to repair the draft.")
+                        with right:
+                            try:
+                                _preview_asset(st, project, row.asset_path, settings["modality"], "Presented asset")
+                            except (ValueError, OSError) as exc:
+                                assets_ready = False
+                                st.warning(f"Presented asset unavailable: {exc} Generate missing variants to repair the draft.")
+                        with st.expander("Transform and asset provenance"):
+                            st.json({column: str(row.get(column, "")) for column in ("asset_path", "asset_sha256", "original_asset_sha256", "question_mu", "media_mu", "axis", "transform", "provenance_json")})
+                    baseline = float(row.miu) == 0
+                    wording_locked = baseline or (settings["modality"] != "text" and row.get("axis") == "media")
+                    edited_wording = st.text_area("Question presented to the model", str(row.distorted_question),
+                        disabled=wording_locked, key=f"wording_{selection}_{row.distortion_id}_{variants_path.stat().st_mtime_ns}")
+                    changed = edited_wording != row.distorted_question
+                    if st.button("Save wording", disabled=wording_locked or not changed):
+                        candidate = question_rows.copy()
+                        candidate.loc[row_index, "distorted_question"] = edited_wording
+                        kernel.save_variants(project, candidate, question_ids=[selected_q],
+                                             allow_incomplete=True)
+                        st.rerun()
+                    if changed:
+                        st.info("Save edited wording before approving it. Changing a reviewed variant resets its review.")
+                    reviewer = st.text_input("Reviewer name", key=f"reviewer_{selection}")
+                    reason = st.text_area("Review reason", key=f"review_reason_{selection}_{selected_q}",
+                        help="Explain why the question and asset still support the same answer, or why this variant must be rejected.")
+                    approve_column, reject_column = st.columns(2)
+                    decision_ready = assets_ready and not baseline and not changed and bool(reviewer.strip()) and bool(reason.strip())
+                    with approve_column:
+                        approve = st.button("Approve this variant", type="primary", disabled=not decision_ready)
+                    with reject_column:
+                        reject = st.button("Reject this variant", disabled=not decision_ready)
+                    if approve or reject:
+                        kernel.review_variants(project, reviewer=reviewer.strip(), reason=reason.strip(), approved=approve,
+                            question_ids=[selected_q], distortion_ids=[str(row.distortion_id)])
+                        st.rerun()
+                    if baseline:
+                        st.caption("This exact original is the baseline and requires no distortion review.")
+                    review_status = data.get("semantic_review", pd.Series("unreviewed", index=data.index))
+                    approved = int((review_status.isin(["approved", "baseline"]) | data.miu.eq(0)).sum())
+                    st.progress(approved / len(data), text=f"{approved} / {len(data)} rows approved, including baselines")
+                    st.download_button("Download variants for external review", data.to_csv(index=False), "variants.csv", "text/csv")
+                except (ValueError, OSError, KeyError) as exc:
+                    st.error(str(exc))
+
+    with run_tab:
+        if project is None:
+            st.info("Select a project, then review its variants.")
+        else:
+            st.subheader("Connect your target model")
+            st.caption("These fields select the connection for this run. Use Settings to change the saved target connection.")
+            target_config = project.get_user_config().get("target_model", {})
+            saved_url = target_config.get("base_url")
+            saved_provider = target_config.get("provider", target_config.get("vendor", "openai"))
+            if saved_url:
+                saved_provider = "openai-compatible"
+            if saved_provider not in ui_providers:
+                saved_provider = "openai"
+            provider = st.selectbox("Provider", ui_providers, index=ui_providers.index(saved_provider),
+                                    format_func=lambda p: PROVIDER_SPECS[p]["label"], key=f"provider_{selection}")
+            base_url = st.text_input("API base URL", saved_url or "http://localhost:1234/v1", key=f"target_url_{selection}") if provider == "openai-compatible" else None
+            if provider == "openai-compatible":
+                st.caption("LM Studio, llama.cpp, vLLM, or another compatible server. In Docker, use host.docker.internal instead of localhost for a server on the host.")
+            target = st.text_input("Model ID", target_config.get("name", project.config.model_name) if provider == saved_provider else "", key=f"target_model_{selection}_{provider}")
+            env_name = PROVIDER_SPECS[provider]["api_key_env"]
+            if provider == saved_provider and base_url == saved_url:
+                env_name = target_config.get("api_key_env") or env_name
+            restored = st.session_state.get(f"restored_connection_{selection}", {})
+            if (restored.get("provider"), restored.get("model"), restored.get("base_url")) == (provider, target, base_url):
+                env_name = restored.get("api_key_env") or env_name
+            key_help = f"Leave blank to use {env_name}." if env_name else "Leave blank for a local server with no authentication. No ambient cloud key is forwarded."
+            target_epoch = st.session_state.get(f"credential_epoch_{selection}_target", 0)
+            target_suffix = f"_reset{target_epoch}" if target_epoch else ""
+            target_key = st.text_input("Target API key", type="password", help=key_help, key=f"target_key_{selection}_{provider}_{base_url}{target_suffix}")
+            project_env = dotenv_values(project.project_dir / ".env")
+            selected_key = target_key or ((os.getenv(env_name) or project_env.get(env_name)) if env_name else None) or _vault_key(st, provider, base_url)
+            if _vault_key(st, provider, base_url):
+                st.caption("An unlocked encrypted key is available for this exact target provider and endpoint.")
+            if st.session_state.pop("run_connection_loaded", False):
+                st.success("Saved run connection loaded. Enter its key if needed and enable evaluation consent before resuming in Runs & activity.")
+            compatible = True
+            sample = None
+            if settings["modality"] != "text":
+                from chameleon.models.multimodal import provider_capabilities
+                capability = provider_capabilities(provider)[settings["modality"]]
+                compatible = capability["supported"]
+                (st.info if compatible else st.warning)(capability["note"])
+                try:
+                    source = pd.read_csv(project.original_data_dir / "questions.csv", dtype=str, keep_default_na=False).iloc[0]
+                    sample = {"question": source.question, "choices": json.loads(source.answer_options),
+                              "assets": [{"path": str(resolve_project_asset(project, source.asset_path)), "sha256": source.asset_sha256}]}
+                except (ValueError, OSError, KeyError, IndexError, AttributeError) as exc:
+                    st.error("The original asset cannot be loaded: " + str(exc))
+                    compatible = False
+                st.caption("Test connection sends the first question and its original asset to the selected model. It verifies the actual modality transport; the answer key is excluded.")
+            else:
+                st.caption("Test connection sends one small request to the selected model. Hosted provider charges may apply.")
+            if st.button("Test model connection", key="test_connection", disabled=not target.strip() or not compatible):
+                try:
+                    with st.spinner("Contacting your model..."):
+                        check_model_connection(target, provider, base_url, selected_key, modality=settings["modality"], sample=sample,
+                                               transport=settings.get("transport"))
+                    st.success("Connection verified: the selected model returned a text response.")
+                except (ValueError, ImportError) as exc:
+                    st.error(str(exc))
+                except Exception:
+                    st.error("Connection failed. Check the model ID, API key, endpoint, and whether the server is running. No benchmark was started.")
+            cost_estimate = _cost_calculator(st, kernel, project, provider, target, base_url,
+                generator_connection={"provider": generator_provider, "model": generator, "base_url": generator_url})
+            approved_data = None
+            try:
+                path = project.distorted_data_dir / "distortions_complete.csv"
+                if not path.is_file():
+                    raise ValueError("Generate or import variants in Distortion & review, then approve their meaning before running.")
+                approved_data = validate_review_bindings(validate_reviewed_variants(project, kernel.load_variants(project)), strict=True)
+                if "semantic_review" not in approved_data or not approved_data.semantic_review.isin(["approved", "baseline"]).all():
+                    raise ValueError("Approve every variant in Distortion & review before running this benchmark.")
+                st.info(f"Ready: {len(approved_data)} requests to {base_url or PROVIDER_SPECS[provider]['label']}")
+            except (ValueError, OSError) as exc:
+                st.warning(str(exc))
+                approved_data = None
+            run_ok = st.checkbox("Send the reviewed questions, answer choices, and any assets to this endpoint. Provider charges may apply.", key=f"evaluation_consent_{selection}_{provider}_{base_url}_{target}{target_suffix}")
+            def evaluate_selected(resume_run_id=None):
+                try:
+                    live = _runtime_progress(st, "Live evaluation progress")
+                    with st.spinner("Evaluating each original and rewritten question..."):
+                        outputs = kernel.evaluate(project, data=approved_data, model=target, provider=provider,
+                            base_url=base_url, api_key=selected_key,
+                            resume_run_id=resume_run_id, event_callback=live, cost_estimate=cost_estimate)
+                    saved_summary = json.loads(Path(outputs["score"]).read_text(encoding="utf-8"))
+                    if saved_summary.get("chameleon_score") is None:
+                        st.warning("Run saved with incomplete or rejected data. The score is withheld; Results lists the failures.")
+                    else:
+                        st.success("Run saved. Open Results for the score, coverage, and failures.")
+                    return outputs
+                except (ValueError, ImportError, NotImplementedError) as exc:
+                    st.error(str(exc))
+                except Exception:
+                    st.error("The run could not finish. Its saved request checkpoints and activity are available in Runs & activity. Fix the endpoint or model configuration before resuming; no final score is claimed for a failed run.")
+                return None
+
+            if st.button("Run benchmark", type="primary", disabled=not run_ok or approved_data is None or not compatible or not target.strip()):
+                evaluate_selected()
+
+    with history_tab:
+        if project is None:
+            st.info("Select a project to see its saved runs and activity.")
+        else:
+            st.subheader("Durable run history")
+            st.caption("Each request is checkpointed. Resuming preserves completed answers and retries only unfinished requests. A request interrupted after transmission may have been billed even when its response was not saved.")
+            if st.button("Refresh run history", key=f"history_refresh_{selection}"):
+                st.rerun()
+            try:
+                saved_runs = kernel.list_runs(project)
+                if not saved_runs:
+                    st.info("No checkpointed runs yet. Generate variants or start a benchmark from Evaluate.")
+                else:
+                    runs_by_id = {item["id"]: item for item in saved_runs}
+                    history_columns = ("id", "kind", "status", "model", "provider", "completed", "failed", "pending", "indeterminate", "total", "created_at", "updated_at")
+                    st.dataframe(pd.DataFrame([{key: item.get(key) for key in history_columns} for item in saved_runs]),
+                                 hide_index=True, use_container_width=True)
+                    chosen_run = st.selectbox("Run history", list(runs_by_id),
+                        format_func=lambda value: f"{value} · {runs_by_id[value].get('kind', 'evaluation')} · {runs_by_id[value].get('status', 'unknown')} · {runs_by_id[value].get('model', '')}",
+                        key=f"history_run_{selection}")
+                    record = kernel.run_status(project, chosen_run)
+                    generation_run = record.get("kind") == "generation"
+                    directory = _run_directory(project, record)
+                    st.write(f"Status: **{record.get('status', 'unknown')}** · Created: {record.get('created_at', 'unavailable')} · Updated: {record.get('updated_at', 'unavailable')}")
+                    counters = st.columns(4)
+                    if generation_run:
+                        counters[0].metric("Saved generated variants", f"{record.get('completed', 0):,} / {record.get('total', 0):,}")
+                        counters[1].metric("Unresolved generation slots", record.get("failed", 0))
+                        counters[2].metric("Generation attempts", record.get("usage_coverage", {}).get("requests", 0))
+                        counters[3].metric("Pending generation slots", record.get("pending", 0))
+                        st.caption("Continuing fills only missing variants or assets and creates a new generation journal. Completed wording and assets stay saved. Every new variant still needs semantic review.")
+                    else:
+                        counters[0].metric("Saved completed requests", f"{record.get('completed', 0):,} / {record.get('total', 0):,}")
+                        counters[1].metric("Saved correct answers", record.get("correct", "Unavailable"))
+                        counters[2].metric("Saved incorrect answers", record.get("incorrect", "Unavailable"))
+                        counters[3].metric("Saved request errors", record.get("failed", 0))
+                        st.caption(f"Pending: {record.get('pending', 0):,} · Indeterminate: {record.get('indeterminate', 0):,}. Completed responses, including invalid answer formats, are not sent again on resume.")
+                    _usage_cost(st, record)
+                    connection = _saved_run_connection(record)
+                    local_generation = generation_run and connection.get("provider") == "local"
+                    if local_generation:
+                        st.caption("Saved destination: local asset transform. No model connection or API consent is required.")
+                    else:
+                        st.caption(f"Saved destination: {connection.get('provider', record.get('provider', 'unknown'))} / {connection.get('model', record.get('model', 'unknown'))} · {connection.get('base_url') or 'native provider endpoint'}")
+                    load_col, resume_col = st.columns(2)
+                    if load_col.button("Load saved run connection", key=f"history_load_{selection}", disabled=not connection or local_generation):
+                        st.session_state["restore_run_connection"] = {"project": selection, "run_id": chosen_run}
+                        st.rerun()
+                    current_connection = (generator_provider, generator, generator_url) if generation_run else (provider, target, base_url)
+                    destination_matches = (connection.get("provider"), connection.get("model"), connection.get("base_url")) == current_connection
+                    if local_generation:
+                        destination_matches = asset_only and record.get("configuration", {}).get("modality") == settings["modality"]
+                    unfinished = sum(int(record.get(key, 0) or 0) for key in ("pending", "failed", "indeterminate"))
+                    if unfinished and not generation_run:
+                        partial = record.get("provisional_score_lower_bound")
+                        st.metric("Saved provisional score lower bound", "Unavailable" if partial is None else f"{partial:.1f} / 100")
+                        st.caption("This provisional lower bound counts unfinished responses as incorrect. It is not a completed benchmark score.")
+                    resumable = bool(record.get("can_resume", unfinished > 0))
+                    consent_ready = generation_ok if generation_run else run_ok
+                    inputs_ready = True if generation_run else approved_data is not None and compatible
+                    resume_ready = resumable and destination_matches and consent_ready and inputs_ready
+                    if resumable and not destination_matches:
+                        st.info("Load this run's saved connection before resuming. The provider, model and endpoint must match the original run.")
+                    if resumable and not consent_ready:
+                        st.info("Enable generator consent in Distortion & review before continuing." if generation_run else "Enable evaluation consent in Evaluate before resuming this run.")
+                    if resume_col.button("Resume missing variants" if generation_run else "Resume unfinished requests", type="primary", key=f"history_resume_{selection}", disabled=not resume_ready):
+                        outcome = generate_selected() if generation_run else evaluate_selected(resume_run_id=chosen_run)
+                        if outcome is not None:
+                            st.session_state[f"run_resumed_{selection}"] = True
+                            st.rerun()
+                    if st.session_state.pop(f"run_resumed_{selection}", False):
+                        st.success("Resume finished. Previously completed requests were preserved; the report and activity reflect the resumed run.")
+                    events = read_run_events(directory)
+                    with st.expander("Run activity and events", expanded=True):
+                        if events:
+                            columns = ("timestamp", "event", "row_id", "completed", "correct", "incorrect", "failed", "pending", "indeterminate", "total")
+                            event_rows = [{**event.get("snapshot", {}), **event} for event in events]
+                            st.dataframe(pd.DataFrame([{key: event.get(key) for key in columns} for event in event_rows]), hide_index=True, use_container_width=True)
+                            st.caption("Showing the last 200 events. The download contains the complete persisted event log.")
+                            with st.expander("Event details"):
+                                st.json(events, expanded=2)
+                        else:
+                            st.info("No persisted events are available for this run yet.")
+                    if (directory / "events.jsonl").is_file():
+                        st.download_button("Download event log", (directory / "events.jsonl").read_bytes(),
+                                           f"{selection}_{chosen_run}_events.jsonl", "application/x-ndjson", key=f"history_events_{selection}")
+                    st.download_button("Download run evidence", report_archive(directory), f"{selection}_{chosen_run}_evidence.zip",
+                                       "application/zip", key=f"history_evidence_{selection}")
+            except (ValueError, OSError, KeyError) as exc:
+                st.error(str(exc))
+
+    with report_tab:
+        if project is None:
+            st.info("Select a project to explore its results.")
+        else:
+            reports = sorted(project.results_dir.rglob("REPORT.md"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+            if not reports:
+                st.info("Run a benchmark to see results here.")
+                legacy = project.results_dir / "analysis" / "EXECUTIVE_REPORT.md"
+                if legacy.is_file():
+                    st.markdown(legacy.read_text(encoding="utf-8"))
+            else:
+                chosen = st.selectbox("Saved run", reports, format_func=lambda p: str(p.parent.relative_to(project.results_dir)))
+                st.download_button("Download complete run", report_archive(chosen.parent), f"{project.config.project_name}_{chosen.parent.name}.zip", "application/zip")
+                score = chosen.parent / "score.json"
+                if score.is_file():
+                    summary = json.loads(score.read_text(encoding="utf-8"))
+                    metric_columns = st.columns(4)
+                    headline = summary.get("chameleon_score")
+                    baseline = summary.get("baseline_accuracy")
+                    coverage = summary.get("coverage", {})
+                    review = summary.get("semantic_review", {})
+                    metric_columns[0].metric("Chameleon Score", "Withheld" if headline is None else f"{headline:.1f} / 100")
+                    metric_columns[1].metric("Baseline accuracy", "Unavailable" if baseline is None else f"{baseline:.1%}")
+                    metric_columns[2].metric("Response coverage", f"{coverage.get('completed', 0)} / {coverage.get('expected', 0)}")
+                    metric_columns[3].metric("Reviewed variants", f"{review.get('approved', 0)} / {review.get('expected', 0)}")
+                    if (chosen.parent / "run.json").is_file():
+                        st.subheader("Usage and cost")
+                        _usage_cost(st, kernel.run_status(project, chosen.parent.name))
+                    if (chosen.parent / "estimate.json").is_file():
+                        with st.expander("Estimate saved before this run"):
+                            st.caption("These are the token and rate assumptions used before execution, not a provider invoice.")
+                            st.json(json.loads((chosen.parent / "estimate.json").read_text(encoding="utf-8")), expanded=True)
+                    interval = summary.get("confidence_interval_95")
+                    if interval:
+                        st.caption(f"95% question-bootstrap interval: {interval[0]:.1f}–{interval[1]:.1f}. Conditional on this dataset and these variants.")
+                    for warning in summary.get("warnings", []):
+                        st.warning(warning)
+                    if summary.get("experimental_design"):
+                        st.subheader("Experiment conditions")
+                        st.json(summary["experimental_design"], expanded=False)
+                    if summary.get("accuracy_by_condition"):
+                        st.dataframe(pd.DataFrame(summary["accuracy_by_condition"]), hide_index=True, use_container_width=True)
+                    if summary.get("accuracy_by_miu"):
+                        st.subheader("Accuracy and score contribution at each μ")
+                        reported_scoring = summary.get("scoring", {})
+                        st.caption(f"Saved method: {reported_scoring.get('aggregation', 'legacy mean')} · μ weighting: {reported_scoring.get('weighting', 'legacy severity')} · answer matching: {reported_scoring.get('answer_policy', 'legacy strict')}.")
+                        st.latex(r"\mathrm{Chameleon\ Score}=100\,\frac{\sum_{\mu}w_{\mu}A_{\mu}}{\sum_{\mu}w_{\mu}}")
+                        st.caption("Aμ is the saved aggregation at that μ. The baseline uses one answer per question. Each weighted contribution is in score points; their sum is the reported score.")
+                        by_mu = pd.DataFrame(summary["accuracy_by_miu"])
+                        columns = [column for column in (
+                            "miu", "trial_count", "N", "question_count", "expected", "completed", "correct", "incorrect",
+                            "invalid_answers", "request_errors", "mean_accuracy", "median_accuracy", "question_median_accuracy",
+                            "accuracy", "weight", "weighted_contribution", "format_compliant", "format_completed",
+                            "format_fraction", "correct_noncompliant",
+                        ) if column in by_mu]
+                        display_mu = by_mu[columns].copy()
+                        display_mu["miu"] = display_mu.miu.map(format_mu)
+                        st.dataframe(display_mu, hide_index=True, use_container_width=True)
+                        if "accuracy" in by_mu and by_mu.accuracy.notna().any():
+                            st.caption("Accuracy by μ uses the saved scoring aggregation, including the selected median or mean.")
+                            st.line_chart(by_mu.set_index("miu")["accuracy"])
+                        trials = [{"miu": format_mu(level["miu"]), **trial}
+                                  for level in summary["accuracy_by_miu"] for trial in level.get("trials", [])]
+                        if trials:
+                            with st.expander("Individual trial accuracies"):
+                                st.dataframe(pd.DataFrame(trials), hide_index=True, use_container_width=True)
+                    answer_format = summary.get("answer_format", {})
+                    if answer_format:
+                        def count_label(value):
+                            return "unavailable" if value is None else f"{value:,}"
+                        st.caption(f"Response-format adherence: {count_label(answer_format.get('compliant'))} / {count_label(answer_format.get('completed'))} completed responses. "
+                                   f"Correct answers outside the requested format: {count_label(answer_format.get('scored_correct_noncompliant'))}.")
+                    with st.expander("Score details and provenance"):
+                        st.json(summary)
+                with st.expander("Complete explanation and report", expanded=True):
+                    st.markdown(chosen.read_text(encoding="utf-8"))
+                results_file = chosen.parent / "results.csv"
+                if results_file.is_file():
+                    results = pd.read_csv(results_file, keep_default_na=False)
+                    with st.expander("Every answer and failure"):
+                        st.dataframe(results, hide_index=True, use_container_width=True)
+
+
+if __name__ == "__main__":
+    main()

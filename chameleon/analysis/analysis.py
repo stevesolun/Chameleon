@@ -878,9 +878,12 @@ def generate_executive_report(df: pd.DataFrame, comp_df: pd.DataFrame,
     n_subjects = df["subject"].nunique()
     subjects = sorted(df["subject"].unique())
     mus = sorted([float(m) for m in df["miu"].unique()])
+    high_mu = max(mus)
+    level_summary = f"{len(mus)} intensity levels (μ={min(mus):.1f} to μ={high_mu:.1f})"
+    is_demo = "data_source" in df.columns and df["data_source"].eq("synthetic_demo").all()
     overall_acc = float(df["is_correct"].mean())
     baseline_acc = float(df[df["miu"] == 0.0]["is_correct"].mean())
-    high_miu_acc = float(df[df["miu"] == max(mus)]["is_correct"].mean())
+    high_miu_acc = float(df[df["miu"] == high_mu]["is_correct"].mean())
     
     top_model = str(comp_df.iloc[0]["target_model_name"]) if len(comp_df) > 0 else "N/A"
     top_cri = float(comp_df.iloc[0]["CRI"]) if len(comp_df) > 0 else 0
@@ -895,7 +898,7 @@ def generate_executive_report(df: pd.DataFrame, comp_df: pd.DataFrame,
     
     # Baseline vs high-miu per subject
     baseline_by_subj = df[df["miu"] == 0.0].groupby("subject")["is_correct"].mean()
-    high_miu_by_subj = df[df["miu"] == max(mus)].groupby("subject")["is_correct"].mean()
+    high_miu_by_subj = df[df["miu"] == high_mu].groupby("subject")["is_correct"].mean()
     degradation_by_subj = ((baseline_by_subj - high_miu_by_subj) / baseline_by_subj * 100).round(1)
     
     # CRI per subject
@@ -904,9 +907,22 @@ def generate_executive_report(df: pd.DataFrame, comp_df: pd.DataFrame,
     # Accuracy by miu
     acc_by_miu = df.groupby("miu")["is_correct"].mean()
     
+    report_context = (
+        "**Synthetic Demo**\n\n"
+        "> This fixture contains hand-written questions and paraphrases, with scripted responses. "
+        "The accuracy and statistics illustrate the analysis workflow using synthetic data."
+        if is_demo else "**Comprehensive LLM Robustness Evaluation**"
+    )
+    summary = (
+        f"This report analyzes scripted responses to multiple-choice questions and their paraphrases "
+        f"at {level_summary}."
+        if is_demo else
+        f"This report analyzes the robustness of **{', '.join(models)}** under semantic distortions "
+        f"(paraphrasing) at {level_summary}."
+    )
     md = f"""# 🦎 Chameleon Analysis Report
 
-**Comprehensive LLM Robustness Evaluation**
+{report_context}
 
 *Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*
 
@@ -914,7 +930,7 @@ def generate_executive_report(df: pd.DataFrame, comp_df: pd.DataFrame,
 
 ## 📊 Executive Summary
 
-This report analyzes the robustness of **{', '.join(models)}** under semantic distortions (paraphrasing) at 10 intensity levels (μ=0.0 to μ=0.9).
+{summary}
 
 ### Key Metrics at a Glance
 
@@ -922,9 +938,9 @@ This report analyzes the robustness of **{', '.join(models)}** under semantic di
 |--------|-------|----------------|
 | **Overall Accuracy** | {overall_acc:.1%} | Across all distortion levels |
 | **Baseline Accuracy (μ=0)** | {baseline_acc:.1%} | Original questions |
-| **High-μ Accuracy (μ=0.9)** | {high_miu_acc:.1%} | Fully paraphrased |
-| **Total Degradation** | {(baseline_acc - high_miu_acc) * 100:.1f}% | Drop from baseline to high-μ |
-| **Chameleon Robustness Index** | {top_cri:.3f} | Weighted accuracy (0-1, higher=better) |
+| **High-μ Accuracy (μ={high_mu:g})** | {high_miu_acc:.1%} | Questions at the highest distortion level |
+| **Accuracy Change** | {(high_miu_acc - baseline_acc) * 100:+.1f} pp | Highest μ minus baseline, in percentage points |
+| **Chameleon Score** | {100 * top_cri:.1f} / 100 | 100 × CRI for {top_model}. Per-level accuracy counts each response row. |
 
 ---
 
@@ -952,28 +968,20 @@ This report analyzes the robustness of **{', '.join(models)}** under semantic di
     for miu in mus:
         acc = acc_by_miu.get(miu, 0)
         change = (acc - baseline_acc) * 100
-        change_str = f"{change:+.1f}%" if miu > 0 else "—"
+        change_str = f"{change:+.1f} pp" if miu > 0 else "—"
         
         if miu == 0:
             interp = "Baseline (original questions)"
-        elif abs(change) < 1:
-            interp = "✅ Minimal impact"
-        elif abs(change) < 3:
-            interp = "🟡 Slight degradation"
-        elif abs(change) < 5:
-            interp = "🟠 Moderate degradation"
+        elif change == 0:
+            interp = "Matches baseline accuracy"
+        elif change > 0:
+            interp = "Higher accuracy than baseline"
         else:
-            interp = "🔴 Significant degradation"
+            interp = "Lower accuracy than baseline"
         
         md += f"| {miu:.1f} | {acc:.1%} | {change_str} | {interp} |\n"
     
     md += f"""
-### Key Observations
-
-- **Degradation Pattern**: The model shows {'minimal' if abs(baseline_acc - high_miu_acc) < 0.03 else 'moderate' if abs(baseline_acc - high_miu_acc) < 0.06 else 'significant'} degradation under semantic distortion
-- **Most Impactful μ Range**: Performance drops most noticeably at {'low μ (0.1-0.3)' if acc_by_miu.get(0.2, 1) < acc_by_miu.get(0.7, 0) else 'high μ (0.7-0.9)'}
-- **Robustness Assessment**: {'Highly robust' if top_cri > 0.7 else 'Moderately robust' if top_cri > 0.5 else 'Fragile'} to paraphrasing attacks
-
 ---
 
 ## 📚 Subject-Level Analysis
@@ -990,7 +998,7 @@ This report analyzes the robustness of **{', '.join(models)}** under semantic di
     md += f"""
 ### Subject Robustness (Baseline vs High-μ)
 
-| Subject | Baseline (μ=0) | High-μ (μ=0.9) | Degradation | CRI | Vulnerability |
+| Subject | Baseline (μ=0) | High-μ (μ={high_mu:g}) | Degradation | CRI | Vulnerability |
 |---------|----------------|----------------|-------------|-----|---------------|
 """
     
@@ -1021,7 +1029,6 @@ This report analyzes the robustness of **{', '.join(models)}** under semantic di
 
 - **Most Vulnerable Subject**: **{worst_subj}** ({degradation_by_subj.get(worst_subj, 0):.1f}% degradation)
 - **Most Robust Subject**: **{best_subj}** ({degradation_by_subj.get(best_subj, 0):.1f}% degradation)
-- **Recommendation**: Focus quality improvements on {worst_subj} questions
 
 ---
 
@@ -1031,18 +1038,14 @@ Questions are classified based on how models perform at baseline vs high distort
 
 | Tier | Definition | Count | Percentage | Interpretation |
 |------|------------|-------|------------|----------------|
-| 🟢 **Easy** | ≥80% at μ=0, ≥70% at μ=0.9 | {tiers['tier_counts'].get('easy', 0)} | {tiers['tier_percentages'].get('easy', 0):.1f}% | True understanding |
-| 🟡 **Medium** | Good at low μ, some struggle at high | {tiers['tier_counts'].get('medium', 0)} | {tiers['tier_percentages'].get('medium', 0):.1f}% | Partial understanding |
-| 🔴 **Hard** | <50% even at μ=0 | {tiers['tier_counts'].get('hard', 0)} | {tiers['tier_percentages'].get('hard', 0):.1f}% | Knowledge gap |
-| 💀 **Chameleon Breakers** | ≥70% at μ=0, <30% at μ=0.9 | {tiers['tier_counts'].get('chameleon_breakers', 0)} | {tiers['tier_percentages'].get('chameleon_breakers', 0):.1f}% | **Surface pattern matching** |
+| 🟢 **Easy** | ≥80% at μ=0, ≥70% at μ={high_mu:g} | {tiers['tier_counts'].get('easy', 0)} | {tiers['tier_percentages'].get('easy', 0):.1f}% | High accuracy at both levels |
+| 🟡 **Medium** | Remaining questions | {tiers['tier_counts'].get('medium', 0)} | {tiers['tier_percentages'].get('medium', 0):.1f}% | Mixed accuracy |
+| 🔴 **Hard** | <50% at μ=0 | {tiers['tier_counts'].get('hard', 0)} | {tiers['tier_percentages'].get('hard', 0):.1f}% | Low baseline accuracy |
+| 💀 **Chameleon Breakers** | ≥70% at μ=0, <30% at μ={high_mu:g} | {tiers['tier_counts'].get('chameleon_breakers', 0)} | {tiers['tier_percentages'].get('chameleon_breakers', 0):.1f}% | Large accuracy drop under paraphrasing |
 
 ### What are Chameleon Breakers?
 
-**Chameleon Breakers** are the most critical finding. These are questions where:
-- The model answers correctly when the question is in its "expected" form (μ=0)
-- The model fails catastrophically when the same question is paraphrased (high μ)
-
-This indicates the model is **matching lexical patterns** rather than truly understanding the question. These {tiers['tier_counts'].get('chameleon_breakers', 0)} questions reveal fundamental limitations in the model's reasoning.
+**Chameleon Breakers** flag questions with high baseline accuracy and low accuracy at the highest distortion level. Their IDs are available in `10_question_difficulty_tiers.json` for inspection alongside the original wording, paraphrases, and responses.
 
 ---
 
@@ -1050,7 +1053,7 @@ This indicates the model is **matching lexical patterns** rather than truly unde
 
 ### McNemar's Test Results
 
-McNemar's test compares paired correct/incorrect responses between baseline (μ=0) and distorted questions.
+McNemar's test compares paired correct/incorrect responses between baseline (μ=0) and distorted questions. These tests use the first recorded variant for each question at each comparison level. The table shows unadjusted p-values and the direction of each accuracy change.
 
 """
     
@@ -1064,10 +1067,10 @@ McNemar's test compares paired correct/incorrect responses between baseline (μ=
         for _, row in mcnemar_df.iterrows():
             sig = "✅ Yes (p<0.05)" if row.get("is_significant", False) else "❌ No"
             change = (row["comparison_accuracy"] - row["baseline_accuracy"]) * 100
-            md += f"| μ={row['miu_level']:.1f} | {row['baseline_accuracy']:.1%} | {row['comparison_accuracy']:.1%} | {change:+.1f}% | {row['p_value']:.4f} | {sig} |\n"
+            md += f"| μ={row['miu_level']:.1f} | {row['baseline_accuracy']:.1%} | {row['comparison_accuracy']:.1%} | {change:+.1f} pp | {row['p_value']:.4f} | {sig} |\n"
         
         sig_count = mcnemar_df["is_significant"].sum()
-        md += f"\n**Conclusion**: {sig_count} of {len(mcnemar_df)} distortion levels show statistically significant degradation.\n"
+        md += f"\n{sig_count} of {len(mcnemar_df)} distortion levels have an unadjusted p-value below 0.05.\n"
     else:
         md += "*McNemar test results not available.*\n"
     
@@ -1107,100 +1110,59 @@ McNemar's test compares paired correct/incorrect responses between baseline (μ=
     md += """
 ---
 
-## 🔑 Key Metrics Explained
+## Reading the metrics
 
-### Chameleon Robustness Index (CRI)
+**Chameleon Score.** The score is `100 × CRI`, where CRI is the weighted mean
+of response-row accuracy over the observed μ levels. The weight for a level is
+`exp(2μ) / sum(exp(2μ))`. When both levels are present, μ=1.0 receives about
+7.4 times as much weight as μ=0. Use the same questions, paraphrases and μ grid
+for model comparisons. Read the score alongside the accuracy curve to see how
+baseline performance and performance on rewrites contribute.
 
-The CRI is a **weighted accuracy metric** that emphasizes performance at high distortion levels:
+**Elasticity.** The fitted line is `accuracy = intercept + slope × μ`, with
+accuracy expressed as a fraction. A slope of −0.05 corresponds to a fitted drop
+of 0.5 percentage points per 0.1 increase in μ. A flat curve can occur at any
+accuracy level.
 
-```
-CRI = Σ(accuracy(μ) × w(μ))
-where w(μ) = exp(2.0 × μ) / Σ exp(2.0 × μ)
-```
+**Bootstrap intervals.** The 95% percentile intervals summarize resampled
+response rows within each model and μ level. Rewrites of one question can be
+correlated, so row-level intervals can understate uncertainty across questions.
 
-This means:
-- Accuracy at μ=0.9 is weighted **~6x more** than accuracy at μ=0.0
-- A model that maintains accuracy under paraphrasing scores higher
-- CRI > 0.7 = Highly robust | CRI 0.5-0.7 = Moderate | CRI < 0.5 = Fragile
+## Output files
 
-### Elasticity Slope
-
-Linear regression of accuracy vs μ level:
-
-```
-accuracy = intercept + slope × μ
-```
-
-- **Slope ≈ 0**: Model is robust (stable across distortions)
-- **Slope < -0.05**: Model is fragile (loses >5% accuracy per 0.1 μ increase)
-
-### Bootstrap Confidence Intervals
-
-95% confidence intervals computed via 500 bootstrap resamples. If confidence intervals don't overlap, differences are likely significant.
-
----
-
-## 📋 Files Generated
-
-| File | Description |
-|------|-------------|
-| `01_accuracy_by_miu.csv/png` | Accuracy curve across μ levels |
-| `02_*.png` | Subject ranking, heatmaps, degradation |
-| `03_chameleon_robustness_index.csv` | CRI scores (global + per-subject) |
-| `04_elasticity.csv/png` | Degradation slope analysis |
-| `05_model_comparison.csv/png` | Model comparison scatter |
-| `06_error_taxonomy.json` | Error classification |
-| `07_confusion_clusters.json` | TF-IDF clustering of failures |
-| `08_bootstrap_intervals.csv` | 95% confidence intervals |
-| `09_delta_accuracy_heatmap.csv/png` | Δ-accuracy from baseline |
-| `10_question_difficulty_tiers.json` | Easy/Medium/Hard/Breakers |
-| `11_mcnemar_distortion.csv/png` | McNemar test by μ level |
-| `12_mcnemar_subject.csv/png` | McNemar test by subject |
-| `13_key_insights.png` | 4-panel visual summary |
-
----
-
-## 💡 Recommendations
-
+| File | Contents |
+| --- | --- |
+| `01_accuracy_by_miu.csv` and `.png` | Accuracy and response counts by μ, with a trend chart |
+| `02_accuracy_by_subject_miu.csv`, `02_*.png` | Subject-level accuracy, rankings and heatmaps |
+| `03_chameleon_robustness_index.csv` | Overall and per-subject CRI |
+| `04_elasticity.csv` and `.png` | Fitted slope and intercept, with a trend chart |
+| `05_model_comparison.csv` and `.png` | Per-model summaries |
+| `06_error_taxonomy.json` | Counts by response error type |
+| `07_confusion_clusters.json` | Groups of similar failed prompts when enough examples are available |
+| `08_bootstrap_intervals.csv` | Row-level 95% bootstrap intervals |
+| `09_delta_accuracy_heatmap.csv` and `.png` | Subject-level changes from baseline |
+| `10_question_difficulty_tiers.json` | Question tier counts and example IDs for review |
+| `11_mcnemar_distortion.csv` and `.png` | Paired tests by μ when enough questions are available |
+| `12_mcnemar_subject.csv` and `.png` | Paired tests by subject when enough questions are available |
+| `13_key_insights.png` | Charts summarizing the run |
 """
-    
-    # Generate recommendations based on findings
-    recommendations = []
-    
-    if top_cri < 0.6:
-        recommendations.append("⚠️ **Low robustness detected**: Consider fine-tuning with paraphrased examples")
-    
-    if tiers['tier_counts'].get('chameleon_breakers', 0) > 10:
-        recommendations.append(f"⚠️ **{tiers['tier_counts'].get('chameleon_breakers', 0)} Chameleon Breakers found**: Review these questions for pattern-matching vulnerabilities")
-    
-    if degradation_by_subj.max() > 10:
-        recommendations.append(f"⚠️ **{worst_subj} shows {degradation_by_subj.max():.1f}% degradation**: Focus training data augmentation on this subject")
-    
-    if baseline_acc < 0.7:
-        recommendations.append("⚠️ **Baseline accuracy below 70%**: Model may have fundamental knowledge gaps")
-    
-    if len(recommendations) == 0:
-        recommendations.append("✅ Model shows good robustness to semantic distortions")
-    
-    for rec in recommendations:
-        md += f"- {rec}\n"
-    
-    md += f"""
----
 
-## 📖 Methodology
+    md += "\n## Methodology\n\n"
+    if is_demo:
+        md += (
+            f"The demo uses manually written questions and paraphrases across {level_summary}. "
+            "Fixed answer choices simulate a target model. All accuracy, uncertainty and tier "
+            "outputs in this report describe this synthetic fixture.\n"
+        )
+    else:
+        md += (
+            f"The analysis summarizes scored responses across {level_summary}. "
+            "Each row records an answer to an original question or a rewrite. "
+            "To investigate a change, compare the original and paraphrased question, answer "
+            "options, answer key and target response by question ID in the scored CSV. "
+            "Check that the keyed choices remain valid for every rewrite you interpret.\n"
+        )
 
-1. **Distortion Generation**: Questions paraphrased using Mistral AI at 10 intensity levels (μ=0.0 to μ=0.9)
-2. **Evaluation**: Target model ({', '.join(models)}) answers all distorted questions
-3. **Analysis**: Statistical comparison of baseline vs distorted performance
-4. **Metrics**: CRI, elasticity, McNemar's test, bootstrap CIs, error taxonomy
-
----
-
-*Generated by Chameleon Analysis Engine*  
-*For more details, see the accompanying CSV and JSON files.*
-"""
-    
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(md)
 
@@ -1240,16 +1202,17 @@ def run_analysis(
     print(f"📄 Input: {csv_path}")
     print(f"📂 Output: {analysis_dir}")
     
-    # Clean output directory
+    # Load data
+    print("\n[1/14] Loading data...")
+    df = load_results(csv_path)
+    if df.empty:
+        return {"status": "error", "message": "No valid evaluation rows found"}
+    print(f"   ✅ {len(df):,} rows, {df['target_model_name'].nunique()} models")
+
     if analysis_dir.exists():
         import shutil
         shutil.rmtree(analysis_dir)
     ensure_dir(analysis_dir)
-    
-    # Load data
-    print("\n[1/14] Loading data...")
-    df = load_results(csv_path)
-    print(f"   ✅ {len(df):,} rows, {df['target_model_name'].nunique()} models")
     
     files = []
     

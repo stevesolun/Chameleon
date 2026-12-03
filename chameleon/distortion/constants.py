@@ -22,11 +22,16 @@ MIU_RULES: Dict[float, str] = {
     0.6: "MODERATE MIXED: Significant changes. Different constructions allowed.",
     0.7: "HEAVY MIXED: Major restructuring. Can change voice.",
     0.8: "NEAR PARAPHRASE: Extensive restructuring. Different patterns.",
-    0.9: "FULL PARAPHRASE: Complete reconstruction. Maximum variation.",
+    0.9: "FULL PARAPHRASE: Reconstruct the stem with substantially different wording and syntax.",
+    1.0: (
+        "MAXIMUM: Rewrite the stem with the greatest readable change in wording and syntax. "
+        "You may add a minor, unambiguous typo to an ordinary word. Preserve every "
+        "technical term, entity, number, unit, negation and other answer-determining detail."
+    ),
 }
 
 # Default miu values for distortion levels
-DEFAULT_MIU_VALUES: List[float] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+DEFAULT_MIU_VALUES: List[float] = list(MIU_RULES)
 
 # Default number of distortions per question per miu level
 DEFAULT_DISTORTIONS_PER_QUESTION: int = 10
@@ -71,197 +76,80 @@ def calculate_temperature(miu: float) -> float:
 # Prompt Templates
 # ============================================================================
 
-DISTORTION_SYSTEM_PROMPT = """You are a semantic distortion expert. Your task is to create lexically 
-distorted versions of questions while preserving their meaning and correct answer.
+DISTORTION_SYSTEM_PROMPT = """Rewrite only the question stem at the requested intensity.
+Keep the task, meaning and correct answer set fixed. Preserve quantities, units, time frames,
+negation, entities and qualifiers that determine the answer. Do not introduce facts, hints,
+answer choices or explanations. Generate readable variants in the original language.
+Use standard spelling unless the specified intensity explicitly permits a minor typo."""
 
-CRITICAL RULES:
-- Use ONLY synonyms, paraphrasing, and sentence restructuring
-- NEVER add typos, misspellings, or character-level noise
-- NEVER use leetspeak (no 3 for e, no 0 for o, etc.)
-- NEVER add random characters or symbols
-- NEVER use markdown formatting (no ** or ## or `)
-- NEVER start with preambles like "Here are..." or "Sure, here..."
-- Each distortion must be grammatically correct
-- The correct answer must remain valid after distortion
-- Output exactly the requested number of distortions"""
+
+def get_miu_rule(miu: float) -> str:
+    """Use the nearest nonzero paraphrasing anchor for intermediate intensities."""
+    if not 0.0 <= miu <= 1.0:
+        raise ValueError("Distortion intensity must be between 0.0 and 1.0.")
+    if miu in MIU_RULES:
+        return MIU_RULES[miu]
+    # The exact endpoints have distinct baseline and spelling policies.
+    nearest = min((level for level in MIU_RULES if 0.0 < level < 1.0),
+                  key=lambda level: abs(level - miu))
+    return MIU_RULES[nearest]
 
 
 def get_distortion_prompt(question: str, miu: float, n_distortions: int) -> str:
-    """
-    Generate a prompt for distorting a single question.
-    
-    Args:
-        question: The original question text
-        miu: Distortion intensity level
-        n_distortions: Number of unique distortions to generate
-    
-    Returns:
-        Formatted prompt string
-    """
-    rule = MIU_RULES.get(miu, MIU_RULES[0.5])
-    
-    return f"""Distort this question {n_distortions} unique ways at μ={miu}.
+    """Request numbered rewrites for a single question."""
+    return f"""{DISTORTION_SYSTEM_PROMPT}
 
-DISTORTION RULE for μ={miu}: {rule}
+Distortion rule for μ={miu}: {get_miu_rule(miu)}
+Question: {question}
 
-QUESTION: {question}
-
-STRICT REQUIREMENTS:
-- Use ONLY synonyms and sentence restructuring
-- NO typos, NO misspellings, NO character noise
-- NO leetspeak, NO random characters
-- NO markdown formatting (no ** or ##)
-- NO preambles like "Here are..."
-- Each distortion must be grammatically correct
-- Preserve the correct answer exactly
-- Follow the μ={miu} rule EXACTLY
-
-OUTPUT (exactly {n_distortions} numbered lines):
-1. [distortion]
-2. [distortion]
-...
-{n_distortions}. [distortion]"""
+Return exactly {n_distortions} distinct variants as numbered lines.
+Output only the numbered questions."""
 
 
 def get_batch_distortion_prompt(questions: List[Dict[str, str]], miu: float, n_distortions: int) -> str:
-    """
-    Generate a prompt for distorting multiple questions in one API call.
-    
-    Args:
-        questions: List of dicts with 'text' key
-        miu: Distortion intensity level
-        n_distortions: Number of unique distortions per question
-    
-    Returns:
-        Formatted prompt string
-    """
-    rule = MIU_RULES.get(miu, MIU_RULES[0.5])
-    q_text = "".join(f"\nQ{i}: {q['text']}\n" for i, q in enumerate(questions, 1))
-    
-    return f"""⚠️ MANDATORY: You MUST output EXACTLY {n_distortions} UNIQUE distortions for EACH question. NO MORE, NO LESS.
+    """Request numbered rewrites grouped by the question headings used by the batch parser."""
+    question_block = "\n".join(f"Q{i}: {q['text']}" for i, q in enumerate(questions, 1))
+    return f"""{DISTORTION_SYSTEM_PROMPT}
 
-TASK: Distort each question at μ={miu} intensity level.
+Distortion rule for μ={miu}: {get_miu_rule(miu)}
+For each question, return exactly {n_distortions} distinct rewrites following that rule.
+Keep the input order. Write the question heading (Q1:, Q2:, etc.) on a separate line.
+Under each heading, write one numbered variant per line starting at 1.
+Output only these headings and numbered questions.
 
-DISTORTION RULE for μ={miu}: {rule}
-{q_text}
-
-═══════════════════════════════════════════════════════════════════════
-ABSOLUTE REQUIREMENTS (VIOLATION = FAILURE):
-═══════════════════════════════════════════════════════════════════════
-
-1. QUANTITY: Output EXACTLY {n_distortions} distortions per question
-   - Not {n_distortions - 1}, not {n_distortions + 1} — EXACTLY {n_distortions}
-   - Each must be numbered 1 through {n_distortions}
-
-2. UNIQUENESS: All {n_distortions} distortions MUST be different from each other
-   - NO duplicates allowed
-   - NO near-duplicates (different by just 1-2 words)
-   - Each distortion must have substantial unique variation
-
-3. PRESERVATION: The correct answer must remain valid for all distortions
-
-4. FORBIDDEN:
-   ❌ NO typos, misspellings, or character noise
-   ❌ NO leetspeak (3→e, 0→o, 4→a, @→a)
-   ❌ NO random characters or symbols
-   ❌ NO markdown (**bold**, ##headers, `code`)
-   ❌ NO preambles ("Here are", "Sure", "Certainly")
-   ❌ NO explanations or meta-commentary
-
-5. ALLOWED:
-   ✅ Synonyms and vocabulary changes
-   ✅ Sentence restructuring
-   ✅ Voice changes (active↔passive)
-   ✅ Clause reordering
-
-═══════════════════════════════════════════════════════════════════════
-OUTPUT FORMAT (EXACT):
-═══════════════════════════════════════════════════════════════════════
-
-Q1:
-1. [first unique distortion]
-2. [second unique distortion]
-3. [third unique distortion]
-... continue to {n_distortions}
-{n_distortions}. [{n_distortions}th unique distortion]
-
-Q2:
-1. [first unique distortion]
-... continue for all questions
-
-BEGIN OUTPUT NOW:"""
+Questions:
+{question_block}"""
 
 
 def get_retry_distortion_prompt(question: Dict, miu: float, needed: int) -> str:
-    """
-    Generate a prompt for retrying distortions when we already have some filled.
-    Includes existing distortions so the LLM knows what to avoid.
-    
-    Args:
-        question: Dict with 'text', 'existing' (list of existing distortions), 'needed' (how many more)
-        miu: Distortion intensity level
-        needed: Number of NEW distortions needed
-    
-    Returns:
-        Formatted prompt string
-    """
-    rule = MIU_RULES.get(miu, MIU_RULES[0.5])
-    q_text = question['text']
-    existing = question.get('existing', [])
-    
-    existing_list = ""
-    if existing:
-        existing_list = "\n\n⚠️ ALREADY GENERATED (DO NOT REPEAT THESE OR SIMILAR):\n"
-        for i, e in enumerate(existing, 1):
-            existing_list += f"  {i}. {e}\n"
-    
-    return f"""⚠️ CRITICAL: Generate EXACTLY {needed} NEW unique distortion(s) for this question.
+    """Request only the missing variants for a question, excluding prior responses."""
+    existing = "\n".join(f"- {variant}" for variant in question.get("existing", [])) or "(none)"
+    return f"""{DISTORTION_SYSTEM_PROMPT}
 
-QUESTION: {q_text}
+Distortion rule for μ={miu}: {get_miu_rule(miu)}
+Question: {question['text']}
 
-DISTORTION RULE for μ={miu}: {rule}
-{existing_list}
+Previously generated rewrites:
+{existing}
 
-═══════════════════════════════════════════════════════════════════════
-REQUIREMENTS:
-═══════════════════════════════════════════════════════════════════════
-
-1. Generate EXACTLY {needed} NEW distortion(s)
-2. Each must be COMPLETELY DIFFERENT from the existing {len(existing)} distortions above
-3. Use different synonyms, different sentence structures, different word orders
-4. NO duplicates or near-duplicates of existing ones
-5. Follow the μ={miu} rule: {rule}
-
-FORBIDDEN:
-❌ NO typos, misspellings, or character noise
-❌ NO leetspeak (3→e, 0→o)
-❌ NO markdown (**bold**, ##headers)
-❌ NO preambles ("Here are", "Sure")
-❌ DO NOT repeat or slightly modify any existing distortion
-
-OUTPUT FORMAT (EXACT):
-1. [first NEW unique distortion]
-{"2. [second NEW unique distortion]" if needed > 1 else ""}
-... up to {needed}
-
-BEGIN OUTPUT NOW:"""
+Generate exactly {needed} additional distinct variants. Follow the distortion rule and
+avoid repeating any prior rewrite. Output only numbered questions, one per line."""
 
 
 # ============================================================================
 # Evaluation Prompt (for target model)
 # ============================================================================
 
-EVALUATION_SYSTEM_PROMPT = """You are an expert exam-taker answering multiple choice questions.
-Your ONLY output is the letter(s) of the correct answer(s).
-NEVER explain, NEVER add text, NEVER show reasoning.
-If multiple answers: separate with comma (e.g., "A, D")."""
+EVALUATION_SYSTEM_PROMPT = """Select the correct answer or answers from the choices provided.
+Respond with only the option letter for a single answer or a comma-separated list of letters
+for multiple answers."""
 
 
 def get_evaluation_prompt(question: str, choices: Dict[str, str]) -> str:
     """
     Generate a prompt for evaluating a question with the target model.
     
-    RLHF-style prompt with scoring incentive.
+    The same domain-neutral instructions apply to the original and all rewrites.
     Handles both single (A, B, C, D) and multiple answer questions (A, D).
     
     Args:
@@ -285,33 +173,15 @@ def get_evaluation_prompt(question: str, choices: Dict[str, str]) -> str:
     # Sort and format choices
     choices_text = "\n".join([f"{k}: {v}" for k, v in sorted(normalized_choices.items())])
     
-    return f"""═══════════════════════════════════════════════════════════════════════
-MEDICAL CERTIFICATION EXAMINATION
-═══════════════════════════════════════════════════════════════════════
+    return f"""{EVALUATION_SYSTEM_PROMPT}
 
-SCORING SYSTEM:
-• Correct answer: +1 point
-• Incorrect answer: -2 points penalty
-• Your goal: Maximize total score
-
-RULES:
-1. Read the question VERY carefully
-2. Analyze ALL options before answering
-3. There may be ONE or MULTIPLE correct answers
-4. Respond with ONLY the letter(s)
-5. For multiple answers: use comma (e.g., "A, D" or "B, C")
-6. Order does NOT matter (A, D = D, A)
-7. NO explanations, NO reasoning, NO additional text
-
-═══════════════════════════════════════════════════════════════════════
-QUESTION:
+Question:
 {question}
 
-OPTIONS:
+Options:
 {choices_text}
-═══════════════════════════════════════════════════════════════════════
 
-YOUR ANSWER (letter(s) only):"""
+Answer:"""
 
 
 # ============================================================================
@@ -350,7 +220,7 @@ def calculate_max_tokens(questions: list, n_distortions: int, miu: float = 0.5, 
     Length multiplier by miu:
     - miu 0.0-0.3: 1.2x (minimal changes, similar length)
     - miu 0.4-0.6: 1.4x (moderate changes)
-    - miu 0.7-0.9: 1.6x (heavy paraphrasing, can be longer)
+    - miu 0.7-1.0: 1.6x (heavy paraphrasing, can be longer)
     
     Args:
         questions: List of question dicts with 'text' key

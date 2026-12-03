@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 from datetime import datetime
 
 from chameleon.distortion.constants import (
-    MIU_RULES,
+    get_miu_rule,
     DEFAULT_MIU_VALUES,
     DEFAULT_DISTORTIONS_PER_QUESTION,
     calculate_temperature,
@@ -180,16 +180,17 @@ class DistortionRunner:
         with open(config_path, 'r', encoding='utf-8') as f:
             cfg = yaml.safe_load(f)
         
-        load_dotenv(env_path)
-        
         distortion_cfg = cfg.get("distortion", {})
         engine_cfg = distortion_cfg.get("engine", {})
         
-        vendor = engine_cfg.get("vendor", "mistral")
-        api_key = os.getenv(f"{vendor.upper()}_API_KEY")
+        vendor = engine_cfg.get("provider", engine_cfg.get("vendor", "mistral"))
+        if vendor != "mistral":
+            raise ValueError("DistortionRunner uses Mistral. Use the direct project generator for other providers.")
+        load_dotenv(env_path)
+        api_key = os.getenv("MISTRAL_API_KEY")
         
         if not api_key:
-            raise ValueError(f"API key not found for {vendor}. Set {vendor.upper()}_API_KEY in .env")
+            raise ValueError("API key not found for Mistral. Set MISTRAL_API_KEY in .env")
         
         return cls(DistortionConfig(
             project_dir=project_dir,
@@ -207,14 +208,16 @@ class DistortionRunner:
         complete_path = data_dir / "distortions_complete.csv"
         preliminary_path = data_dir / "preliminary_distortions.csv"
         
-        # If complete exists, use it
-        if complete_path.exists():
-            return pd.read_csv(complete_path, encoding='utf-8')
-        
-        # Otherwise, initialize from preliminary
-        if preliminary_path.exists():
-            df = pd.read_csv(preliminary_path, encoding='utf-8')
-            df.to_csv(complete_path, index=False, encoding='utf-8')
+        saved_path = complete_path if complete_path.exists() else preliminary_path
+        if saved_path.exists():
+            df = pd.read_csv(
+                saved_path, encoding="utf-8", keep_default_na=False,
+                dtype={column: str for column in (
+                    "question_id", "distortion_id", "question_text", "distorted_question", "semantic_review",
+                )},
+            )
+            if saved_path == preliminary_path:
+                df.to_csv(complete_path, index=False, encoding="utf-8")
             return df
         
         # Neither exists - create from original data
@@ -252,35 +255,13 @@ class DistortionRunner:
         if not csv_files:
             raise FileNotFoundError(f"No CSV files found in {original_dir}")
         
-        all_data = []
-        for csv_file in csv_files:
-            df = pd.read_csv(csv_file, encoding='utf-8')
-            all_data.append(df)
-        
-        combined = pd.concat(all_data, ignore_index=True)
-        print(f"   Loaded {len(combined)} questions from {len(csv_files)} files")
-        
-        # Standardize column names from various formats
-        col_map = {
-            # Question text variations
-            'question': 'question_text',
-            'Question': 'question_text',
-            'Question_Text': 'question_text',
-            'text': 'question_text',
-            # Options variations
-            'answer_options': 'options_json',
-            'Options_JSON': 'options_json',
-            'options': 'options_json',
-            # Answer variations
-            'correct_answer': 'answer',
-            'Answer': 'answer',
-            'correct': 'answer',
-            # Subject variations
-            'Subject': 'subject',
-            'category': 'subject',
-        }
-        combined = combined.rename(columns={k: v for k, v in col_map.items() if k in combined.columns})
-        
+        from chameleon.core.datasets import load_original_files
+        combined = load_original_files(sorted(csv_files)).rename(columns={
+            "question": "question_text", "answer_options": "options_json",
+            "correct_answer": "answer",
+        })
+        print(f"   Loaded {len(combined)} validated questions from {len(csv_files)} files")
+
         # Create preliminary data structure with exact column order
         preliminary_data = []
         N = self.config.distortions_per_question
@@ -348,6 +329,41 @@ class DistortionRunner:
         with self._lock:
             csv_path = self.config.project_dir / "distorted_data" / "distortions_complete.csv"
             self._df.to_csv(csv_path, index=False, encoding='utf-8')
+
+    def _update_distorted_question(self, index, text: str) -> None:
+        """Invalidate approvals and judge results when a variant changes."""
+        if self._df.at[index, "miu"] == 0:
+            return
+        current = self._df.at[index, "distorted_question"]
+        if isinstance(current, str) and current == text:
+            return
+        self._df.at[index, "distorted_question"] = text
+        if "semantic_review" in self._df:
+            self._df.at[index, "semantic_review"] = "unreviewed"
+        if "llm_validated" in self._df:
+            self._df.at[index, "llm_validated"] = False
+
+    def _fill_missing_variants(self, question_id: str, miu: float, variants: List[str]) -> int:
+        """Fill empty slots with distinct variants, leaving prior progress intact."""
+        if miu == 0:
+            return 0
+        mask = (self._df["question_id"] == question_id) & (self._df["miu"] == miu)
+        text = self._df.loc[mask, "distorted_question"].fillna("").str.strip()
+        blank = text.eq("")
+        existing = set(text[~blank].str.casefold())
+        slots = iter(text[blank].index)
+        filled = 0
+        for variant in variants:
+            key = variant.strip().casefold()
+            if not key or key in existing:
+                continue
+            index = next(slots, None)
+            if index is None:
+                break
+            self._update_distorted_question(index, variant)
+            existing.add(key)
+            filled += 1
+        return filled
     
     def _cleanup(self):
         """Clean up temporary files after completion."""
@@ -380,7 +396,7 @@ class DistortionRunner:
             
             questions = []
             for q_id, group in miu_df.groupby('question_id'):
-                filled_mask = group['distorted_question'].notna() & (group['distorted_question'] != '')
+                filled_mask = group['distorted_question'].fillna("").str.strip().ne("")
                 filled_count = filled_mask.sum()
                 
                 # Need more distortions if we don't have exactly N
@@ -413,7 +429,7 @@ class DistortionRunner:
         for miu in [m for m in self._df['miu'].unique() if m > 0]:
             miu_df = self._df[self._df['miu'] == miu]
             for q_id, group in miu_df.groupby('question_id'):
-                filled = group['distorted_question'].notna() & (group['distorted_question'] != '')
+                filled = group['distorted_question'].fillna("").str.strip().ne("")
                 if filled.sum() < N:
                     incomplete += 1
         
@@ -490,7 +506,7 @@ class DistortionRunner:
                 for dup_idx in dup_indices:
                     if dup_idx < len(row_indices):
                         df_idx = row_indices[dup_idx]
-                        self._df.at[df_idx, 'distorted_question'] = ''
+                        self._update_distorted_question(df_idx, "")
                         cleared += 1
         
         return cleared
@@ -801,7 +817,7 @@ class DistortionRunner:
             else:
                 sample_ids = unvalidated_q_ids  # ALL unvalidated questions
             
-            rule = MIU_RULES.get(miu, MIU_RULES[0.5])
+            rule = get_miu_rule(miu)
             
             for q_id in sample_ids:
                 group = miu_df[miu_df['question_id'] == q_id]
@@ -1058,10 +1074,7 @@ Verdict:"""
                 for bad_idx in bad_indices:
                     if bad_idx < len(row_indices):
                         df_idx = row_indices[bad_idx]
-                        self._df.at[df_idx, 'distorted_question'] = ''
-                        # Reset validation flag so it gets re-validated after regeneration
-                        if 'llm_validated' in self._df.columns:
-                            self._df.at[df_idx, 'llm_validated'] = False
+                        self._update_distorted_question(df_idx, "")
                         cleared += 1
         
         return cleared
@@ -1091,35 +1104,8 @@ Verdict:"""
             time.sleep(3)  # Let user see the message
             return False
         
-        # FIRST: Check for existing completed batch jobs and apply their results
-        try:
-            existing_jobs = client.batch.jobs.list()
-            project_name = self.config.project_dir.name
-            
-            for job in existing_jobs.data:
-                if job.status == 'SUCCESS' and job.output_file:
-                    job_miu = job.metadata.get('miu')
-                    job_project = job.metadata.get('project', '')
-                    
-                    if job_miu and (job_project == project_name or project_name in str(job.input_files)):
-                        log(f"   📥 Found existing batch for μ={job_miu} ({job.succeeded_requests} requests)")
-                        self._apply_batch_results(client, {
-                            "miu": float(job_miu),
-                            "output_file": job.output_file
-                        })
-            
-            # Reload pending after applying existing results
-            miu_questions = self._get_pending_by_miu()
-            
-            if not miu_questions:
-                log("   ✅ All distortions applied from existing batch jobs!")
-                return True
-                
-            log(f"   Still pending: {sum(len(q) for q in miu_questions.values())} questions")
-            
-        except Exception as e:
-            log(f"   ⚠️ Could not check existing jobs: {e}")
-        
+        # The local CSV is the resume checkpoint. Apply only jobs submitted here.
+        self.batch_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         N = self.config.distortions_per_question
         
@@ -1244,8 +1230,6 @@ Verdict:"""
     def _apply_batch_results(self, client, job_info: Dict):
         """Apply results from a batch job to the dataframe."""
         miu = job_info["miu"]
-        N = self.config.distortions_per_question
-        
         try:
             result_stream = client.files.download(file_id=job_info["output_file"])
             result_path = self.batch_dir / f"results_miu{miu}.jsonl"
@@ -1260,56 +1244,25 @@ Verdict:"""
                         data = json.loads(line)
                         custom_id = data.get('custom_id', '')
                         
-                        # Parse custom_id: {question_id}__miu{miu}__needed{n}
-                        parts = custom_id.split('__')
-                        q_id = parts[0]
-                        needed = N  # Default to full N
-                        for part in parts:
-                            if part.startswith('needed'):
-                                try:
-                                    needed = int(part.replace('needed', ''))
-                                except:
-                                    pass
+                        q_id, level_tag, count_tag = custom_id.rsplit("__", 2)
+                        if level_tag != f"miu{miu}" or not count_tag.startswith("needed"):
+                            continue
                         
                         content = data.get('response', {}).get('body', {}).get('choices', [{}])[0].get('message', {}).get('content', '')
                         parsed = parse_llm_response(content, 1)
                         
                         variants = parsed.get(1, [])
                         
-                        # Get existing distortions for this question to avoid duplicates
                         q_rows = self._df[(self._df['question_id'] == q_id) & (self._df['miu'] == miu)]
-                        existing = q_rows[q_rows['distorted_question'].notna() & (q_rows['distorted_question'] != '')]['distorted_question'].tolist()
-                        
-                        # Validate variants - need at least 'needed' new unique ones
-                        orig_text = self._df[self._df['question_id'] == q_id]['question_text'].iloc[0]
-                        
-                        # Filter out variants that are too similar to existing ones
+                        if q_rows.empty:
+                            continue
+                        orig_text = q_rows['question_text'].iloc[0]
                         new_valid = []
-                        existing_lower = {e.lower() for e in existing}
                         for v in variants:
                             validation = validate_distortion(orig_text, v, miu)
                             if validation.is_valid:
-                                v_lower = validation.distorted.lower()
-                                # Skip if duplicate of existing
-                                if v_lower not in existing_lower:
-                                    new_valid.append(validation.distorted)
-                                    existing_lower.add(v_lower)
-                        
-                        # Fill empty slots with new valid variants
-                        if new_valid:
-                            idxs = self._df[(self._df['question_id'] == q_id) & (self._df['miu'] == miu)].index.tolist()
-                            
-                            # Find empty slots
-                            empty_idxs = []
-                            for idx in idxs:
-                                val = self._df.at[idx, 'distorted_question']
-                                if pd.isna(val) or val == '':
-                                    empty_idxs.append(idx)
-                            
-                            # Fill empty slots with new variants
-                            for i, idx in enumerate(empty_idxs):
-                                if i < len(new_valid):
-                                    self._df.at[idx, 'distorted_question'] = new_valid[i]
+                                new_valid.append(validation.distorted)
+                        self._fill_missing_variants(q_id, miu, new_valid)
                     except Exception as e:
                         continue
             
@@ -1413,22 +1366,10 @@ Verdict:"""
                 N = self.config.distortions_per_question
                 valid_variants = validate_exact_count(variants, q['text'], miu, N)
                 
-                if len(valid_variants) < N:
-                    invalid_count += (N - len(valid_variants))
-                
-                if not valid_variants:
-                    continue
-                
-                idxs = self._df[
-                    (self._df['question_id'] == q['id']) & 
-                    (self._df['miu'] == miu)
-                ].index.tolist()
-                
-                for j, idx in enumerate(idxs):
-                    if j < len(valid_variants):
-                        self._df.at[idx, 'distorted_question'] = valid_variants[j]
-                
-                success_count += 1
+                filled = self._fill_missing_variants(q['id'], miu, valid_variants)
+                invalid_count += max(0, q.get("needed", N) - filled)
+                if filled:
+                    success_count += 1
         
         return success_count, 0, invalid_count
     
@@ -1510,18 +1451,6 @@ Verdict:"""
         # Get pending questions by miu
         miu_questions = self._get_pending_by_miu()
         
-        if not miu_questions:
-            print("\n✓ All distortions complete!")
-            # Still run post-validation to check for duplicates
-            self._run_post_validation()
-            self._save_data()
-            self._cleanup()
-            elapsed = time.time() - start_time
-            complete_path = self.config.project_dir / "distorted_data" / "distortions_complete.csv"
-            print(f"\n✓ COMPLETE in {elapsed/60:.1f} minutes")
-            print(f"Output: {complete_path}")
-            return {"status": "complete", "elapsed": elapsed}
-        
         total_questions = sum(len(q) for q in miu_questions.values())
         print(f"\nPending: {total_questions} questions across {len(miu_questions)} miu levels")
         for miu, qs in sorted(miu_questions.items()):
@@ -1594,22 +1523,29 @@ Verdict:"""
             print(f"\n⏳ {incomplete} distortions still need filling. Starting next round...")
             time.sleep(2)
         
-        # Final check
+        # Post-validation can clear or regenerate slots that appeared complete.
+        self._run_post_validation()
         incomplete = self._count_incomplete()
         
-        # Run post-validation to check for duplicates
-        self._run_post_validation()
-        
-        # Final save and cleanup
         self._save_data()
-        self._cleanup()
+        if not incomplete:
+            self._cleanup()
         
         elapsed = time.time() - start_time
         complete_path = self.config.project_dir / "distorted_data" / "distortions_complete.csv"
-        print(f"\n✓ COMPLETE in {elapsed/60:.1f} minutes")
+        if incomplete:
+            print(f"\n⚠ INCOMPLETE after {elapsed/60:.1f} minutes ({incomplete} question/μ groups)")
+        else:
+            print(f"\n✓ COMPLETE in {elapsed/60:.1f} minutes")
         print(f"Output: {complete_path}")
         
-        return {"status": "complete", "elapsed_seconds": elapsed, "output_file": str(complete_path), "incomplete": incomplete}
+        return {
+            "status": "incomplete" if incomplete else "complete",
+            "elapsed": elapsed,
+            "elapsed_seconds": elapsed,
+            "output_file": str(complete_path),
+            "incomplete": incomplete,
+        }
 
 
 def run_distortions(project_name: str, projects_dir: str = "Projects") -> Dict[str, Any]:

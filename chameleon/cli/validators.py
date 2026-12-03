@@ -7,6 +7,7 @@ Provides:
 - Type-safe input collection
 """
 
+import math
 import re
 from typing import Optional, List, Tuple, Any, Callable
 from pathlib import Path
@@ -173,9 +174,9 @@ def validate_project_name(name: str) -> str:
         raise ValidationError("Project name cannot be empty")
     
     # Allow alphanumeric, underscores, hyphens
-    if not re.match(r'^[a-zA-Z][a-zA-Z0-9_-]*$', name):
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', name):
         raise ValidationError(
-            "Project name must start with a letter and contain only "
+            "Project name must start with a letter or number and contain only "
             "letters, numbers, underscores, and hyphens"
         )
     
@@ -185,72 +186,21 @@ def validate_project_name(name: str) -> str:
     return name
 
 
-def validate_miu_values(miu_input: str) -> List[float]:
-    """
-    Validate and parse miu values.
-    
-    Accepts:
-    - Comma-separated values: "0.1, 0.3, 0.5"
-    - Range with step: "0.0-0.9:0.1" (start-end:step)
-    - Mixed: "0.0, 0.5, 0.8-1.0:0.1"
-    
-    Returns:
-        Sorted list of unique miu values
-    """
-    miu_values = set()
-    
-    parts = [p.strip() for p in miu_input.split(',')]
-    
-    for part in parts:
-        if ':' in part and '-' in part:
-            # Range format: start-end:step
-            try:
-                range_part, step_str = part.split(':')
-                start_str, end_str = range_part.split('-')
-                
-                start = float(start_str)
-                end = float(end_str)
-                step = float(step_str)
-                
-                if step <= 0:
-                    raise ValidationError(f"Step must be positive: {step}")
-                if start > end:
-                    raise ValidationError(f"Start ({start}) must be <= end ({end})")
-                
-                current = start
-                while current <= end + 0.0001:  # Small epsilon for float comparison
-                    if 0.0 <= current <= 1.0:
-                        miu_values.add(round(current, 2))
-                    current += step
-                    
-            except ValueError:
-                raise ValidationError(f"Invalid range format: {part}. Use 'start-end:step'")
-        else:
-            # Single value
-            try:
-                value = float(part)
-                if not 0.0 <= value <= 1.0:
-                    raise ValidationError(f"Miu value must be between 0.0 and 1.0: {value}")
-                miu_values.add(round(value, 2))
-            except ValueError:
-                raise ValidationError(f"Invalid miu value: {part}")
-    
-    if not miu_values:
-        raise ValidationError("No valid miu values provided")
-    
-    return sorted(list(miu_values))
+def validate_miu_values(miu_input, *, seed=42) -> List[float]:
+    """Use the shared exact/list/random μ parser, including the baseline."""
+    from chameleon.core.design import parse_mu_levels
+    try:
+        return parse_mu_levels(miu_input, seed=seed)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValidationError(str(exc)) from exc
 
 
 def validate_model_name(model_name: str) -> str:
     """Validate model name (non-empty string)."""
+    model_name = model_name.strip()
     if not model_name:
         raise ValidationError("Model name cannot be empty")
-    
-    # Basic validation - model names are typically alphanumeric with dashes/dots
-    if len(model_name) > 100:
-        raise ValidationError("Model name must be 100 characters or less")
-    
-    return model_name.strip()
+    return model_name
 
 
 def validate_vendor(vendor: str) -> str:

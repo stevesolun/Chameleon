@@ -2,134 +2,174 @@ name: CI
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [main, develop]
   pull_request:
-    branches: [ main, develop ]
+    branches: [main, develop]
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.9", "3.10", "3.11"]
-
+        include:
+          - os: ubuntu-22.04
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+    env:
+      MPLBACKEND: Agg
+      OPENAI_API_KEY: ""
+      MISTRAL_API_KEY: ""
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v4
-      with:
-        python-version: ${{ matrix.python-version }}
-    
-    - name: Cache pip dependencies
-      uses: actions/cache@v3
-      with:
-        path: ~/.cache/pip
-        key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements*.txt') }}
-        restore-keys: |
-          ${{ runner.os }}-pip-
-    
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-        pip install -r requirements-dev.txt
-    
-    - name: Lint with flake8
-      run: |
-        # Stop the build if there are Python syntax errors or undefined names
-        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-        # Exit-zero treats all errors as warnings
-        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=88 --statistics
-    
-    - name: Format check with black
-      run: |
-        black --check --diff .
-    
-    - name: Import sorting check with isort
-      run: |
-        isort --check-only --diff .
-    
-    - name: Type checking with mypy
-      run: |
-        mypy modules/ --ignore-missing-imports
-    
-    - name: Test with pytest
-      run: |
-        pytest tests/ -v --cov=modules --cov-report=xml --cov-report=html
-      env:
-        # Use mock API key for tests
-        OPENAI_API_KEY: sk-test-key-for-github-actions
-    
-    - name: Upload coverage reports
-      uses: codecov/codecov-action@v3
-      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.9'
-      with:
-        file: ./coverage.xml
-        flags: unittests
-        name: codecov-umbrella
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install package and offline test dependencies
+        run: python -m pip install -e ".[dev,analysis,ui,media]"
+      - name: Install native provider adapters for offline SDK integration tests
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        run: python -m pip install -e ".[providers]"
+      - name: Check for syntax errors and undefined names
+        run: python -m ruff check start.py chameleon tests scripts --select E9,F63,F7,F82
+      - name: Check installed dependency compatibility
+        run: python -m pip check
+      - name: Validate documentation links and screenshots
+        run: python scripts/check_docs.py
+      - name: Run offline regression tests
+        run: python -m pytest tests --cov=chameleon --cov-report=xml
+      - name: Upload coverage
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.xml
 
-  security:
+  dependency-audit:
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Set up Python
-      uses: actions/setup-python@v4
-      with:
-        python-version: "3.9"
-    
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install bandit safety
-    
-    - name: Run security checks with bandit
-      run: |
-        bandit -r modules/ -f json -o bandit-report.json || true
-    
-    - name: Check for known vulnerabilities with safety
-      run: |
-        safety check --json --output safety-report.json || true
-    
-    - name: Upload security reports
-      uses: actions/upload-artifact@v3
-      with:
-        name: security-reports
-        path: |
-          bandit-report.json
-          safety-report.json
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve the installed application dependency set
+        shell: bash
+        run: |
+          mkdir -p .release-test/dependency-audit
+          python -m venv .audit-app
+          .audit-app/bin/python -m pip install '.[all,ui,providers]'
+          .audit-app/bin/python -m pip list --format=json > .release-test/dependency-audit/installed-versions.json
+          .audit-app/bin/python -m pip freeze --exclude chameleon-eval > .release-test/dependency-audit/requirements.txt
+          .audit-app/bin/python -m pip check > .release-test/dependency-audit/pip-check.txt
+      - name: Audit exact installed dependency versions without suppressions
+        shell: bash
+        run: |
+          python -m pip install pip-audit
+          python -m pip_audit --version > .release-test/dependency-audit/auditor-version.txt
+          python -m pip_audit --requirement .release-test/dependency-audit/requirements.txt --no-deps --disable-pip --format json --output .release-test/dependency-audit/advisories.json
+      - name: Upload version inventory and security advisories
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-audit
+          path: .release-test/dependency-audit
+          if-no-files-found: warn
+          retention-days: 30
 
-  integration:
+  installed-package:
     runs-on: ubuntu-latest
-    needs: test
-    if: github.event_name == 'pull_request'
-    
+    env:
+      MPLBACKEND: Agg
+      OPENAI_API_KEY: ""
+      MISTRAL_API_KEY: ""
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Set up Python
-      uses: actions/setup-python@v4
-      with:
-        python-version: "3.9"
-    
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-        pip install -r requirements-dev.txt
-    
-    - name: Run integration tests
-      run: |
-        pytest tests/integration/ -v --tb=short
-      env:
-        # Use test API key for integration tests
-        OPENAI_API_KEY: ${{ secrets.OPENAI_TEST_API_KEY }}
-    
-    - name: Test CLI commands
-      run: |
-        python chameleon.py --help
-        python gpt5_manager.py --help
-        python monitor_repair.py --help
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Build wheel
+        run: python -m pip wheel . --no-deps --wheel-dir dist
+      - name: Test installed wheel outside the repository
+        shell: bash
+        run: |
+          wheels=("$PWD"/dist/*.whl)
+          wheel="${wheels[0]}"
+          smoke_dir=$(mktemp -d)
+          python -m venv "$smoke_dir/venv"
+          source "$smoke_dir/venv/bin/activate"
+          python -m pip install "$wheel"
+          cd "$smoke_dir"
+          python -c "import chameleon; print(chameleon.__version__)"
+          python -c "import importlib.util; assert importlib.util.find_spec('openai') is None; assert importlib.util.find_spec('matplotlib') is None"
+          chameleon --help
+          python -m chameleon --help
+          chameleon doctor
+          python -m pip install "$wheel[analysis]"
+          chameleon demo --project wheel-demo --projects-dir "$smoke_dir/projects"
+          python -c "from pathlib import Path; p = Path('projects/wheel-demo/results/analysis/EXECUTIVE_REPORT.md'); assert p.is_file(); assert 'synthetic' in p.read_text().lower()"
+      - name: Upload installable wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: chameleon-wheel
+          path: dist/*.whl
+
+  docker-dashboard:
+    # This job verifies Linux amd64. Other architectures are not claimed tested.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+      - name: Build and start the dashboard through the user launcher
+        run: python3 start.py --mode docker --detach --no-browser --startup-timeout 120
+      - name: Check HTTP health and persistent offline CLI output
+        shell: bash
+        run: |
+          ready=0
+          for attempt in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:8501/_stcore/health; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = 1
+          docker compose exec -T chameleon chameleon --help
+          docker compose exec -T chameleon python -c "import importlib.util; assert importlib.util.find_spec('litellm') is not None; assert importlib.util.find_spec('streamlit') is not None"
+          docker compose exec -T --workdir /tmp chameleon \
+            chameleon demo --project docker-demo --projects-dir /app/Projects
+          test -f Projects/docker-demo/results/analysis/EXECUTIVE_REPORT.md
+      - name: Exercise installed media modules including full video
+        run: |
+          docker compose exec -T chameleon ffmpeg -version
+          docker compose exec -T chameleon ffprobe -version
+          docker compose cp tests/test_media_modules.py chameleon:/tmp/test_media_modules.py
+          docker compose cp tests/test_media_release.py chameleon:/tmp/test_media_release.py
+          docker compose exec -T chameleon python -m unittest discover -s /tmp -p 'test_media*.py' -v
+      - name: Verify real SDK media serialization including full video without network calls
+        run: |
+          docker compose exec -T chameleon python -c "import importlib.util, shutil; assert importlib.util.find_spec('openai') is not None; assert importlib.util.find_spec('litellm') is not None; assert shutil.which('ffmpeg'); assert shutil.which('ffprobe')"
+          docker compose cp tests/test_multimodal_http.py chameleon:/tmp/test_multimodal_http.py
+          docker compose exec -T chameleon python -m unittest discover -s /tmp -p 'test_multimodal_http.py' -v
+      - name: Collect dashboard logs
+        if: always()
+        run: docker compose logs chameleon
+      - name: Stop test container
+        if: always()
+        run: docker compose down

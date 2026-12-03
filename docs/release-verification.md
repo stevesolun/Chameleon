@@ -1,0 +1,192 @@
+# Release verification
+
+Chameleon has two complementary release gates. The ordinary CI workflow tests
+the package, shared kernel, CLI and dashboard on Linux, macOS and Windows. The
+real-model workflow downloads a pinned public model, starts a CPU inference
+server and exercises the actual CLI and Chromium dashboard over HTTP.
+
+## Reproduce the real model journey
+
+The Linux x64 release runner uses Qwen's official
+[Qwen2.5-0.5B-Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF),
+Q8_0 weights: **675,710,816 bytes**, with **0.49 billion parameters** according
+to the original model card. Both the model revision and the official llama.cpp
+binary are pinned and SHA256-verified by `scripts/release_model.py`. Model
+weights and runtime downloads are excluded from Git and the installable package.
+
+```sh
+python -m pip install -e '.[dev,analysis,ui,media]' playwright
+python -m playwright install --with-deps chromium
+python scripts/release_model.py download
+python scripts/release_model.py serve
+```
+
+Keep the server running in that terminal. In another terminal using the same
+Python environment, run:
+
+```sh
+python scripts/release_model.py journey
+CHAMELEON_BROWSER_TESTS=1 \
+CHAMELEON_BROWSER_ARTIFACTS=.release-test/browser \
+python -m pytest tests/browser -v -s
+```
+
+The first command exercises three original questions at μ = 0, 0.5 and 1,
+two variants per nonzero level, through the normal CLI: **15 target responses**.
+This small release fixture explicitly overrides the product defaults of ten
+nonzero μ levels and ten variants per level. It retains the actual
+model-generated drafts, checks checkpoint resume and review enforcement, and
+saves evaluation outputs and terminal reports. The raw drafts are preserved
+before review. Exact previously inspected equivalent rewrites are retained;
+missing or unsuitable drafts are explicitly replaced with authored paraphrases
+through the normal CSV review workflow in that same project. A per-row ledger
+records every retained draft and every correction. The final run requires
+approved wording and complete real inference, without claiming that the tiny
+model produced every final rewrite. Unknown new wording is never automatically
+given semantic approval.
+
+The script independently recomputes each trial's accuracy, the median at each
+μ, and the final uniformly weighted score from the saved responses. It also
+writes `answer-policy-comparison.json`: strict and choice-aware parsing of those
+identical raw responses, with no additional inference. Formatting failures stay
+visible even when a verbose but unambiguous choice receives correctness credit.
+See [the score calculation](scoring.md) for formulas and a worked example.
+
+The journey also interrupts another real evaluation after two responses have
+been durably saved, then resumes it through a separate CLI process. It verifies
+that each of the fifteen planned row identities was requested once, that the
+first two stored responses remain unchanged, and that the journal's token totals
+equal the provider-reported usage on those requests. This adds fifteen actual
+target requests to the release check. It tests interruption after response
+commit; an in-flight request can remain indeterminate across a crash.
+
+Local endpoint costs are verified as unknown when no price was supplied. A
+separate explicit-zero manual-rate estimate is labeled as an assumption rather
+than a provider bill. The test does not call a paid cloud provider.
+
+The first browser journey uploads questions and completes the four-step guided
+setup, including Back navigation, model connection selection, experiment settings
+and a pre-create cost estimate. It creates the project, changes saved settings,
+generates actual model drafts, edits and reviews wording, imports a changed
+review file, checks the connection, evaluates and downloads the report ZIP.
+It also exercises the live-price refresh control, explicit manual-rate estimates,
+run history and persisted event downloads.
+Separate target/generator configuration and persistence are covered by the
+Streamlit AppTest suite; the Chromium journey uses the same model for both.
+An image journey uploads a ZIP, transforms the image, checks paired previews,
+reviews the result and archives drafts when the experiment changes.
+A third browser journey places a local forwarding proxy in front of the real
+model. It deliberately returns HTTP 503 for the second evaluation request, checks
+that the incomplete score is withheld, loads the saved run connection and resumes.
+The first completed response stays unchanged; only the unresolved request is retried.
+
+The fourth browser journey is a restart test for unfinished setup and key storage.
+It uploads a CSV and PNG, saves μ, N and the current setup step, and stores a
+fixture key in the encrypted vault. It terminates and restarts the Streamlit
+process, then checks restored uploads/settings and a locked vault. It tests an
+incorrect passphrase, a successful unlock and exact endpoint isolation. Finally,
+it creates the project, restarts the process again and checks that the completed
+setup draft stays cleared. Its assertions and `restart-result.json` are part of
+the release gate; the linked CI outcome determines whether they passed.
+
+## Coverage and evidence
+
+| Layer | Release check |
+| --- | --- |
+| CLI | Every command's help, entrypoint, settings, validation, generation, resume, review/import/export, connection, evaluation, terminal/JSON reports, cancellation and project deletion |
+| Review integrity | Baseline, choices and answer keys stay fixed; edited content loses approval; rejected/unreviewed variants are blocked by default |
+| Experiment design | Mandatory baseline; default 10 nonzero μ levels × N=10; explicit/range/seeded-random grids; more than 1,000 levels and N above 100; persistent trial slots reused across models |
+| Scoring | Independent trial-median arithmetic, per-μ means/medians/counts/contributions, selected aggregation and weights, cluster-bootstrap confidence intervals, format compliance, coverage, fingerprints and retained earlier reports |
+| Dashboard | Four-step guided setup and advanced controls; actual Chromium uploads, clicks, costs, history, downloads and local-model HTTP requests; forced HTTP 503 and resume |
+| Media | Every implemented transform and each question/media/joint axis using actual image, PCM WAV, FFmpeg video and numeric CSV assets |
+| Provider adapters | SDK serialization, routing, credential isolation, unsupported transport rejection; real local OpenAI-compatible inference |
+| Execution history | Real interruption after two committed responses, process restart, row-level resume without repeating saved successes, event history and usage reconciliation |
+| Draft and key storage | Two actual Streamlit restarts; uploaded CSV/PNG and setup restored; vault relocked, passphrase/scope checks and completed-draft cleanup |
+| Costs | Unknown local prices stay unknown; explicit manual rates remain estimates; provider token telemetry is distinct from monetary charges |
+| Installation | Wheel in a clean environment outside the checkout; Docker build, launcher health check, persistence and installed media tests |
+| Platforms | Linux Python 3.9/3.11/3.12, macOS Python 3.12 and Windows Python 3.12 regression jobs; Linux x64 Docker and browser/model jobs |
+
+The exact browser action inventory is in
+[`tests/browser/README.md`](../tests/browser/README.md). Run the ordinary suite
+with `python -m pytest tests`. Real-browser tests are opt-in and do not download
+or launch a model during ordinary test collection. Video tests require FFmpeg;
+the Docker release job includes it and runs these tests without that omission.
+
+GitHub Actions retains the `real-model-release-evidence` artifact for 30 days:
+model identity and hashes, original/generated/reviewed CSVs, command transcript,
+raw target responses, score JSON, answer-policy comparison, durable resume journal,
+reported token usage, cost estimates, Markdown reports, `restart-result.json`, browser screenshots and
+Playwright traces. Keep or download these artifacts when publishing a release.
+
+For repository documentation, `scripts/export_release_evidence.py` emits only an
+allowlist of the public fixture's report, score JSON and named screenshots. Each
+base64 chunk includes a byte count and SHA-256 digest. It does not export general
+logs, user project paths or credentials. The [checked example](example-report.md)
+is a durable snapshot of real inference evidence.
+
+The [verification record](example-evidence.json) identifies the exact passing
+workflow, commit and SHA256 values for the repository report and screenshots.
+The [guided setup](images/setup-wizard.png) and [saved settings](images/dashboard-settings.png)
+captures come from that real Chromium journey; the README shows its results and
+the separate CLI fixture's captured terminal report.
+
+## Optional hosted-provider smoke checks
+
+Hosted requests are disabled by default. Each selected route sends one small
+public fixture, with a 64-output-token limit, a 30-second timeout and no automatic
+retries. Supply an exact model ID that supports the requested input; no model is
+guessed or silently substituted by Chameleon.
+
+| Provider | Credential environment variable | Exact text-model environment variable |
+| --- | --- | --- |
+| OpenAI | `OPENAI_API_KEY` | `CHAMELEON_LIVE_OPENAI_MODEL` |
+| Anthropic / Claude | `ANTHROPIC_API_KEY` | `CHAMELEON_LIVE_ANTHROPIC_MODEL` |
+| Gemini | `GEMINI_API_KEY` | `CHAMELEON_LIVE_GEMINI_MODEL` |
+| xAI / Grok | `XAI_API_KEY` | `CHAMELEON_LIVE_XAI_MODEL` |
+| OpenRouter | `OPENROUTER_API_KEY` | `CHAMELEON_LIVE_OPENROUTER_MODEL` |
+| Mistral | `MISTRAL_API_KEY` | `CHAMELEON_LIVE_MISTRAL_MODEL` |
+
+With the chosen credentials and model IDs already in the environment, run:
+
+```bash
+CHAMELEON_LIVE_PROVIDER_TESTS=1 python -m unittest tests.live.test_provider_smoke -v
+```
+
+For another modality, set `CHAMELEON_LIVE_<PROVIDER>_<MODALITY>_MODEL`, where the
+modality is `IMAGE`, `AUDIO`, `VIDEO`, `TIME_SERIES` or `SENSOR`. Mistral currently
+supports text and numeric CSV through this adapter; its image, audio and video
+routes explicitly skip. A real video fixture requires FFmpeg.
+
+In GitHub Actions, store keys as repository secrets and exact model IDs as
+repository variables with the names above. Enable the workflow's
+`live_providers` input, or set repository variable
+`CHAMELEON_LIVE_PROVIDER_TESTS=1` for trusted repository runs. Fork pull requests
+cannot enable paid calls. Optional repository variable
+`CHAMELEON_LIVE_MEDIA_MODELS_JSON` maps provider → modality → exact model ID, for
+example `{"gemini":{"image":"YOUR_EXACT_MODEL_ID"}}`.
+
+The `live-provider-smoke-evidence` artifact contains
+`provider-matrix.json`: 36 provider/modality entries with passed, failed or
+explicit skipped status. Missing credentials, missing model IDs, unsupported
+transports and disabled opt-in are not successful validation. No raw SDK
+diagnostics or credentials are exported.
+
+The release workflow separately refreshes the public OpenRouter and LiteLLM
+pricing catalogs, verifies exact lookups for six provider routes and retains
+`pricing-probe.json`. This makes no model requests and does not establish model
+availability or invoice accuracy. CI also retains the resolved Docker dependency
+versions, `pip check` result and unsuppressed `pip-audit` advisories.
+
+## What a passing gate means
+
+These checks establish the observed software journeys and data integrity. A high
+model score is not required: incorrect answers and invalid formats are legitimate
+benchmark results. A tiny model may need its generated drafts corrected during
+review. Semantic review is still required for each new dataset and transformation.
+
+Live local text inference does not certify every hosted vendor or a particular
+audio, image or video model. Media lifecycle tests use explicitly identified
+Python targets that compute answers from real assets; they do not impersonate
+multimodal LLMs. The browser gate covers Chromium on Linux, not Safari, mobile
+devices or every possible setting combination. Scores on three example questions
+are an integration test, not a publishable comparison of model capability.

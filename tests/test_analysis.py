@@ -1,9 +1,16 @@
-"""Tests for analysis module functionality."""
+"""Offline checks for metrics and correctly paired benchmark observations."""
 
-import pytest
-import pandas as pd
 import numpy as np
+import pandas as pd
+import pytest
 
+from chameleon.analysis.analysis import (
+    compute_accuracy_by_miu,
+    compute_cri,
+    compute_elasticity,
+    compute_question_tiers,
+    mcnemar_distortion,
+)
 from chameleon.analysis.metrics import (
     calculate_accuracy,
     calculate_accuracy_by_group,
@@ -11,222 +18,128 @@ from chameleon.analysis.metrics import (
     clean_model_answer,
 )
 from chameleon.analysis.mcnemar import (
-    mcnemar_test,
     McNemarResult,
+    analyze_distortion_significance,
+    analyze_subject_significance,
     calculate_confidence_interval,
+    mcnemar_test,
 )
 
 
+@pytest.fixture
+def paired_results():
+    """The same IDs across levels are essential for paired significance tests."""
+    return pd.DataFrame([
+        {
+            "question_id": f"q{question}",
+            "subject": "math" if question < 8 else "history",
+            "miu": miu,
+            "target_model_name": "synthetic-test",
+            "model_answer": "A" if correct else "B",
+            "correct_answer": "A",
+            "is_correct": correct,
+        }
+        for miu in [0.0, 0.4, 0.9]
+        for question in range(16)
+        for correct in [question < (16 if miu == 0.0 else 12 if miu == 0.4 else 8)]
+    ])
+
+
 class TestMetrics:
-    """Tests for metrics calculations."""
-    
-    @pytest.fixture
-    def sample_df(self):
-        """Create sample DataFrame for testing."""
-        return pd.DataFrame({
-            "question_id": range(10),
-            "model_answer": ["A", "B", "A", "C", "D", "A", "B", "C", "D", "A"],
-            "correct_answer": ["A", "B", "A", "C", "A", "A", "B", "C", "D", "B"],
-            "is_correct": [True, True, True, True, False, True, True, True, True, False],
-            "miu": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.5, 0.5],
-            "subject": ["math", "math", "physics", "physics", "math", 
-                       "math", "math", "physics", "physics", "math"],
+    def test_accuracy_from_correctness_or_comparison(self, paired_results):
+        assert calculate_accuracy(paired_results) == 0.75
+        assert calculate_accuracy(paired_results.drop(columns="is_correct"), is_correct_col=None) == 0.75
+
+    def test_unanswered_records_excluded_from_precomputed_accuracy(self):
+        data = pd.DataFrame({"is_correct": [True, False, None]})
+        assert calculate_accuracy(data) == 0.5
+        assert calculate_accuracy(data.iloc[0:0]) == 0.0
+
+    def test_group_accuracy_and_counts(self, paired_results):
+        result = calculate_accuracy_by_group(paired_results, "miu")
+        assert result["accuracy"].tolist() == [1.0, 0.75, 0.5]
+        assert result["total_count"].tolist() == [16, 16, 16]
+
+    def test_degradation_is_relative_to_baseline(self, paired_results):
+        result = calculate_degradation(paired_results, {"miu": 0.0}, "miu")
+        assert result["degradation"].tolist() == [0.0, 0.25, 0.5]
+        assert result["degradation_percent"].tolist() == [0.0, 25.0, 50.0]
+
+    @pytest.mark.parametrize("answer, expected", [
+        ("A", "A"), ("  c  ", "C"), ("The answer is A", "A"),
+        ("I think B is correct", "B"), ("Option C", "C"), ("answer: b", "B"),
+        ("", ""), (None, ""), (np.nan, ""),
+        ("A or B", "A OR B"), ("because", "BECAUSE"),
+    ])
+    def test_clean_model_answer(self, answer, expected):
+        assert clean_model_answer(answer) == expected
+
+    def test_cri_matches_documented_weighting(self, paired_results):
+        result = compute_cri(paired_results, ["target_model_name"])
+        weights = np.exp(2.0 * np.array([0.0, 0.4, 0.9]))
+        expected = np.dot([1.0, 0.75, 0.5], weights / weights.sum())
+        assert result.iloc[0]["CRI"] == pytest.approx(expected)
+
+    def test_elasticity_has_accuracy_per_unit_miu_units(self):
+        curve = pd.DataFrame({
+            "target_model_name": ["test"] * 3,
+            "miu": [0.0, 0.4, 0.9],
+            "accuracy": [0.9, 0.7, 0.45],
         })
-    
-    def test_calculate_accuracy_from_is_correct(self, sample_df):
-        """Test accuracy calculation using is_correct column."""
-        accuracy = calculate_accuracy(sample_df)
-        
-        assert accuracy == 0.8  # 8/10 correct
-    
-    def test_calculate_accuracy_from_comparison(self, sample_df):
-        """Test accuracy calculation comparing answer columns."""
-        # Remove is_correct to force comparison
-        df = sample_df.drop(columns=["is_correct"])
-        accuracy = calculate_accuracy(df, is_correct_col=None)
-        
-        assert accuracy == 0.8
-    
-    def test_accuracy_by_group(self, sample_df):
-        """Test group-wise accuracy calculation."""
-        result = calculate_accuracy_by_group(sample_df, "miu")
-        
-        assert len(result) == 2  # Two miu levels
-        
-        baseline_acc = result[result["miu"] == 0.0]["accuracy"].values[0]
-        distorted_acc = result[result["miu"] == 0.5]["accuracy"].values[0]
-        
-        assert baseline_acc == 0.8  # 4/5 correct at miu=0.0
-        assert distorted_acc == 0.8  # 4/5 correct at miu=0.5
-    
-    def test_calculate_degradation(self, sample_df):
-        """Test degradation calculation."""
-        result = calculate_degradation(
-            sample_df,
-            baseline_filter={"miu": 0.0},
-            comparison_col="miu"
-        )
-        
-        assert len(result) == 2
-        
-        # Baseline should have 0 degradation
-        baseline_row = result[result["miu"] == 0.0].iloc[0]
-        assert baseline_row["degradation"] == 0.0
-    
-    def test_clean_model_answer_simple(self):
-        """Test cleaning simple answers."""
-        assert clean_model_answer("A") == "A"
-        assert clean_model_answer("B") == "B"
-        assert clean_model_answer("  C  ") == "C"
-    
-    def test_clean_model_answer_extraction(self):
-        """Test extracting answers from longer responses."""
-        assert clean_model_answer("The answer is A") == "A"
-        assert clean_model_answer("I think B is correct") == "B"
-        assert clean_model_answer("Option C") == "C"
-    
-    def test_clean_model_answer_lowercase(self):
-        """Test handling lowercase answers."""
-        assert clean_model_answer("a") == "A"
-        assert clean_model_answer("answer: b") == "B"
-    
-    def test_clean_model_answer_empty(self):
-        """Test handling empty/nan values."""
-        assert clean_model_answer("") == ""
-        assert clean_model_answer(np.nan) == np.nan
+        assert compute_elasticity(curve).iloc[0]["elasticity_slope"] == pytest.approx(-0.5)
+
+    def test_active_analysis_uses_paired_ids(self, paired_results):
+        curve = compute_accuracy_by_miu(paired_results)
+        assert curve["accuracy"].tolist() == [1.0, 0.75, 0.5]
+        result = mcnemar_distortion(paired_results)
+        assert result["n_pairs"].tolist() == [16, 16]
+        assert set(result["miu_level"]) == {0.4, 0.9}
+        tiers = compute_question_tiers(paired_results)
+        assert tiers["total_classified"] == 16
+        assert tiers["tier_counts"]["easy"] == 8
+        assert tiers["tier_counts"]["chameleon_breakers"] == 8
 
 
 class TestMcNemar:
-    """Tests for McNemar's test implementation."""
-    
-    def test_mcnemar_significant_difference(self):
-        """Test McNemar's test with significant difference."""
-        # Group 1 better than Group 2
-        group1 = np.array([True, True, True, True, True, False, True, True, True, True] * 10)
-        group2 = np.array([True, True, True, False, False, False, True, True, False, True] * 10)
-        
-        result = mcnemar_test(group1, group2)
-        
+    def test_significant_paired_difference(self):
+        baseline = np.array([True] * 40)
+        distorted = np.array([True] * 10 + [False] * 30)
+        result = mcnemar_test(baseline, distorted)
         assert isinstance(result, McNemarResult)
-        assert result.group1_accuracy > result.group2_accuracy
-        assert result.accuracy_difference > 0
-    
-    def test_mcnemar_no_difference(self):
-        """Test McNemar's test with no difference."""
-        # Same results for both groups
-        group1 = np.array([True, True, False, False, True, True, False, True, True, True])
-        group2 = group1.copy()
-        
-        result = mcnemar_test(group1, group2)
-        
+        assert result.accuracy_difference == 0.75
+        assert result.discordant_pairs == 30
+        assert result.p_value < 0.001
+        np.testing.assert_array_equal(result.contingency_table, [[10, 30], [0, 0]])
+        assert "p_value" in result.to_dict()
+
+    def test_identical_answers_have_no_discordance(self):
+        group = np.array([True, True, False, False])
+        result = mcnemar_test(group, group)
         assert result.accuracy_difference == 0
         assert result.discordant_pairs == 0
-    
-    def test_mcnemar_result_dict(self):
-        """Test McNemarResult to_dict method."""
-        group1 = np.array([True, True, False, True, True])
-        group2 = np.array([True, False, False, True, False])
-        
-        result = mcnemar_test(group1, group2)
-        result_dict = result.to_dict()
-        
-        assert "statistic" in result_dict
-        assert "p_value" in result_dict
-        assert "significance" in result_dict
-    
-    def test_confidence_interval(self):
-        """Test Wilson score confidence interval."""
-        # 80% accuracy with 100 samples
+
+    def test_wilson_confidence_interval(self):
         lower, upper = calculate_confidence_interval(0.8, 100)
-        
-        assert lower < 0.8
-        assert upper > 0.8
-        assert 0 <= lower <= 1
-        assert 0 <= upper <= 1
-    
-    def test_confidence_interval_edge_cases(self):
-        """Test confidence interval edge cases."""
-        # 0 samples
-        lower, upper = calculate_confidence_interval(0.5, 0)
-        assert lower == 0
-        assert upper == 0
-        
-        # 100% accuracy
-        lower, upper = calculate_confidence_interval(1.0, 100)
-        assert upper == 1.0
-        
-        # 0% accuracy
-        lower, upper = calculate_confidence_interval(0.0, 100)
-        assert lower == 0.0
+        assert lower == pytest.approx(0.7111708)
+        assert upper == pytest.approx(0.8666331)
 
+    def test_confidence_interval_edges(self):
+        assert calculate_confidence_interval(0.5, 0) == (0.0, 0.0)
+        assert calculate_confidence_interval(1.0, 100)[1] == pytest.approx(1.0)
+        assert calculate_confidence_interval(0.0, 100)[0] == pytest.approx(0.0)
 
-class TestAnalysisIntegration:
-    """Integration tests for analysis pipeline."""
-    
-    @pytest.fixture
-    def full_dataset(self):
-        """Create a more realistic dataset for integration tests."""
-        np.random.seed(42)
-        
-        subjects = ["math", "physics", "biology", "history"]
-        mius = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
-        
-        data = []
-        for subject in subjects:
-            base_accuracy = np.random.uniform(0.85, 0.95)
-            
-            for miu in mius:
-                # Simulate degradation with miu
-                degradation = miu * np.random.uniform(0.1, 0.3)
-                accuracy = base_accuracy - degradation
-                
-                for i in range(50):
-                    is_correct = np.random.random() < accuracy
-                    data.append({
-                        "question_id": f"q_{subject}_{miu}_{i}",
-                        "subject": subject,
-                        "miu": miu,
-                        "is_correct": is_correct,
-                        "model_answer": "A" if is_correct else "B",
-                        "correct_answer": "A",
-                    })
-        
-        return pd.DataFrame(data)
-    
-    def test_full_analysis_pipeline(self, full_dataset):
-        """Test running full analysis pipeline."""
-        from chameleon.analysis.mcnemar import (
-            analyze_distortion_significance,
-            analyze_subject_significance,
-        )
-        
-        # Distortion analysis
-        distortion_results = analyze_distortion_significance(
-            full_dataset,
-            baseline_col="miu",
-            baseline_value=0.0,
-            is_correct_col="is_correct"
-        )
-        
-        assert len(distortion_results) == 9  # 9 non-baseline levels
-        assert "p_value" in distortion_results.columns
-        assert "significance" in distortion_results.columns
-        
-        # Subject analysis
-        subject_results = analyze_subject_significance(
-            full_dataset,
-            subject_col="subject",
-            baseline_col="miu",
-            baseline_value=0.0,
-            comparison_value=0.9,
-            is_correct_col="is_correct"
-        )
-        
-        assert len(subject_results) == 4  # 4 subjects
-        assert "degradation_percent" in subject_results.columns
+    def test_significance_helpers_match_questions_across_levels(self, paired_results):
+        by_level = analyze_distortion_significance(paired_results)
+        assert by_level["sample_size"].tolist() == [16, 16]
+        assert by_level["accuracy_difference"].tolist() == [0.25, 0.5]
+        by_subject = analyze_subject_significance(paired_results)
+        assert set(by_subject["subject"]) == {"math", "history"}
+        assert by_subject["sample_size"].tolist() == [8, 8]
+        assert by_subject["degradation_percent"].tolist() == [100.0, 0.0]
 
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
+    def test_unmatched_questions_are_not_paired(self, paired_results):
+        unpaired = paired_results.copy()
+        mask = unpaired["miu"] != 0.0
+        unpaired.loc[mask, "question_id"] += "_different"
+        assert analyze_distortion_significance(unpaired).empty
+        assert mcnemar_distortion(unpaired).empty

@@ -1,0 +1,245 @@
+"""Validate single-question and full-project review without a browser or provider."""
+
+import tempfile
+import unittest
+import io
+import zipfile
+from pathlib import Path
+
+import pandas as pd
+
+from chameleon.ui import create_benchmark_project, validate_reviewed_variants
+
+
+class TestUIInputs(unittest.TestCase):
+    def upload(self, name, value):
+        stream = io.BytesIO(value)
+        stream.name = name
+        return stream
+
+    def test_wizard_generator_save_failure_rolls_back_only_new_project(self):
+        from unittest.mock import patch
+        frame = pd.DataFrame([{"question_id": "q1", "question": "What is 2 plus 2?",
+            "answer_options": '{"A":"3","B":"4"}', "correct_answer": "B"}])
+        generator = {"provider": "anthropic", "model": "rewriter"}
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("chameleon.kernel.BenchmarkKernel.configure", side_effect=OSError("fixture settings failure")):
+                with self.assertRaisesRegex(OSError, "fixture settings failure"):
+                    create_benchmark_project(frame, "new", "target", directory, [0, 1], 1, generator=generator)
+            self.assertFalse((Path(directory) / "new").exists())
+            created = create_benchmark_project(frame, "new", "target", directory, [0, 1], 1, generator=generator)
+            self.assertTrue(created.project_dir.is_dir())
+            with self.assertRaises((ValueError, FileExistsError)):
+                create_benchmark_project(frame, "new", "target", directory, [0, 1], 1, generator=generator)
+            self.assertTrue(created.project_dir.is_dir())
+
+    def test_mu_editor_uses_shared_parser_and_adds_baseline(self):
+        from chameleon.ui import parse_mu_grid
+        self.assertEqual(parse_mu_grid("0-1:0.25"), [0, .25, .5, .75, 1])
+        self.assertEqual(parse_mu_grid("0.25,1"), [0, .25, 1])
+
+    def test_stage_uploaded_assets_resolves_only_uploaded_references(self):
+        from chameleon.ui import stage_uploaded_assets
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("images/cats.png", b"image-content")
+        frame = pd.DataFrame({"asset_path": ["images/cats.png"]})
+        with tempfile.TemporaryDirectory() as directory:
+            result = stage_uploaded_assets(frame, [self.upload("media.zip", archive.getvalue())], directory)
+            self.assertEqual(Path(result.asset_path.iloc[0]).read_bytes(), b"image-content")
+            self.assertEqual(frame.asset_path.iloc[0], "images/cats.png")
+            with self.assertRaisesRegex(ValueError, "Upload the referenced"):
+                stage_uploaded_assets(pd.DataFrame({"asset_path": ["/etc/passwd"]}), [], directory)
+
+    def test_archive_cannot_escape_or_expand_past_limit(self):
+        from chameleon.ui import stage_uploaded_assets
+        for name, payload, limit in [("../escape", b"x", 50), ("huge", b"x" * 100, 10)]:
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr(name, payload)
+            with tempfile.TemporaryDirectory() as directory:
+                with self.assertRaises(ValueError):
+                    stage_uploaded_assets(pd.DataFrame({"asset_path": [name]}), [self.upload("media.zip", archive.getvalue())], directory, max_bytes=limit)
+
+    def test_archive_symlinks_and_duplicate_names_are_rejected(self):
+        from chameleon.ui import stage_uploaded_assets
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            entry = zipfile.ZipInfo("link")
+            entry.create_system = 3
+            entry.external_attr = 0o120777 << 16
+            bundle.writestr(entry, "/etc/passwd")
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "symbolic links"):
+                stage_uploaded_assets(pd.DataFrame({"asset_path": ["link"]}), [self.upload("media.zip", archive.getvalue())], directory)
+            with self.assertRaisesRegex(ValueError, "Duplicate uploaded"):
+                stage_uploaded_assets(pd.DataFrame({"asset_path": ["a.png"]}), [self.upload("a.png", b"x"), self.upload("a.png", b"y")], directory)
+
+    def test_preview_cannot_read_outside_the_project(self):
+        from types import SimpleNamespace
+        from chameleon.ui import resolve_project_asset
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "project"
+            root.mkdir()
+            outside = Path(directory) / "outside"
+            outside.write_text("private")
+            with self.assertRaisesRegex(ValueError, "inside the selected project"):
+                resolve_project_asset(SimpleNamespace(project_dir=root), outside)
+
+    def test_transform_parameters_must_be_an_object(self):
+        from chameleon.ui import parse_transform_parameters
+        self.assertEqual(parse_transform_parameters('{"max_radius": 2}'), {"max_radius": 2})
+        for value in ["[]", "null", "not-json"]:
+            with self.assertRaises(ValueError):
+                parse_transform_parameters(value)
+
+    def test_unknown_cost_is_distinct_from_explicit_zero(self):
+        from chameleon.ui import display_money
+        for value in (None, float("nan"), float("inf"), -1):
+            self.assertEqual(display_money(value), "Unavailable")
+        self.assertEqual(display_money(0), "USD 0.000000")
+        self.assertEqual(display_money(.125), "USD 0.125000")
+
+    def test_events_show_tail_and_keep_unreadable_evidence_line(self):
+        import json
+        from chameleon.ui import read_run_events
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            payload = "\n".join(json.dumps({"event": "row_completed", "row_id": i}) for i in range(5)) + "\nunfinished"
+            path.write_text(payload, encoding="utf-8")
+            events = read_run_events(directory, limit=3)
+            self.assertEqual([event.get("row_id") for event in events[:2]], [3, 4])
+            self.assertEqual(events[-1]["event"], "unreadable_log_line")
+            self.assertEqual(path.read_text(encoding="utf-8"), payload)
+
+    def test_report_archive_contains_runtime_evidence_and_excludes_symlinks(self):
+        from chameleon.ui import report_archive
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = {"run.json", "inputs.csv", "events.jsonl", "estimate.json", "generation_run.json", "generation_events.jsonl"}
+            for name in names:
+                (root / name).write_text("public evidence", encoding="utf-8")
+            (root / ".env").write_text("SECRET=private", encoding="utf-8")
+            try:
+                (root / "REPORT.md").symlink_to(root / ".env")
+            except OSError:
+                pass
+            with zipfile.ZipFile(io.BytesIO(report_archive(root))) as archive:
+                self.assertEqual(set(archive.namelist()), names)
+                self.assertNotIn(b"private", b"".join(archive.read(name) for name in archive.namelist()))
+
+
+class TestUIReviewHelpers(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        questions = [
+            ("001", "Arithmetic", "What is 2 plus 2?", "Which value equals the sum of 2 and 2?"),
+            ("002", "Geography", "Which city is Canada's capital?", "Name the capital city of Canada."),
+        ]
+        options = ['{"A":"3","B":"4"}', '{"A":"Ottawa","B":"Toronto"}']
+        answers = ["B", "A"]
+        originals = []
+        variants = []
+        for (question_id, subject, original, rewrite), choices, answer in zip(
+            questions, options, answers
+        ):
+            originals.append({
+                "question_id": question_id,
+                "subject": subject,
+                "question": original,
+                "answer_options": choices,
+                "correct_answer": answer,
+            })
+            for level, wording in [(0.0, original), (1.0, rewrite)]:
+                variants.append({
+                    "question_id": question_id,
+                    "question_text": original,
+                    "subject": "Unrelated imported category",
+                    "distorted_question": wording,
+                    "options_json": choices,
+                    "answer": answer,
+                    "miu": level,
+                    "semantic_review": "approved",
+                })
+        self.project = create_benchmark_project(
+            pd.DataFrame(originals), "review", "local-test", Path(scratch.name), [0.0, 1.0], 1
+        )
+        self.variants = pd.DataFrame(variants)
+
+    def test_review_one_complete_question_while_another_is_pending(self):
+        pending = self.variants.question_id.eq("002") & self.variants.miu.eq(1)
+        self.variants.loc[pending, "distorted_question"] = ""
+
+        with self.assertRaisesRegex(ValueError, "distorted_question must not be blank"):
+            validate_reviewed_variants(self.project, self.variants)
+
+        first_question = self.variants.loc[self.variants.question_id.eq("001")]
+        reviewed = validate_reviewed_variants(self.project, first_question, question_ids=["001"])
+        self.assertEqual(reviewed.question_id.tolist(), ["001", "001"])
+        self.assertEqual(reviewed.semantic_review.tolist(), ["baseline", "approved"])
+        self.assertEqual(self.variants.loc[pending, "distorted_question"].tolist(), [""])
+
+    def test_full_review_uses_original_subjects_and_canonical_baseline_statuses(self):
+        reviewed = validate_reviewed_variants(self.project, self.variants)
+
+        self.assertEqual(reviewed.subject.tolist(), ["Arithmetic", "Arithmetic", "Geography", "Geography"])
+        self.assertEqual(reviewed.semantic_review.tolist(), ["baseline", "approved", "baseline", "approved"])
+        self.assertEqual(reviewed.question_id.tolist(), ["001", "001", "002", "002"])
+
+
+class TestUIConnections(unittest.TestCase):
+    def test_new_local_project_reuses_connection_for_generation(self):
+        from chameleon.kernel import BenchmarkKernel
+        questions = pd.DataFrame([{
+            "question_id": "q1", "question": "What is 2 plus 2?",
+            "answer_options": '{"A":"3","B":"4"}', "correct_answer": "B",
+        }])
+        with tempfile.TemporaryDirectory() as directory:
+            project = create_benchmark_project(
+                questions, "local", "my-local-model", directory, [0.0, 1.0], 1,
+                provider="openai-compatible", base_url="http://localhost:1234/v1",
+            )
+            saved = BenchmarkKernel(directory).load_project("local")
+            engine = saved.config.distortion_config.engine
+            self.assertEqual(engine.vendor, "openai-compatible")
+            self.assertEqual(engine.model_name, "my-local-model")
+            self.assertEqual(engine.api_base_url, "http://localhost:1234/v1")
+            self.assertIsNone(engine.api_key_env_var)
+            self.assertFalse((project.project_dir / ".env").exists())
+
+    def test_connection_check_makes_one_request_and_closes_adapter(self):
+        from unittest.mock import patch
+        from chameleon.models.providers import TargetAdapter
+        from chameleon.ui import check_model_connection
+        requests, closed = [], []
+        adapter = TargetAdapter({}, complete_fn=lambda messages: requests.append(messages) or "OK",
+                                close_fn=lambda: closed.append(True))
+        with patch("chameleon.models.providers.create_target_adapter", return_value=adapter) as create:
+            self.assertTrue(check_model_connection("local-model", "openai-compatible", "http://localhost:1234/v1"))
+        create.assert_called_once_with("local-model", provider="openai-compatible", base_url="http://localhost:1234/v1", api_key=None)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(closed, [True])
+        self.assertNotIn("correct_answer", str(requests))
+
+    def test_connection_check_rejects_empty_response(self):
+        from unittest.mock import patch
+        from chameleon.models.providers import TargetAdapter
+        from chameleon.ui import check_model_connection
+        with patch("chameleon.models.providers.create_target_adapter", return_value=TargetAdapter({}, complete_fn=lambda messages: "")):
+            with self.assertRaisesRegex(ValueError, "returned no text"):
+                check_model_connection("test-model", "openai")
+
+    def test_media_connection_check_uses_question_asset_and_transport_settings(self):
+        from unittest.mock import MagicMock, patch
+        from chameleon.ui import check_model_connection
+        adapter = MagicMock(return_value="B")
+        adapter.__enter__.return_value = adapter
+        sample = {"question": "How many cats?", "choices": {"A": "One", "B": "Two"},
+                  "assets": [{"path": "/project/cats.png", "sha256": "a" * 64}]}
+        transport = {"max_asset_bytes": 12345}
+        with patch("chameleon.models.multimodal.create_multimodal_adapter", return_value=adapter) as create:
+            self.assertTrue(check_model_connection("vision-model", "openai", modality="image", sample=sample, transport=transport))
+        create.assert_called_once_with("vision-model", provider="openai", modality="image", base_url=None, api_key=None, settings=transport)
+        adapter.assert_called_once_with(sample["question"], sample["choices"], sample["assets"])
+        self.assertNotIn("correct_answer", str(adapter.call_args))

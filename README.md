@@ -1,346 +1,263 @@
-# 🦎 Chameleon: LLM Robustness Benchmark Framework
+# Chameleon
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Docker](https://img.shields.io/badge/docker-ready-blue.svg)](https://www.docker.com/)
+Chameleon benchmarks whether a model keeps answering correctly when the presentation of the same task changes. Start with your questions, fixed answer choices and known answers. Vary the wording, the accompanying media, or both. Review that each variant still has the same correct answer, then evaluate your model and inspect one **Chameleon Score from 0 to 100**, its uncertainty and the individual failures.
 
-**Evaluate LLM robustness under lexical distortions using semantic paraphrasing.**
+The same kernel powers the **browser dashboard, CLI and Python API**. Executable modules cover **text, images, audio, video, time series and sensor tables**. Model connections reuse OpenAI and LiteLLM clients or an existing local server. Chameleon does not download or run a local model for you.
 
-Chameleon tests how well language models handle semantically equivalent but lexically varied questions. It applies controlled distortions (μ=0.0 to μ=0.9) while preserving meaning and correct answers, then measures performance degradation.
+See a [real local-model report](docs/example-report.md), the [score calculation](docs/scoring.md), and [saved runs, resume and costs](docs/run-management.md). The release fixture uses an actual 0.49B Qwen model with a 676 MB download. Its [source and verification record](docs/example-evidence.json) records the successful CLI run and four passing Chromium journeys. Three inspected model rewrites were retained and nine slots were explicitly repaired before review; this small fixture checks integration, not model rankings.
 
-## ⚡ Requirements
-
-| Component | Provider | Purpose |
-|-----------|----------|---------|
-| **Distortion Engine** | [Mistral AI](https://console.mistral.ai/) | Generates semantic paraphrases |
-| **Target Model** | [OpenAI](https://platform.openai.com/) | Model being evaluated (GPT-4o, GPT-5.1, etc.) |
-
-> **Note:** You need API keys from both providers. Get your Mistral key at [console.mistral.ai](https://console.mistral.ai/) and OpenAI key at [platform.openai.com](https://platform.openai.com/api-keys).
-
-## ✨ Key Features
-
-- 🔬 **Semantic Distortion Engine**: Uses Mistral to generate meaning-preserving paraphrases at 10 intensity levels
-- 📊 **Statistical Analysis**: McNemar's tests, confidence intervals, significance testing
-- 📈 **Rich Visualizations**: Heatmaps, accuracy plots, degradation analysis
-- 🚀 **Batch API Support**: OpenAI & Mistral batch APIs for efficient large-scale evaluation
-- 📝 **Executive Reports**: Auto-generated markdown reports with charts and insights
-
-## 📦 Installation
-
-### Option 1: pip install (Recommended)
+## Start the dashboard
 
 ```bash
-# Clone the repository
 git clone https://github.com/stevesolun/Chameleon.git
 cd Chameleon
-
-# Create virtual environment (recommended)
-python -m venv venv
-source venv/bin/activate  # Linux/Mac
-# or: venv\Scripts\activate  # Windows
-
-# Install dependencies
-pip install -r requirements.txt
+python3 start.py
 ```
 
-### Option 2: Docker
+The launcher uses Docker when its engine is available. Otherwise, it installs the application in the checkout's `.venv`. It opens the browser only after the dashboard responds. First startup needs internet access to download dependencies. Projects and reports persist in `Projects/`.
+
+On Windows, use `py -3 start.py`. The checkout also includes **Start Chameleon.command** for macOS and **Start Chameleon.cmd** for Windows. Python 3.9 or newer is required for the launcher; Python 3.11 or newer is recommended.
+
+To keep Docker running after the terminal closes:
 
 ```bash
-# Build the Docker image
-docker build -t chameleon .
-
-# Run interactive CLI
-docker run -it --rm \
-  -v $(pwd)/Projects:/app/Projects \
-  -e OPENAI_API_KEY=$OPENAI_API_KEY \
-  -e MISTRAL_API_KEY=$MISTRAL_API_KEY \
-  chameleon python cli.py --help
+python3 start.py --mode docker --detach
 ```
 
-## 🔑 API Keys Setup
+Use `--mode python` for native Python, `--port 8502` for another port, or `--check` for diagnostics. Run the launcher in your operating system's Terminal or PowerShell if an editor's sandbox blocks Docker or local ports. A localhost link only works while the server is running. Stop a detached Docker instance with `docker compose stop chameleon` from this checkout.
 
-You need API keys from:
-- **Mistral AI**: [console.mistral.ai](https://console.mistral.ai/) - for distortion generation
-- **OpenAI**: [platform.openai.com](https://platform.openai.com/api-keys) - for target model evaluation
+## Where the settings are
 
-Set them as environment variables or the CLI will prompt you:
+**Create a project:** Guided setup walks through four steps: data and modality, model connections, experiment settings, then review and create. Configure the generator separately from the target when needed. Set μ, variants per level, transforms and scoring, inspect the request count and pre-create cost estimate, then create the project. Back preserves your choices. Choose **All settings** to see the advanced controls together; unsupported target/modality combinations are blocked before creation.
+
+Setup drafts and uploads survive browser and server restarts. The sidebar's optional encrypted key vault lets you reuse provider keys after unlocking it for your session. See [saved setup, API keys and backups](docs/storage.md).
+
+**Settings · μ & models:** inspect the saved configuration and edit it after creation. The same values are available through `chameleon settings`. Changes that invalidate existing variants require an explicit reset so old approvals cannot silently apply to a different experiment. Completed run reports retain their own evidence.
+
+| Setting | Meaning |
+| --- | --- |
+| μ grid | Values from 0 to 1, including the unchanged baseline at 0. Use a preset or enter a custom grid. |
+| Variants per level | N rewrites or transformed assets per question at each nonzero μ. Default N = 10; any positive integer is accepted. Baseline runs once per question. |
+| Axis | `question` changes wording; `media` changes the asset; `joint` changes both at the same μ. Text uses `question`. |
+| Transform and parameters | The modality-specific operation and its severity limit. Media variants sample a seeded effective strength from 0.75 × μ to μ; the exact strength is recorded. |
+| Seed | Reproducibility for local random media transformations. Hosted model generation is not made deterministic by this seed. |
+| Generator | The model used to rewrite questions. Media-only transformations do not need it. |
+| Target | The model being evaluated. It must support the selected modality. |
+| Transport settings | Media byte limits, numeric-table character limits, unit metadata, and optional Gemini video sampling rate. Oversized inputs are rejected rather than truncated. |
+| Scoring | Median trial accuracy, mean, or median outcomes per question; uniform or severity weighting; choice-aware or strict answer parsing. Every run records its settings. |
+
+In **Distortion & review**, generate variants or import prepared ones, compare each question and asset with its original, then record a named review decision. In **Evaluate**, check the model connection and run the reviewed benchmark. In **Results**, inspect the score, accuracy by μ, coverage and failure pairs, or download the report bundle.
+
+![Actual Chameleon dashboard showing the saved score, coverage, usage and cost](docs/images/dashboard-results.png)
+
+Actual browser fixture: **one question, μ = 0 and 1, N = 2, three responses**, observed score **0.0 / 100**. This fixture differs from the three-question CLI run below. Model mistakes are benchmark findings; complete, correctly recorded requests are the software check.
+
+## Install the CLI
+
+The dashboard and CLI operate on the same project directories. To install the CLI and all dashboard/provider dependencies from this checkout:
 
 ```bash
-export MISTRAL_API_KEY="your-mistral-key"
-export OPENAI_API_KEY="your-openai-key"
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[all,ui,providers]'
+chameleon --help
 ```
 
-## 🚀 Quick Start
+On Windows PowerShell, activate with `.\.venv\Scripts\Activate.ps1`. Video transformations also need `ffmpeg` and `ffprobe` on `PATH`; the Docker image includes them.
 
-### 1. Create a Project
+With the Docker dashboard running, invoke the same commands inside its container:
 
 ```bash
-python cli.py init
+docker compose exec chameleon chameleon --help
+docker compose exec chameleon chameleon list
 ```
 
-Follow the interactive prompts to configure:
-- Project name
-- Target model (e.g., gpt-5.1, gpt-4o)
-- Distortion settings (μ values, distortions per question)
-- API keys
+The mounted `/app/Projects` is the checkout's `Projects/`. To import a new dataset inside Docker, place its manifest and assets under that mounted directory, and pass their `/app/Projects/...` paths.
 
-### 2. Upload Your Data
+## Run a text benchmark in the terminal
 
-When prompted, provide CSV files with questions. See [Data Formats](#-data-formats) below for details.
+### 1. Prepare your questions
 
-### 3. Generate Distortions
+Save a UTF-8 file named `questions.csv`:
 
-```bash
-python cli.py distort --project MyProject
-```
-
-Uses Mistral to create semantic paraphrases at each μ level.
-
-### 4. Evaluate Target Model
-
-```bash
-python cli.py evaluate --project MyProject
-```
-
-Sends distorted questions to your target model via OpenAI Batch API.
-
-### 5. Run Analysis
-
-```bash
-python cli.py analyze --project MyProject
-```
-
-Generates statistical analysis, visualizations, and executive report.
-
-## 📋 CLI Commands
-
-```bash
-# Project Management
-python cli.py init                    # Create new project (interactive)
-python cli.py list                    # List all projects
-python cli.py status -p PROJECT       # Show project status
-python cli.py edit -p PROJECT         # Edit project configuration
-python cli.py delete -p PROJECT       # Delete project (double confirmation)
-
-# Distortion & Evaluation
-python cli.py distort -p PROJECT      # Generate distortions (requires Mistral)
-python cli.py evaluate -p PROJECT     # Evaluate target model (requires OpenAI)
-
-# Analysis
-python cli.py analyze -p PROJECT      # Run full analysis
-
-# Help
-python cli.py help                    # Show all commands
-```
-
-## 📁 Project Structure
-
-```
-Chameleon/
-├── chameleon/                 # Main package
-│   ├── core/                  # Config, project management
-│   ├── distortion/            # Mistral-based distortion engine
-│   ├── evaluation/            # OpenAI batch evaluation
-│   └── analysis/              # Statistics and visualizations
-├── Projects/                  # Your evaluation projects
-│   └── MyProject/
-│       ├── original_data/     # Input CSV files
-│       ├── distorted_data/    # Generated distortions
-│       ├── results/           # Evaluation results & analysis
-│       └── config.yaml        # Project settings
-├── cli.py                     # CLI entry point
-├── requirements.txt           # Dependencies
-└── Dockerfile                 # Docker support
-```
-
-## 📊 Understanding μ (Miu) Distortion Levels
-
-| μ Level | Distortion Type | Description |
-|---------|-----------------|-------------|
-| 0.0 | None (baseline) | Original question unchanged |
-| 0.1-0.2 | Minimal | 1-3 word synonyms |
-| 0.3-0.4 | Moderate | Phrase restructuring |
-| 0.5-0.6 | Mixed | Lexical + structural changes |
-| 0.7-0.8 | Heavy | Major paraphrasing |
-| 0.9 | Full | Complete reconstruction |
-
-## 📈 Analysis Output
-
-After running `python cli.py analyze --project YourProject`, all outputs are saved to `Projects/YourProject/results/analysis/` (~23 files):
-
-### 📊 Core Metrics (Data + Charts)
-
-| File | Description | Key Insight |
-|------|-------------|-------------|
-| `01_accuracy_by_miu.csv` | Accuracy data by μ level | Raw numbers for each distortion level |
-| `01_accuracy_by_miu.png` | 📈 **Line chart**: accuracy vs distortion | Visualize degradation curve |
-| `02_accuracy_by_subject_miu.csv` | Per-subject accuracy data | Which subjects are most vulnerable? |
-| `02_subject_ranking.png` | 📊 **Bar chart**: subject performance | Rank subjects by baseline accuracy |
-| `02_subject_miu_heatmap.png` | 🔥 **Heatmap**: absolute accuracy (Subject × μ) | See accuracy patterns |
-| `02_degradation_heatmap.png` | 🔥 **Heatmap**: % degradation from baseline | Identify vulnerable subjects |
-| `03_chameleon_robustness_index.csv` | CRI scores (global + per-subject) | Single metric for model ranking |
-| `04_elasticity.csv` | Degradation slope data | Quantify fragility numerically |
-| `04_elasticity.png` | 📈 **Scatter + regression**: degradation rate | Visualize slope |
-| `05_model_comparison.csv` | Head-to-head comparison table | Compare all metrics |
-| `05_model_comparison.png` | 📊 **Scatter plot**: CRI vs accuracy | Compare models visually |
-
-### 🔬 Error Analysis
-
-| File | Description | Key Insight |
-|------|-------------|-------------|
-| `06_error_taxonomy.json` | Classification: blank, wrong_choice, invalid_format, multiple_options | Where do failures come from? |
-| `07_confusion_clusters.json` | TF-IDF + KMeans clustering of failures | Which linguistic patterns cause errors? |
-
-### 📉 Statistical Analysis
-
-| File | Description | Key Insight |
-|------|-------------|-------------|
-| `08_bootstrap_intervals.csv` | 95% confidence intervals (500 samples) | Are differences statistically significant? |
-| `11_mcnemar_distortion.csv` | McNemar's test: μ=0 vs each μ>0 | Paired significance testing |
-| `11_mcnemar_distortion.png` | 📊 **Bar chart**: baseline vs distorted (* = p<0.05) | Visualize significant differences |
-| `12_mcnemar_subject.csv` | Per-subject McNemar tests | Subject-specific significance |
-| `12_mcnemar_subject.png` | 📊 **Bar chart**: per-subject significance | Which subjects show real degradation? |
-
-### 🎯 Advanced Analysis
-
-| File | Description | Key Insight |
-|------|-------------|-------------|
-| `09_delta_accuracy_heatmap.csv` | Subject × μ degradation matrix (data) | Raw delta values |
-| `09_delta_accuracy_heatmap.png` | 🔥 **Heatmap**: change from baseline | Visual: Red = high degradation |
-| `10_question_difficulty_tiers.json` | Easy/Medium/Hard/Chameleon Breakers | Find pattern-matching evidence |
-| `13_key_insights.png` | 📊 **4-panel summary**: curve + bars + pie + stats | Quick visual overview |
-| `EXECUTIVE_REPORT.md` | 📄 **START HERE** - Full findings report | Comprehensive interpretation |
-
----
-
-## 🔑 Key Metrics Explained
-
-### Chameleon Robustness Index (CRI)
-Weighted accuracy that emphasizes high-distortion performance:
-```
-CRI = Σ(accuracy(μ) × w(μ)) where w(μ) = exp(2.0 × μ) / Σ exp(2.0 × μ)
-```
-- **CRI > 0.7**: Highly robust
-- **CRI 0.5-0.7**: Moderately robust  
-- **CRI < 0.5**: Fragile
-
-### Elasticity Slope
-Linear regression of accuracy vs μ:
-- **Slope ≈ 0**: Robust (stable across distortions)
-- **Slope < -0.05**: Fragile (>5% accuracy loss per 0.1 μ)
-
-### Question Difficulty Tiers
-
-| Tier | Definition | Interpretation |
-|------|------------|----------------|
-| 🟢 **Easy** | ≥80% at μ=0, ≥70% at μ=0.9 | True understanding |
-| 🟡 **Medium** | Good at low μ, struggles at high | Partial understanding |
-| 🔴 **Hard** | <50% even at μ=0 | Knowledge gap |
-| 💀 **Chameleon Breaker** | ≥70% at μ=0, <30% at μ=0.9 | **Surface pattern matching** |
-
-> **Chameleon Breakers** are the most important finding - they reveal questions where the model appears to understand at baseline but fails catastrophically under paraphrasing, indicating reliance on lexical patterns rather than semantic comprehension.
-
-## 🐳 Docker Usage
-
-### Option 1: Docker Compose (Recommended)
-
-```bash
-# Set your API keys in .env or export them
-export MISTRAL_API_KEY="your-mistral-key"
-export OPENAI_API_KEY="your-openai-key"
-
-# Build and run
-docker-compose build
-docker-compose run chameleon python cli.py init
-docker-compose run chameleon python cli.py distort -p MyProject
-docker-compose run chameleon python cli.py evaluate -p MyProject
-docker-compose run chameleon python cli.py analyze -p MyProject
-
-# Or run analysis only (no API keys needed)
-PROJECT=MyProject docker-compose run analyze
-```
-
-### Option 2: Docker Direct
-
-```bash
-# Build
-docker build -t chameleon .
-
-# Run with mounted projects and API keys
-docker run -it --rm \
-  -v $(pwd)/Projects:/app/Projects \
-  -e MISTRAL_API_KEY=$MISTRAL_API_KEY \
-  -e OPENAI_API_KEY=$OPENAI_API_KEY \
-  chameleon python cli.py init
-```
-
-## 📋 Data Formats
-
-Chameleon works with **closed-answer multiple-choice questions** in CSV format.
-
-### Input Format (Original Data)
-
-Your source data should have these columns:
-
-| Column | Required | Description |
-|--------|----------|-------------|
-| `subject` | Optional | Category/topic (e.g., "Biology", "History") |
-| `question` | **Yes** | The question text |
-| `answer_options` | **Yes** | JSON object with options: `{"A": "...", "B": "...", "C": "...", "D": "..."}` |
-| `correct_answer` | **Yes** | Correct answer letter(s): `"A"` or `"A, D"` for multiple |
-| `question_id` | Optional | Unique identifier (auto-generated if missing) |
-
-**Example:**
 ```csv
-subject,question,answer_options,correct_answer,question_id
-Biology,"What is the powerhouse of the cell?","{""A"": ""Nucleus"", ""B"": ""Mitochondria"", ""C"": ""Ribosome"", ""D"": ""Golgi""}",B,BIO_001
+question_id,subject,question,answer_options,correct_answer
+math_01,Arithmetic,What is half of eighteen?,"{""A"":""Six"",""B"":""Nine"",""C"":""Twelve""}",B
+math_02,Arithmetic,Which number is the smallest prime?,"{""A"":""One"",""B"":""Two"",""C"":""Three""}",B
 ```
 
-### Output Format (Results)
+`question`, `answer_options` and `correct_answer` are required. Choices are a JSON object mapping two to eight labels A–H to answer text. Use one correct label for a direct benchmark. A supplied `question_id` must be unique; otherwise import generates one. `subject` is optional. The importer also accepts TSV, JSON, JSONL and Excel files; repeat `--data` to import several manifests.
 
-The full results CSV includes all processing columns:
+### 2. Create and inspect the experiment
 
-| Column | Description |
-|--------|-------------|
-| `subject` | Category/topic |
-| `question_id` | Unique question identifier |
-| `question_text` | Original question |
-| `options_json` | Answer options as JSON |
-| `distorted_question` | Paraphrased version (or original if μ=0) |
-| `distortion_id` | Unique ID: `{question_id}_d{N}_m{miu}` |
-| `miu` | Distortion level (0.0 - 0.9) |
-| `answer` | Correct answer(s) |
-| `target_model_name` | Model evaluated (e.g., "gpt-5.1") |
-| `target_model_answer` | Model's response |
-| `is_correct` | Whether model answered correctly |
+Set `MODEL_ID` to the exact model ID available in your account. The example uses OpenAI; other providers are listed below. Use a configured environment variable or project `.env` for credentials. To use encrypted storage, run `chameleon keys set --provider openai` and add `--vault` to the connection, generation and evaluation commands below. See [key storage and priority](docs/storage.md#credential-priority-and-backups).
 
-## 💡 Tips
+```bash
+chameleon validate --data questions.csv
+chameleon init --name first-run --modality text --data questions.csv \
+  --provider openai --model "$MODEL_ID" --mu 0,0.25,0.5,0.75,1 \
+  --distortions-per-question 2 --yes
+chameleon settings -p first-run
+chameleon doctor -p first-run
+```
 
-### Using Local Models for Distortion
+`--mu` and the original `--miu` spelling are aliases. Lists, ranges such as `0-1:0.1`, and seeded random grids such as `--mu random:1000 --mu-seed 42` are accepted. The baseline is added if omitted. `--variants`, `--n` and `-N` alias `--distortions-per-question`.
 
-By default, Chameleon uses **Mistral API** for distortion generation (recommended). However, you can configure local models during project setup.
+New projects default to **ten nonzero μ levels (0.1 through 1.0), plus μ=0, and N=10**. Total target requests per model are `questions × (1 + nonzero_levels × N)`: 100 questions with the defaults require **10,100 responses**. The explicit example above uses two variants at four nonzero levels, so its two questions require 18 responses. Generation requests are additional. The quick preset remains an explicit smaller option.
 
-> ⚠️ **Hardware Requirements for Local Models**
-> 
-> Running local LLMs requires significant computational resources:
-> - **GPU**: NVIDIA GPU with 8GB+ VRAM recommended (16GB+ for larger models)
-> - **RAM**: 16GB+ system memory
-> - **Storage**: 10-50GB for model weights
-> - **Time**: Local inference is significantly slower than API calls
-> 
-> If you don't have a powerful workstation, stick with the API option. It's faster and more reliable for large datasets.
+Inspect or change the same settings used by the dashboard:
 
-### Multiple Correct Answers
+```bash
+chameleon settings -p first-run --json
+chameleon settings -p first-run --mu 0,0.25,0.5,0.75,1 --seed 42
+```
 
-Chameleon supports questions with multiple correct answers. Use comma-separated letters:
-- Single answer: `"B"`
-- Multiple answers: `"A, D"` (order doesn't matter, case-insensitive)
+If variants already exist, a change to their experimental design requires `--reset-variants`. Inspect the current configuration before resetting it. For media projects, the Settings tab also exposes **Transport settings JSON**; the equivalent CLI flag is `settings --transport JSON`. See [transport settings](docs/modalities.md#transport-settings).
 
-The evaluation uses smart comparison: `"A, D"` equals `"D, A"` equals `"a,d"`.
+### 3. Generate and review
 
-## 📄 Citation
+`connect` makes an actual diagnostic request. `distort` makes model requests when the selected axis changes question wording. Hosted providers may charge for both operations.
 
-If you use Chameleon in your research, please cite:
+```bash
+chameleon connect -p first-run --role generator
+chameleon distort -p first-run --yes
+chameleon review -p first-run --export review.csv
+```
+
+Read every generated variant alongside its original and fixed choices. Correct ambiguous wording or changed facts in the review file, then import the edited file. After checking every variant, record the approval:
+
+```bash
+chameleon review -p first-run --import review.csv
+chameleon review -p first-run --approve --all \
+  --reviewer "Your name" --reason "Checked each variant against the original facts, choices and answer."
+```
+
+Use `--question-id ID` instead of `--all` to select questions, or `--reject` to record a rejection. Approval is tied to the exact reviewed content. Editing a question or replacing an asset requires another review. The target never receives the answer key or review explanation.
+
+### 4. Evaluate and read the report
+
+```bash
+chameleon connect -p first-run --role target
+chameleon evaluate -p first-run
+chameleon report -p first-run --failures 10
+chameleon report -p first-run --json > report.json
+```
+
+Evaluation prints its report in the terminal. `report` reopens the latest saved run; use `--run RUN_ID` for an earlier one. The terminal report includes the Chameleon Score, confidence interval, baseline accuracy, response/review coverage, per-μ results and paired failures. It reads the same output as the dashboard. JSON output contains `run_directory`, `summary` and `failures`.
+
+Each run under `Projects/first-run/results/direct/` also contains `REPORT.md`, `score.json`, `results.csv` and `failures.csv`. Incomplete evaluations withhold the headline score. An explicit `--allow-unreviewed` run is exploratory and reports its provisional status.
+
+![Actual captured Chameleon CLI report showing score calculations and failures](docs/images/cli-report.png)
+
+Actual CLI fixture: **three questions, μ = 0, 0.5 and 1, N = 2, fifteen responses**, observed score **66.67 / 100**. This screenshot renders the captured terminal transcript. Its larger, different dataset explains why its score differs from the browser fixture above; both interfaces use the same kernel and scoring rules.
+
+### 5. Inspect saved runs, resume and estimate costs
+
+```bash
+chameleon runs -p first-run
+chameleon runs -p first-run --run RUN_ID --logs
+chameleon evaluate -p first-run --resume RUN_ID
+chameleon estimate -p first-run
+```
+
+Resume keeps completed responses and retries unresolved rows in the same recorded run. A different experiment or target needs a new run. The cost calculator separates generator and target request counts, assumed tokens and pricing provenance; unknown prices remain unknown. Reports retain provider-reported token usage where available. See [run management and costs](docs/run-management.md) for details and flags.
+
+## Run a media benchmark
+
+Add `asset_path` and a nonblank `invariants` description to each question row. Relative paths resolve against the manifest's directory. The importer copies each asset into the project and records its content hash. See the [media manifest example and format requirements](docs/modalities.md#input-manifest).
+
+For a reviewed image dataset in `image_questions.csv`, this experiment changes the images while keeping question wording unchanged:
+
+```bash
+chameleon init --name image-run --modality image --data image_questions.csv \
+  --provider openai --model "$VISION_MODEL" --mu 0,0.25,0.5,0.75,1 \
+  --axis media --transform blur --parameters '{"max_radius":2}' --seed 42 --yes
+chameleon settings -p image-run
+chameleon distort -p image-run --yes
+chameleon review -p image-run --export image-review.csv
+```
+
+Review the original and transformed assets in the dashboard or open the asset paths listed in the exported CSV. Record approvals, then use the same `evaluate` and `report` commands as for text. Use `--axis question` to change wording while preserving the asset, or `--axis joint` to change both at the same μ.
+
+| Modality | Built-in media transforms | Main input requirement |
+| --- | --- | --- |
+| `image` | Blur, brightness | PNG, JPEG or WebP |
+| `audio` | Gain, bounded noise | Uncompressed PCM WAV |
+| `video` | Blur, brightness | MP4, MOV or WebM; FFmpeg required |
+| `time_series` | Bounded jitter | Numeric CSV with an unchanged first time/index column |
+| `sensor` | Bounded jitter | Recorded sensor CSV with an unchanged first time/index column |
+
+The [modality guide](docs/modalities.md) lists exact transform IDs, parameter names, invariants, format limits and model transport support. The sensor module handles recorded measurements; it does not control physical hardware.
+
+## Connect hosted or local models
+
+The generator and target can use the same or different models. Text connectivity is implemented for the providers below. Media support depends on both the provider transport and selected model; consult the [transport matrix](docs/modalities.md#provider-transport-matrix).
+
+| Provider | CLI value | Default credential variable |
+| --- | --- | --- |
+| OpenAI | `openai` | `OPENAI_API_KEY` |
+| Anthropic Claude | `anthropic` | `ANTHROPIC_API_KEY` |
+| Google Gemini | `gemini` | `GEMINI_API_KEY` |
+| xAI Grok | `xai` or `grok` | `XAI_API_KEY` |
+| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` |
+| Mistral | `mistral` | `MISTRAL_API_KEY` |
+| Existing compatible server | `openai-compatible` | Explicit `--api-key-env NAME` if needed |
+
+The Docker image includes the provider adapters. An existing Python installation can add them with `python -m pip install -e '.[providers]'`. Use provider model IDs exactly, including publisher prefixes when required by OpenRouter.
+
+For a local model, start LM Studio, llama.cpp, vLLM or another server with the required compatible API, then use its served model ID and address:
+
+```bash
+chameleon init --name local-run --data questions.csv --yes \
+  --provider openai-compatible --model "$LOCAL_MODEL" \
+  --base-url http://localhost:1234/v1
+chameleon connect -p local-run
+```
+
+A server without authentication needs no key. From the Docker container, a model on the host is reached through `http://host.docker.internal:1234/v1`; the server must listen on an interface reachable from the container. Chameleon does not borrow an unrelated cloud key for a custom server.
+
+To compare targets, evaluate the same saved, reviewed variants rather than generating a different benchmark for each model:
+
+```bash
+chameleon evaluate -p first-run --provider anthropic --model "$CLAUDE_MODEL"
+chameleon evaluate -p first-run --provider gemini --model "$GEMINI_MODEL"
+```
+
+Compare score versions and experiment fingerprints before interpreting score differences.
+
+## Interpret the score
+
+New projects calculate N trial accuracies at each nonzero μ, each trial containing one variant of every original question. The default performance at that μ is the median of those trial accuracies. The baseline runs once. The headline score is 100 times the equally weighted average of the per-μ performances. Mean aggregation, median outcomes within each question and severity weighting are configurable alternatives.
+
+Reports show each μ's sample counts, trial accuracies, mean, median, selected performance, weight and contribution to the final score. The 95% bootstrap interval resamples whole questions with their variants and recomputes the chosen statistic. See the [complete calculation and worked example](docs/scoring.md).
+
+Read the score with baseline accuracy, response coverage, review coverage and the accuracy curve. A model that answers half of the questions correctly at every level scores 50/100 despite having no degradation. Baseline agreement includes consistently wrong answers; correctness retention describes questions that were answered correctly at baseline.
+
+A transport failure leaves the run incomplete. Under the default choice-aware parser, `A: Paris` can be correct when choice A is exactly Paris, while label-only format compliance is reported separately. Conflicting or ambiguous answers remain invalid. Strict label-only parsing is available. Existing projects without scoring settings keep their legacy mean/severity/strict behavior and existing reports remain unchanged. A review rejection means the transformation needs repair. The report exposes original/variant pairs, raw responses, media hashes and transformation provenance.
+
+One modality's μ schedule is not calibrated to another's. Image blur and audio noise can use the same numerical range without being equally difficult. Compare matched experiments and keep separate modality results visible. Robustness under tested changes is evidence about those tasks, not proof of general understanding.
+
+## Existing CLI and batch workflows
+
+The existing CLI remains available. `list`, `status`, `doctor`, `edit`, `config`, `delete` and `workflow` continue to manage projects. A normal `workflow` run that generates new variants pauses for review before evaluation. Use `--allow-unreviewed` only for an explicit exploratory run; its report remains provisional. `chameleon modules` lists the executable modules; add `--json` for machine-readable output. `settings` controls one experiment's saved design; `config` is the existing global configuration command. Use `chameleon COMMAND --help` for all flags.
+
+The OpenAI Batch path is for text projects. Select `--evaluation-mode batch` during initialization or `--mode batch` during evaluation. After the job completes, `chameleon analyze -p NAME` writes the legacy charts and `EXECUTIVE_REPORT.md` under `results/analysis/`. Batch CRI weights response rows within each μ; the direct Chameleon Score balances original questions. Batch intervals resample rows, and its McNemar comparisons use one variant per question with unadjusted p-values. Treat those analyses as exploratory when repeated variants or multiple comparisons matter.
+
+The optional `chameleon demo` command is an explicitly synthetic offline fixture for installation checks. It is separate from the real benchmark workflow.
+
+## Verify a release
+
+Run `python -m pytest tests` for the regression suite. The separate
+[real model release journey](docs/release-verification.md) downloads a pinned
+Qwen model under 1 GB, uses actual local inference, exercises the CLI and
+Chromium dashboard, and saves reports, generated questions and browser traces.
+It also documents the tested actions and the limits of that evidence.
+
+## Architecture, research and license
+
+See [kernel and module architecture](docs/architecture.md), [modality details](docs/modalities.md) and [contributing](CONTRIBUTING.md).
+
+The project is inspired by [Cohen-Inger et al., *Forget What You Know about LLMs Evaluations – LLMs are Like a Chameleon* (2025)](https://arxiv.org/abs/2502.07445). In this package, μ is a normalized rewrite/transform strength, not an API temperature setting. The Chameleon Score and its weighting are package-specific choices.
 
 ```bibtex
 @software{chameleon2025,
@@ -351,22 +268,4 @@ If you use Chameleon in your research, please cite:
 }
 ```
 
-**Foundational Work:**
-
-```bibtex
-@article{cohen2025forget,
-  title={Forget What You Know about LLMs Evaluations - LLMs are Like a Chameleon},
-  author={Cohen-Inger, Nurit and Elisha, Yehonatan and Shapira, Bracha and Rokach, Lior and Cohen, Seffi},
-  journal={arXiv preprint arXiv:2502.07445},
-  year={2025},
-  url={https://arxiv.org/abs/2502.07445}
-}
-```
-
-## 📄 License
-
-MIT License - see [LICENSE](LICENSE) for details.
-
----
-
-**Built with ❤️ for the AI research community**
+[MIT license](LICENSE).
