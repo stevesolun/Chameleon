@@ -56,9 +56,13 @@ providers = [
     "litellm>=1.60,<2",
 ]
 
+# Portable passphrase-encrypted credential storage
+storage = ["cryptography>=46"]
+
 # Local browser UI and direct hosted/local endpoint evaluation
 ui = [
     "streamlit>=1.46.0",
+    "cryptography>=46",
     "openai>=1.66,<3",
     "Pillow>=10",
 ]
@@ -115,7 +119,7 @@ media = [
 ]
 
 all = [
-    "chameleon-eval[analysis,openai,mistral,anthropic,media,providers]",
+    "chameleon-eval[analysis,openai,mistral,anthropic,media,providers,storage]",
 ]
 
 # Development dependencies

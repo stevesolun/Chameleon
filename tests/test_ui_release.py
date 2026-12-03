@@ -260,7 +260,8 @@ def test_ui_invalid_custom_grid_and_csv_do_not_create_project(workspace):
     app.text_area(key="questions_csv").set_value("question_id,question\nq1,Missing choices\n").run(timeout=30)
     assert app.error
     assert app.button(key="create_submit").disabled
-    assert [p.name for p in project.project_dir.parent.iterdir() if p.is_dir()] == ["release"]
+    from chameleon.core.project import list_projects
+    assert [item["name"] for item in list_projects(project.project_dir.parent)] == ["release"]
 
 
 def test_ui_missing_media_preview_keeps_repair_editor_visible_but_blocks_approval(tmp_path, monkeypatch):

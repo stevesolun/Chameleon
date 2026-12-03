@@ -1298,7 +1298,7 @@ def _run_project_distortions(args, project_path):
             model_name = "mistral-small-latest"
     if not isinstance(model_name, str) or not model_name.strip():
         raise ValidationError("Supply --model with the exact model ID to use for paraphrasing.")
-    api_key = None if media_only else project_api_key(project_path, key_name)
+    api_key = None if media_only else project_api_key(project_path, key_name, provider=provider, base_url=base_url, vault=getattr(args, "vault", False))
 
     quiet = getattr(args, "json", False)
     observer, observation = execution_observer(quiet=quiet)
@@ -1384,6 +1384,8 @@ def cmd_distort(args):
                 options.extend([flag, str(value)])
         if args.yes:
             options.append("--yes")
+        if getattr(args, "vault", False):
+            options.append("--vault")
         if quiet:
             options.append("--json")
         command = project_command("distort", project_name, projects_dir)
@@ -1426,7 +1428,7 @@ def _cmd_evaluate_direct(args, project_path, target):
             target, provider=getattr(args, "provider", None), base_url=getattr(args, "base_url", None),
             api_key_env=getattr(args, "api_key_env", None),
         )
-        api_key = project_api_key(project_path, key_name)
+        api_key = project_api_key(project_path, key_name, provider=provider, base_url=base_url, vault=getattr(args, "vault", False))
         kernel = BenchmarkKernel(project_path.parent)
         project = kernel.load_project(project_path.name)
         resume = getattr(args, "resume", None)
@@ -1471,6 +1473,8 @@ def _cmd_evaluate_direct(args, project_path, target):
                     resume_options.extend([flag, str(value)])
             if getattr(args, "allow_unreviewed", False):
                 resume_options.append("--allow-unreviewed")
+            if getattr(args, "vault", False):
+                resume_options.append("--vault")
             resume_command += " " + (subprocess.list2cmdline(resume_options) if os.name == "nt" else shlex.join(resume_options))
         payload = {"status": "interrupted", "run_id": run_id, "resume_command": resume_command if run_id else None}
         if quiet:
@@ -1530,8 +1534,8 @@ def cmd_evaluate(args):
     )
     if mode == "direct":
         return _cmd_evaluate_direct(args, project_path, target)
-    if getattr(args, "resume", None) or getattr(args, "json", False) or getattr(args, "estimate_file", None):
-        print("--resume, --estimate-file and --json require direct evaluation. Use --mode direct.", file=sys.stderr)
+    if getattr(args, "resume", None) or getattr(args, "json", False) or getattr(args, "estimate_file", None) or getattr(args, "vault", False):
+        print("--resume, --estimate-file, --vault and --json require direct evaluation. Use --mode direct.", file=sys.stderr)
         return 1
     if mode != "batch":
         print(f"Set target_model.mode to direct or batch in {config_path}.", file=sys.stderr)
@@ -1906,6 +1910,8 @@ def cmd_workflow(args):
         project = kernel.load_project(args.project)
         target = project.get_user_config().get("target_model", {})
         if target.get("mode", "direct") == "batch":
+            if getattr(args, "vault", False):
+                raise ValueError("--vault requires the direct workflow. Set evaluation mode to direct before using saved credentials.")
             if getattr(project.config.modality, "value", project.config.modality) != "text":
                 raise ValueError("The legacy Batch workflow supports text only.")
             from chameleon.workflow import run_workflow
@@ -1925,7 +1931,7 @@ def cmd_workflow(args):
             report_args.run, report_args.json, report_args.failures = None, False, 10
             return cmd_report(report_args)
         return 0
-    except (ValueError, TypeError, OSError, ImportError, NotImplementedError) as exc:
+    except (ValueError, TypeError, OSError, ImportError, NotImplementedError, ValidationError) as exc:
         print(f"Could not complete workflow. {exc}", file=sys.stderr)
         return 1
 
@@ -2063,6 +2069,14 @@ def main(argv: Optional[List[str]] = None):
     doctor_parser.add_argument("--project", "-p", help="Also check a project's config and original data")
     doctor_parser.set_defaults(func=cmd_doctor)
 
+    from chameleon.cli.credentials import cmd_keys
+    keys_parser = add_command("keys", "Manage encrypted provider credentials; secrets are entered through hidden prompts")
+    keys_parser.add_argument("action", choices=("status", "list", "set", "delete"))
+    keys_parser.add_argument("--provider", choices=providers, type=provider_name, help="Exact provider destination for set/delete")
+    keys_parser.add_argument("--base-url", help="Exact custom endpoint for an openai-compatible credential")
+    keys_parser.add_argument("--json", action="store_true", help="Metadata only; never prints credentials or passphrases")
+    keys_parser.set_defaults(func=cmd_keys)
+
     # list command
     list_parser = add_command("list", "List all projects")
     list_parser.set_defaults(func=cmd_list)
@@ -2087,6 +2101,7 @@ def main(argv: Optional[List[str]] = None):
     distort_parser.add_argument("--base-url", help="API base URL for an OpenAI-compatible paraphrase model")
     distort_parser.add_argument("--api-key-env", metavar="ENV_NAME", help="Credential environment variable for the paraphrase provider")
     distort_parser.add_argument("--json", action="store_true", help="Machine-readable result; requires --yes and suppresses terminal progress")
+    distort_parser.add_argument("--vault", action="store_true", help="Unlock the encrypted vault for this exact provider/endpoint when no explicit environment key is set")
     distort_parser.set_defaults(func=cmd_distort)
     
     # evaluate command
@@ -2102,6 +2117,7 @@ def main(argv: Optional[List[str]] = None):
     evaluate_parser.add_argument("--resume", metavar="RUN_ID", help="Resume a saved direct run; input, model connection, and scoring must match")
     evaluate_parser.add_argument("--estimate-file", type=Path, help="Use a matching quote saved from estimate --json; otherwise read cached prices without refreshing")
     evaluate_parser.add_argument("--json", action="store_true", help="Machine-readable report without terminal progress")
+    evaluate_parser.add_argument("--vault", action="store_true", help="Unlock the encrypted vault for this exact provider/endpoint in direct mode")
     evaluate_parser.set_defaults(func=cmd_evaluate)
     
     # workflow command
@@ -2111,6 +2127,7 @@ def main(argv: Optional[List[str]] = None):
     workflow_parser.add_argument("--skip-evaluation", action="store_true", help="Skip evaluation stage")
     workflow_parser.add_argument("--skip-analysis", action="store_true", help="Skip analysis stage")
     workflow_parser.add_argument("--allow-unreviewed", action="store_true", help="Explicit exploratory evaluation after generation; otherwise review is required")
+    workflow_parser.add_argument("--vault", action="store_true", help="Use saved encrypted credentials for each exact direct provider destination")
     workflow_parser.set_defaults(func=cmd_workflow)
     
     from chameleon.cli.parity import cmd_settings, cmd_review, cmd_report, cmd_connect, cmd_modules, cmd_runs, cmd_estimate
@@ -2187,6 +2204,7 @@ def main(argv: Optional[List[str]] = None):
     connect_parser.add_argument("--model")
     connect_parser.add_argument("--base-url")
     connect_parser.add_argument("--api-key-env")
+    connect_parser.add_argument("--vault", action="store_true", help="Unlock the encrypted vault for this exact provider/endpoint")
     connect_parser.set_defaults(func=cmd_connect)
 
     # delete command

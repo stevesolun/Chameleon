@@ -286,6 +286,208 @@ def _saved_run_connection(record):
     return dict(configuration.get("target", {}))
 
 
+def _draft_field(key):
+    """Allow only setup values; credentials, file widgets and sessions stay out."""
+    exact = {"setup_mode", "setup_step", "setup_input_method", "questions_csv", "new_modality",
+             "new_project_name", "new_variants", "new_axis", "new_transform", "new_seed",
+             "create_provider", "create_url", "create_same_generator", "create_generator_provider", "create_generator_url"}
+    prefixes = ("new_mu", "new_scoring_", "new_parameters_", "create_model_", "create_generator_model_")
+    return key in exact or key.startswith(prefixes) or bool(re.fullmatch(
+        r"cost_setup_(target|generator)_(input_tokens|output_tokens|manual|input_rate|output_rate)", key))
+
+
+def _draft_digest(state, files):
+    uploads = [{"slot": item["slot"], "name": item["name"], "sha256": hashlib.sha256(item["data"]).hexdigest()} for item in files]
+    return hashlib.sha256(json.dumps({"state": state, "uploads": uploads}, sort_keys=True).encode()).hexdigest()
+
+
+def _validate_draft_values(values):
+    from chameleon.models.providers import PROVIDER_SPECS
+    enums = {
+        "setup_mode": {"Guided setup", "All settings"}, "setup_input_method": {"Upload CSV", "Paste CSV"},
+        "new_modality": {"text", "image", "audio", "video", "time_series", "sensor"},
+        "new_mu_preset": {"Default: 10 nonzero μ levels", "Range μ grid", "Random μ grid", "Custom μ grid"},
+        "new_axis": {"question", "media", "joint"}, "new_scoring_aggregation": {"trial_median", "mean", "question_median"},
+        "new_scoring_weighting": {"uniform", "severity"}, "new_scoring_answer_policy": {"choice", "strict"},
+        "create_provider": set(PROVIDER_SPECS) - {"python"}, "create_generator_provider": set(PROVIDER_SPECS) - {"python"},
+    }
+    for key, value in values.items():
+        if key in enums:
+            valid = isinstance(value, str) and value in enums[key]
+        elif key == "setup_step":
+            valid = type(value) is int and 0 <= value <= 3
+        elif key in ("new_variants", "new_mu_random_count"):
+            valid = type(value) is int and 1 <= value <= (2**53 - 1)
+        elif key == "new_seed":
+            valid = type(value) is int and 0 <= value < 2**32
+        elif key.endswith(("_input_tokens", "_output_tokens")):
+            valid = type(value) is int and 0 <= value <= (2**53 - 1)
+        elif key == "create_same_generator" or key.endswith("_manual"):
+            valid = type(value) is bool
+        else:
+            valid = isinstance(value, str)
+        if not valid:
+            raise ValueError(f"Saved setup field {key} has an unsupported value. Discard this draft or repair its configuration before resuming.")
+    if values.get("new_modality", "text") != "text" and "new_transform" in values:
+        from chameleon.media.transforms import available_transforms
+        if values["new_transform"] not in available_transforms(values["new_modality"]):
+            raise ValueError("Saved asset transform does not match the saved modality. Discard or repair this draft before resuming.")
+
+
+def _initialize_draft(st, store):
+    if st.session_state.pop("_reset_setup", False):
+        st.session_state["_setup_epoch"] = int(st.session_state.get("_setup_epoch", 0)) + 1
+        for key in list(st.session_state):
+            if _draft_field(key) or key.startswith(("_draft_", "new_assets_", "setup_questions_upload", "cost_setup_")):
+                del st.session_state[key]
+        st.session_state["questions_csv"] = ""
+    if not st.session_state.get("_draft_initialized"):
+        try:
+            draft = store.load()
+            st.session_state["_draft_revision"] = (draft or {}).get("revision")
+            st.session_state["_draft_updated"] = (draft or {}).get("updated_at")
+            values = {key: value for key, value in (draft or {}).get("state", {}).items() if _draft_field(key)}
+            _validate_draft_values(values)
+            st.session_state["_draft_values"] = values
+            st.session_state["_draft_files"] = (draft or {}).get("uploads", [])
+            st.session_state["_draft_revision"] = (draft or {}).get("revision")
+            st.session_state["_draft_updated"] = (draft or {}).get("updated_at")
+            if draft:
+                st.session_state["_draft_restored"] = True
+            st.session_state["_draft_initialized"] = True
+        except (ValueError, OSError) as exc:
+            st.session_state["_draft_error"] = str(exc)
+            st.session_state["_draft_blocked"] = True
+    for key, value in st.session_state.get("_draft_values", {}).items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+
+def _draft_uploads(st, slot):
+    streams = []
+    for item in st.session_state.get("_draft_files", []):
+        if item["slot"] == slot:
+            stream = io.BytesIO(item["data"])
+            stream.name = item["name"]
+            streams.append(stream)
+    return streams
+
+
+def _save_setup_draft(st, store, uploaded=None, assets=None):
+    if st.session_state.get("_draft_blocked"):
+        return
+    values = dict(st.session_state.get("_draft_values", {}))
+    values.update({key: st.session_state[key] for key in st.session_state if _draft_field(key)})
+    files = list(st.session_state.get("_draft_files", []))
+    if uploaded is not None and hasattr(uploaded, "getvalue") and isinstance(uploaded.getvalue(), bytes):
+        files = [item for item in files if item["slot"] != "questions"]
+        files.append({"slot": "questions", "name": uploaded.name, "data": uploaded.getvalue()})
+    if assets:
+        files = [item for item in files if item["slot"] != "assets"]
+        files.extend({"slot": "assets", "name": item.name, "data": item.getvalue()} for item in assets)
+    digest = _draft_digest(values, files)
+    prior = st.session_state.get("_draft_digest")
+    if prior == digest:
+        return
+    pristine = prior is None and not st.session_state.get("_draft_revision") and not files and not values.get("questions_csv")
+    st.session_state["_draft_values"] = values
+    if pristine:
+        st.session_state["_draft_digest"] = digest
+        return
+    try:
+        metadata = store.save(values, uploads=files, expected_revision=st.session_state.get("_draft_revision"))
+        st.session_state["_draft_files"] = files
+        st.session_state["_draft_revision"] = metadata["revision"]
+        st.session_state["_draft_updated"] = metadata.get("updated_at")
+        st.session_state["_draft_digest"] = digest
+        st.session_state.pop("_draft_error", None)
+    except (ValueError, OSError) as exc:
+        from chameleon.storage import DraftConflictError
+        if isinstance(exc, DraftConflictError):
+            st.session_state["_draft_blocked"] = True
+        st.session_state["_draft_error"] = str(exc)
+        st.error("Setup draft was not saved: " + str(exc))
+
+
+def _vault_key(st, provider, base_url):
+    session = st.session_state.get("_vault_session")
+    if session is None:
+        return None
+    try:
+        return session.get(provider, base_url=base_url)
+    except (ValueError, OSError) as exc:
+        session.lock()
+        st.session_state.pop("_vault_session", None)
+        st.error("Saved keys could not be read safely. The vault was locked; unlock it again before retrying. " + str(exc))
+        st.stop()
+
+
+def _credential_controls(st, projects_dir, providers):
+    from chameleon.storage import CredentialVault
+    from chameleon.models.providers import PROVIDER_SPECS
+    vault = CredentialVault(projects_dir)
+    with st.expander("Encrypted API key storage", expanded=True):
+        st.caption("Optional encrypted storage on this computer or Docker volume. Unlock with your passphrase for this browser session. No accounts; passphrases are never saved.")
+        if st.session_state.pop("_vault_clear_fields", False):
+            st.session_state["vault_passphrase"] = ""
+            st.session_state["vault_passphrase_confirm"] = ""
+            for key in list(st.session_state):
+                if key.startswith("vault_entry_secret_"):
+                    st.session_state[key] = ""
+        session = st.session_state.get("_vault_session")
+        if session is None:
+            exists = vault.exists()
+            st.text_input("Vault passphrase", type="password", key="vault_passphrase", help="Use at least 12 characters. Keep this passphrase: it cannot be recovered from the encrypted file.")
+            if not exists:
+                st.text_input("Confirm vault passphrase", type="password", key="vault_passphrase_confirm")
+            if st.button("Unlock saved keys" if exists else "Create encrypted key vault", key="vault_unlock"):
+                try:
+                    if not exists and st.session_state["vault_passphrase"] != st.session_state["vault_passphrase_confirm"]:
+                        raise ValueError("The passphrases do not match. Re-enter them before creating the vault.")
+                    st.session_state["_vault_session"] = vault.unlock(st.session_state["vault_passphrase"], create=not exists)
+                    st.session_state["_vault_clear_fields"] = True
+                    st.rerun()
+                except (ValueError, OSError, ImportError) as exc:
+                    st.error(str(exc))
+        else:
+            st.success("Key vault unlocked for this browser session.")
+            if st.button("Lock saved keys", key="vault_lock"):
+                session.lock()
+                del st.session_state["_vault_session"]
+                for key in list(st.session_state):
+                    if key.startswith(("target_key_", "generator_key_")):
+                        st.session_state[key] = ""
+                    if key.startswith(("evaluation_consent_", "generation_consent_")):
+                        st.session_state[key] = False
+                active = st.session_state.get("active_project")
+                if active:
+                    for role in ("target", "generator"):
+                        epoch_key = f"credential_epoch_{active}_{role}"
+                        st.session_state[epoch_key] = int(st.session_state.get(epoch_key, 0)) + 1
+                st.session_state["_vault_clear_fields"] = True
+                st.rerun()
+            provider = st.selectbox("Saved-key provider", providers, format_func=lambda value: PROVIDER_SPECS[value]["label"], key="vault_provider")
+            url = st.text_input("Saved-key API base URL", "http://localhost:1234/v1", key="vault_base_url") if provider == "openai-compatible" else None
+            try:
+                existing = session.get(provider, base_url=url)
+                st.caption("A key is saved for this exact provider and endpoint." if existing else "No saved key for this provider and endpoint.")
+                destination = hashlib.sha256(json.dumps([provider, url]).encode()).hexdigest()[:16]
+                entry_key = f"vault_entry_secret_{st.session_state.get('_vault_entry_epoch', 0)}_{destination}"
+                st.text_input("API key to save", type="password", key=entry_key)
+                if st.button("Replace saved API key" if existing else "Save API key", key="vault_save", disabled=not st.session_state[entry_key].strip()):
+                    session.set(provider, st.session_state[entry_key], base_url=url)
+                    st.session_state["_vault_entry_epoch"] = st.session_state.get("_vault_entry_epoch", 0) + 1
+                    st.session_state["_vault_clear_fields"] = True
+                    st.rerun()
+                if st.button("Delete saved API key", key="vault_delete", disabled=existing is None):
+                    session.delete(provider, base_url=url)
+                    st.session_state["_vault_clear_fields"] = True
+                    st.rerun()
+                st.caption("Unlocked keys are used only for their saved destination when you explicitly run generation, evaluation or a connection test. Typed session keys and named environment variables take precedence.")
+            except (ValueError, OSError) as exc:
+                st.error(str(exc))
+
+
 def parse_mu_grid(value):
     """Use the shared grid parser, including its automatic μ=0 baseline."""
     from chameleon.core.design import parse_mu_levels
@@ -512,6 +714,7 @@ def main():
     from chameleon.core.project import list_projects
     from chameleon.core.experiment import validate_review_bindings
     from chameleon.kernel import BenchmarkKernel
+    from chameleon.storage import DraftStore
     from chameleon.models.providers import PROVIDER_SPECS
     from dotenv import dotenv_values
 
@@ -522,6 +725,8 @@ def main():
     kernel = BenchmarkKernel(projects_dir)
     ui_providers = [p for p in PROVIDER_SPECS if p != "python"]
     st.set_page_config(page_title="Chameleon | Robustness benchmark", page_icon="🦎", layout="wide")
+    draft_store = DraftStore(projects_dir)
+    _initialize_draft(st, draft_store)
     st.title("🦎 Chameleon")
     st.markdown("**Same task. Controlled changes. How well does your model hold up?**")
     st.caption("One correct answer • Fixed answer choices • Question and asset distortions • μ = 0 to 1")
@@ -542,6 +747,7 @@ def main():
         selection = st.selectbox("Project", ["Create a new project", *projects], key="active_project")
         st.divider()
         st.markdown("1. Add your questions\n2. Generate and review variants\n3. Connect a model\n4. Explore failures")
+        _credential_controls(st, projects_dir, ui_providers)
     project = kernel.load_project(selection) if selection in projects else None
     settings = kernel.get_settings(project) if project is not None else None
     restore = st.session_state.pop("restore_run_connection", None)
@@ -552,6 +758,8 @@ def main():
             if not connection.get("provider") or not connection.get("model"):
                 raise ValueError("The selected run has no saved model connection.")
             generation_restore = restore_record.get("kind") == "generation"
+            epoch_key = f"credential_epoch_{selection}_{'generator' if generation_restore else 'target'}"
+            st.session_state[epoch_key] = int(st.session_state.get(epoch_key, 0)) + 1
             for key in list(st.session_state):
                 prefixes = (f"generator_key_{selection}_", f"generation_consent_{selection}_") if generation_restore else (f"target_key_{selection}_", f"evaluation_consent_{selection}_")
                 if key.startswith(prefixes):
@@ -590,13 +798,32 @@ def main():
         st.write("Add your questions, connect models, and choose the experiment before creating a project. Creating it makes no model request.")
         if project is not None:
             st.success(f"{project.config.project_name} is selected. Continue in Distortion & review to generate variants, or create another project below.")
+        if st.session_state.get("setup_completion_notice"):
+            st.warning(st.session_state.pop("setup_completion_notice"))
+        draft_status = st.empty()
+        def show_draft_status():
+            if st.session_state.get("_draft_updated"):
+                draft_status.info(f"Setup draft {'restored' if st.session_state.get('_draft_restored') else 'saved'} locally · {st.session_state['_draft_updated']}. Questions, uploaded assets and setup choices survive a browser or server restart. API keys are excluded.")
+        show_draft_status()
+        if st.session_state.get("_draft_error"):
+            st.error("Setup draft needs attention: " + st.session_state["_draft_error"])
+            if st.button("Reload saved setup draft", key="draft_reload"):
+                st.session_state["_reset_setup"] = True
+                st.rerun()
+        if st.button("Discard saved setup draft", key="draft_discard", disabled=not (st.session_state.get("_draft_revision") or st.session_state.get("_draft_error"))):
+            try:
+                draft_store.clear()
+                st.session_state["_reset_setup"] = True
+                st.rerun()
+            except (ValueError, OSError) as exc:
+                st.error("The saved draft could not be discarded safely. " + str(exc))
         mode = st.radio("Setup mode", ["Guided setup", "All settings"], horizontal=True, key="setup_mode")
         guided = mode == "Guided setup"
         step = int(st.session_state.get("setup_step", 0))
         steps = ["Questions and modality", "Model connections", "Experiment settings", "Review and create"]
         if guided:
             st.progress((step + 1) / len(steps), text=f"Step {step + 1} of 4 · {steps[step]}")
-            st.caption("Use Back and Continue to move through setup. Your uploaded files and choices stay in this browser session.")
+            st.caption("Use Back and Continue to move through setup. Drafts save locally as you edit, including uploaded questions and assets.")
         modules = {module["id"]: module for module in kernel.list_modules()}
         frame, uploaded, assets, data_error = None, None, [], None
         with st.expander("1 · Questions and modality", expanded=not guided or step == 0):
@@ -610,15 +837,37 @@ def main():
                 template = ('question_id,subject,question,answer_options,correct_answer,asset_path,invariants\n'
                             f'item_1,My domain,Replace with your question,"{{""A"":""First answer"",""B"":""Second answer""}}",A,asset.{suffix},Describe what the distortion must preserve\n')
             st.download_button("Download CSV template", template, "questions.csv", "text/csv")
-            input_method = st.radio("Add questions", ["Upload CSV", "Paste CSV"], horizontal=True)
+            setup_epoch = st.session_state.get("_setup_epoch", 0)
+            method_key = f"setup_input_method_reset{setup_epoch}" if setup_epoch else "setup_input_method"
+            methods = ["Upload CSV", "Paste CSV"]
+            input_method = st.radio("Add questions", methods, horizontal=True, key=method_key,
+                index=methods.index(st.session_state.get("setup_input_method", "Upload CSV")))
+            if setup_epoch:
+                st.session_state["setup_input_method"] = input_method
             if input_method == "Upload CSV":
-                uploaded = st.file_uploader("Questions CSV", type=["csv"])
+                uploaded = st.file_uploader("Questions CSV", type=["csv"], key=f"setup_questions_upload_{setup_epoch}_{st.session_state.get('_questions_upload_epoch', 0)}")
+                saved_questions = _draft_uploads(st, "questions")
+                if uploaded is None and saved_questions:
+                    uploaded = saved_questions[0]
+                    st.caption("Using saved questions file: " + uploaded.name)
+                    if st.button("Remove saved questions file", key="draft_remove_questions"):
+                        st.session_state["_draft_files"] = [item for item in st.session_state["_draft_files"] if item["slot"] != "questions"]
+                        st.session_state["_questions_upload_epoch"] = st.session_state.get("_questions_upload_epoch", 0) + 1
+                        st.rerun()
             else:
                 pasted = st.text_area("Paste your questions CSV", height=180, key="questions_csv",
                     help="Use the same columns as the downloadable template. Your data stays local until you run generation or evaluation.")
                 uploaded = io.StringIO(pasted) if pasted.strip() else None
             assets = st.file_uploader("Assets referenced by asset_path (files or ZIP)", accept_multiple_files=True,
-                key=f"new_assets_{modality}", help="Paths in the CSV must match uploaded file names or relative paths inside the ZIP.") if modality != "text" else []
+                key=f"new_assets_{modality}_{setup_epoch}_{st.session_state.get('_assets_upload_epoch', 0)}", help="Paths in the CSV must match uploaded file names or relative paths inside the ZIP.") if modality != "text" else []
+            if modality != "text" and not assets:
+                assets = _draft_uploads(st, "assets")
+                if assets:
+                    st.caption("Using saved assets: " + ", ".join(item.name for item in assets))
+                    if st.button("Remove saved assets", key="draft_remove_assets"):
+                        st.session_state["_draft_files"] = [item for item in st.session_state["_draft_files"] if item["slot"] != "assets"]
+                        st.session_state["_assets_upload_epoch"] = st.session_state.get("_assets_upload_epoch", 0) + 1
+                        st.rerun()
             if uploaded is not None:
                 try:
                     uploaded.seek(0)
@@ -636,7 +885,7 @@ def main():
                 st.info("Upload or paste a CSV to begin. The template shows the required columns.")
 
         with st.expander("2 · Model connections", expanded=not guided or step == 1):
-            st.caption("Choose your target model and the model that rewrites question wording. API keys are entered later or read from environment variables; setup never stores secret values.")
+            st.caption("Choose your target model and the model that rewrites question wording. Save API keys in the encrypted sidebar vault, enter them later for one session, or use environment variables. Setup drafts never contain secret values.")
             create_provider = st.selectbox("Target provider", ui_providers, format_func=lambda p: PROVIDER_SPECS[p]["label"], key="create_provider")
             create_url = st.text_input("Target API base URL", "http://localhost:1234/v1", key="create_url") if create_provider == "openai-compatible" else None
             model = st.text_input("Target model name", key=f"create_model_{create_provider}", help="Use the exact model ID served by your provider or local server.")
@@ -721,6 +970,11 @@ def main():
                             create_provider, create_url, modality=modality, experiment=experiment,
                             mu_generation=mu_generation, scoring=new_scoring, generator=new_generator)
                     st.session_state["pending_project"] = created.config.project_name
+                    try:
+                        draft_store.clear(expected_revision=st.session_state.get("_draft_revision"))
+                    except (ValueError, OSError):
+                        st.session_state["setup_completion_notice"] = "Project created successfully. The saved draft changed in another session or could not be cleared, so it was retained. Reload or discard it explicitly if needed."
+                    st.session_state["_reset_setup"] = True
                     st.rerun()
                 except (ValueError, OSError, zipfile.BadZipFile) as exc:
                     st.error(str(exc))
@@ -728,6 +982,7 @@ def main():
             previous, following = st.columns(2)
             if previous.button("Back", key="setup_back", disabled=step == 0):
                 st.session_state["setup_step"] = step - 1
+                _save_setup_draft(st, draft_store, uploaded, assets)
                 st.rerun()
             if following.button("Continue to " + steps[min(step + 1, 3)].lower(), key="setup_next", disabled=step == 3):
                 try:
@@ -737,9 +992,12 @@ def main():
                     if step >= 2 and (levels is None or experiment is None):
                         raise ValueError(design_error or "Complete the experiment settings before continuing.")
                     st.session_state["setup_step"] = step + 1
+                    _save_setup_draft(st, draft_store, uploaded, assets)
                     st.rerun()
                 except (ValueError, OSError, zipfile.BadZipFile) as exc:
                     st.error(str(exc))
+        _save_setup_draft(st, draft_store, uploaded, assets)
+        show_draft_status()
 
     with settings_tab:
         if project is None:
@@ -821,14 +1079,18 @@ def main():
                     restored_generator = st.session_state.get(f"restored_generator_connection_{selection}", {})
                     if (restored_generator.get("provider"), restored_generator.get("model"), restored_generator.get("base_url")) == (generator_provider, generator, generator_url):
                         generator_env = restored_generator.get("api_key_env") or generator_env
-                    generation_key = st.text_input("Generator API key", type="password", key=f"generator_key_{selection}_{generator_provider}_{generator_url}", help=f"Use {generator_env} or enter a key here." if generator_env else "Leave blank for an unauthenticated local server.")
-                    generation_ok = st.checkbox("Send original question text to this generator. Provider charges may apply; review new wording before evaluation.", key=f"generation_consent_{selection}_{generator_provider}_{generator_url}_{generator}")
+                    generator_epoch = st.session_state.get(f"credential_epoch_{selection}_generator", 0)
+                    generator_suffix = f"_reset{generator_epoch}" if generator_epoch else ""
+                    generation_key = st.text_input("Generator API key", type="password", key=f"generator_key_{selection}_{generator_provider}_{generator_url}{generator_suffix}", help=f"Use {generator_env} or enter a key here." if generator_env else "Leave blank for an unauthenticated local server.")
+                    generation_ok = st.checkbox("Send original question text to this generator. Provider charges may apply; review new wording before evaluation.", key=f"generation_consent_{selection}_{generator_provider}_{generator_url}_{generator}{generator_suffix}")
+                    if _vault_key(st, generator_provider, generator_url):
+                        st.caption("An unlocked encrypted key is available for this exact generator provider and endpoint.")
                 if st.session_state.pop("generator_connection_loaded", False):
                     st.success("Saved generator connection loaded. Enable generator consent before continuing missing variants in Runs & activity.")
                 def generate_selected():
                     try:
                         env_values = dotenv_values(project.project_dir / ".env")
-                        key = generation_key or ((os.getenv(generator_env) or env_values.get(generator_env)) if generator_env else None)
+                        key = generation_key or ((os.getenv(generator_env) or env_values.get(generator_env)) if generator_env else None) or _vault_key(st, generator_provider, generator_url)
                         live = _runtime_progress(st, "Live generation progress", kind="generation")
                         with st.spinner("Generating variants. Large runs may take several minutes..."):
                             result = kernel.generate_variants(project, model=generator, api_key=key,
@@ -962,9 +1224,13 @@ def main():
             if (restored.get("provider"), restored.get("model"), restored.get("base_url")) == (provider, target, base_url):
                 env_name = restored.get("api_key_env") or env_name
             key_help = f"Leave blank to use {env_name}." if env_name else "Leave blank for a local server with no authentication. No ambient cloud key is forwarded."
-            target_key = st.text_input("Target API key", type="password", help=key_help, key=f"target_key_{selection}_{provider}_{base_url}")
+            target_epoch = st.session_state.get(f"credential_epoch_{selection}_target", 0)
+            target_suffix = f"_reset{target_epoch}" if target_epoch else ""
+            target_key = st.text_input("Target API key", type="password", help=key_help, key=f"target_key_{selection}_{provider}_{base_url}{target_suffix}")
             project_env = dotenv_values(project.project_dir / ".env")
-            selected_key = target_key or ((os.getenv(env_name) or project_env.get(env_name)) if env_name else None)
+            selected_key = target_key or ((os.getenv(env_name) or project_env.get(env_name)) if env_name else None) or _vault_key(st, provider, base_url)
+            if _vault_key(st, provider, base_url):
+                st.caption("An unlocked encrypted key is available for this exact target provider and endpoint.")
             if st.session_state.pop("run_connection_loaded", False):
                 st.success("Saved run connection loaded. Enter its key if needed and enable evaluation consent before resuming in Runs & activity.")
             compatible = True
@@ -1008,7 +1274,7 @@ def main():
             except (ValueError, OSError) as exc:
                 st.warning(str(exc))
                 approved_data = None
-            run_ok = st.checkbox("Send the reviewed questions, answer choices, and any assets to this endpoint. Provider charges may apply.", key=f"evaluation_consent_{selection}_{provider}_{base_url}_{target}")
+            run_ok = st.checkbox("Send the reviewed questions, answer choices, and any assets to this endpoint. Provider charges may apply.", key=f"evaluation_consent_{selection}_{provider}_{base_url}_{target}{target_suffix}")
             def evaluate_selected(resume_run_id=None):
                 try:
                     live = _runtime_progress(st, "Live evaluation progress")

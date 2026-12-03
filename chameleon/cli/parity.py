@@ -151,7 +151,7 @@ def cmd_connect(args):
             settings = user.get("target_model", {})
             provider, base_url, key_name = direct_target_settings(settings, provider=args.provider, base_url=args.base_url, api_key_env=args.api_key_env)
             model = args.model or settings.get("name")
-        api_key = project_api_key(project.project_dir, key_name)
+        api_key = project_api_key(project.project_dir, key_name, provider=provider, base_url=base_url, vault=getattr(args, "vault", False))
         modality = getattr(project.config.modality, "value", project.config.modality)
         if args.role == "target" and modality != "text":
             from chameleon.media.assets import load_media_original_files, project_asset

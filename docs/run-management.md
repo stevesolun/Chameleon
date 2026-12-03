@@ -2,6 +2,8 @@
 
 The dashboard and CLI share the same projects and execution records. A completed run keeps its own inputs and report. Starting another target model does not replace earlier evidence.
 
+Unfinished setup also persists across restarts. Provider keys can be stored separately in a passphrase-encrypted vault; see [saved setup, API keys and backups](storage.md). Unlock the vault before resuming a hosted run, or supply its configured environment variable as usual.
+
 ## Inspect and resume
 
 ```sh

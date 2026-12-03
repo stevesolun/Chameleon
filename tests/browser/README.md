@@ -36,6 +36,10 @@ and inference server separately. Retain the artifact directory even on failure.
 | Run history and event downloads | Saved generation/evaluation records, persisted activity and exported evidence |
 | Forced HTTP 503 during real evaluation | Local forwarding proxy fails the second request; saved first response survives and incomplete score is withheld |
 | Load saved connection and resume | Correct destination restored, explicit consent, only the unresolved request repeated |
+| Save unfinished image setup | CSV and PNG uploads, μ, N and current wizard step persisted alongside a separately encrypted fixture key |
+| Restart the Streamlit process | Saved uploads/settings restored; vault starts locked; wrong passphrase rejected and correct passphrase unlocks |
+| Isolate saved credential destinations | The unlocked fixture key is available only for its exact provider and endpoint |
+| Complete setup and restart again | Created project remains available; completed setup draft stays cleared |
 | Upload image manifest plus ZIP assets | Actual browser upload and project creation |
 | Select asset-only brightness transform | Real Pillow transform; distinct content hashes |
 | Inspect paired image previews | Both original and transformed image widgets present |
@@ -59,7 +63,9 @@ answers are valid benchmark findings. Missing requests, incorrect provenance,
 broken controls or report inconsistencies fail the release gate.
 
 Evidence includes a Playwright trace, named screenshots of setup, settings, costs,
-history, results and recovery, a screenshot of the real CLI report, a Streamlit log,
+history, results and recovery, a screenshot of the real CLI report, `restart-result.json`, a Streamlit log,
 original generated CSV, reviewed/imported CSVs, report ZIP and score JSON.
 This verifies Chromium on the release runner. It does not claim Safari/mobile
 coverage, real hosted-provider credentials, or real multimodal model inference.
+The inventory describes release-gate assertions; consult the linked workflow
+result for their observed pass/fail status.

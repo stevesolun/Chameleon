@@ -117,15 +117,20 @@ def validate_credential_variable(api_key_env):
         raise ValidationError("Use an environment variable name for --api-key-env.")
 
 
-def project_api_key(project_path: Path, key_name: Optional[str]) -> Optional[str]:
-    if key_name is None:
-        return None
+def project_api_key(project_path: Path, key_name: Optional[str], *, provider=None, base_url=None, vault=False) -> Optional[str]:
     env_path = project_path / Project.ENV_FILE
-    api_key = (os.getenv(key_name) or "").strip()
-    if not api_key and env_path.is_file():
+    api_key = (os.getenv(key_name) or "").strip() if key_name else None
+    if key_name and not api_key and env_path.is_file():
         api_key = (dotenv_values(env_path).get(key_name) or "").strip()
+    if api_key:
+        return api_key
+    if provider is not None:
+        from chameleon.cli.credentials import resolve_vault_key
+        api_key = resolve_vault_key(project_path.parent, provider, base_url, required=vault)
+    if api_key or key_name is None:
+        return api_key
     if not api_key:
-        raise ValidationError(f"Set {key_name} in your environment or in {env_path}.")
+        raise ValidationError(f"Set {key_name} in your environment or in {env_path}, or save the exact provider destination with chameleon keys set and use --vault.")
     return api_key
 
 
@@ -423,6 +428,12 @@ def cmd_doctor(args):
     for key in keys:
         configured = (os.getenv(key) or "").strip() or (project_env.get(key) or "").strip()
         print(f"{key} {'set' if configured else 'missing for live runs'}")
+    from chameleon.storage import CredentialVault
+    try:
+        if CredentialVault(args.projects_dir).exists():
+            print("Encrypted credential vault present (locked). Use --vault on live commands to unlock the exact provider destination; checks above describe environment/.env keys.")
+    except (ValueError, OSError):
+        print("Encrypted credential vault could not be inspected. Run keys status for details.")
 
     dependencies = [
         ("Analysis", ("matplotlib", "seaborn", "statsmodels", "sklearn"), "analysis"),

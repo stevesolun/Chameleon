@@ -30,6 +30,8 @@ Use `--mode python` for native Python, `--port 8502` for another port, or `--che
 
 **Create a project:** Guided setup walks through four steps: data and modality, model connections, experiment settings, then review and create. Configure the generator separately from the target when needed. Set μ, variants per level, transforms and scoring, inspect the request count and pre-create cost estimate, then create the project. Back preserves your choices. Choose **All settings** to see the advanced controls together; unsupported target/modality combinations are blocked before creation.
 
+Setup drafts and uploads survive browser and server restarts. The sidebar's optional encrypted key vault lets you reuse provider keys after unlocking it for your session. See [saved setup, API keys and backups](docs/storage.md).
+
 **Settings · μ & models:** inspect the saved configuration and edit it after creation. The same values are available through `chameleon settings`. Changes that invalidate existing variants require an explicit reset so old approvals cannot silently apply to a different experiment. Completed run reports retain their own evidence.
 
 | Setting | Meaning |
@@ -84,7 +86,7 @@ math_02,Arithmetic,Which number is the smallest prime?,"{""A"":""One"",""B"":""T
 
 ### 2. Create and inspect the experiment
 
-Set `MODEL_ID` to the exact model ID available in your account. The example uses OpenAI; other providers are listed below. Keep credentials in your environment or the project's local `.env`, not in the manifest or command history.
+Set `MODEL_ID` to the exact model ID available in your account. The example uses OpenAI; other providers are listed below. Use a configured environment variable or project `.env` for credentials. To use encrypted storage, run `chameleon keys set --provider openai` and add `--vault` to the connection, generation and evaluation commands below. See [key storage and priority](docs/storage.md#credential-priority-and-backups).
 
 ```bash
 chameleon validate --data questions.csv

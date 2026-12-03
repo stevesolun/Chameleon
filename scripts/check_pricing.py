@@ -3,8 +3,25 @@
 import argparse
 import json
 from pathlib import Path
+import time
 
 from chameleon.models.pricing import load_catalog, lookup_price
+
+
+def refresh_catalog(name, cache_dir):
+    """Retry only this public read, retaining every observed failure in evidence."""
+    attempts = []
+    for attempt in range(1, 4):
+        catalog = load_catalog(name, cache_dir, refresh=True)
+        data = catalog.get("data", {})
+        entries = data.get("data", []) if name == "openrouter" else data
+        attempts.append({"attempt": attempt, "refresh_error": catalog.get("refresh_error"),
+                         "model_entries": len(entries), "stale": catalog.get("stale")})
+        if not catalog.get("refresh_error") and entries and not catalog.get("stale"):
+            break
+        if attempt < 3:
+            time.sleep(1)
+    return catalog, attempts
 
 
 def main():
@@ -13,12 +30,13 @@ def main():
     args = parser.parse_args()
     report = {"model_requests": 0, "catalogs": [], "lookups": []}
     for name in ("openrouter", "litellm"):
-        catalog = load_catalog(name, args.output.parent / "pricing-cache", refresh=True)
+        catalog, attempts = refresh_catalog(name, args.output.parent / "pricing-cache")
         data = catalog.get("data", {})
         entries = data.get("data", []) if name == "openrouter" else data
         report["catalogs"].append({key: catalog.get(key) for key in
                                    ("catalog", "source_url", "retrieved_at", "refresh_error", "stale")})
         report["catalogs"][-1]["model_entries"] = len(entries)
+        report["catalogs"][-1]["attempts"] = attempts
         if catalog.get("refresh_error") or not entries:
             continue
         providers = ("openrouter",) if name == "openrouter" else ("openai", "anthropic", "gemini", "xai", "mistral")

@@ -14,6 +14,7 @@ A **modality module** owns input validation, transformations and the checks requ
 | Provider adapters | Selected provider credentials, model requests and transport capability checks | [`models/providers.py`](../chameleon/models/providers.py), [`models/multimodal.py`](../chameleon/models/multimodal.py) |
 | Scoring | Question-balanced accuracy, coverage, uncertainty, paired failure evidence and experiment fingerprints | [`benchmark.py`](../chameleon/benchmark.py) |
 | Run records | Persist inputs, attempts, responses and events; validate and resume interrupted evaluations | [`runs.py`](../chameleon/runs.py) |
+| Local storage | Persist unfinished setup and uploads; separately encrypt destination-bound provider keys with a user passphrase | [`storage.py`](../chameleon/storage.py) |
 | Usage and pricing | Retain reported usage; estimate generator and target cost with explicit token assumptions and dated sources | [`models/pricing.py`](../chameleon/models/pricing.py) |
 | CLI | Parse commands, invoke the kernel and render settings/reports in the terminal | [`cli/`](../chameleon/cli/) |
 | Dashboard | Edit the same settings, preview assets, record reviews and display the same saved reports | [`ui.py`](../chameleon/ui.py) |

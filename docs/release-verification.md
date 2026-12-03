@@ -80,6 +80,15 @@ model. It deliberately returns HTTP 503 for the second evaluation request, check
 that the incomplete score is withheld, loads the saved run connection and resumes.
 The first completed response stays unchanged; only the unresolved request is retried.
 
+The fourth browser journey is a restart test for unfinished setup and key storage.
+It uploads a CSV and PNG, saves μ, N and the current setup step, and stores a
+fixture key in the encrypted vault. It terminates and restarts the Streamlit
+process, then checks restored uploads/settings and a locked vault. It tests an
+incorrect passphrase, a successful unlock and exact endpoint isolation. Finally,
+it creates the project, restarts the process again and checks that the completed
+setup draft stays cleared. Its assertions and `restart-result.json` are part of
+the release gate; the linked CI outcome determines whether they passed.
+
 ## Coverage and evidence
 
 | Layer | Release check |
@@ -92,6 +101,7 @@ The first completed response stays unchanged; only the unresolved request is ret
 | Media | Every implemented transform and each question/media/joint axis using actual image, PCM WAV, FFmpeg video and numeric CSV assets |
 | Provider adapters | SDK serialization, routing, credential isolation, unsupported transport rejection; real local OpenAI-compatible inference |
 | Execution history | Real interruption after two committed responses, process restart, row-level resume without repeating saved successes, event history and usage reconciliation |
+| Draft and key storage | Two actual Streamlit restarts; uploaded CSV/PNG and setup restored; vault relocked, passphrase/scope checks and completed-draft cleanup |
 | Costs | Unknown local prices stay unknown; explicit manual rates remain estimates; provider token telemetry is distinct from monetary charges |
 | Installation | Wheel in a clean environment outside the checkout; Docker build, launcher health check, persistence and installed media tests |
 | Platforms | Linux Python 3.9/3.11/3.12, macOS Python 3.12 and Windows Python 3.12 regression jobs; Linux x64 Docker and browser/model jobs |
@@ -105,7 +115,7 @@ the Docker release job includes it and runs these tests without that omission.
 GitHub Actions retains the `real-model-release-evidence` artifact for 30 days:
 model identity and hashes, original/generated/reviewed CSVs, command transcript,
 raw target responses, score JSON, answer-policy comparison, durable resume journal,
-reported token usage, cost estimates, Markdown reports, browser screenshots and
+reported token usage, cost estimates, Markdown reports, `restart-result.json`, browser screenshots and
 Playwright traces. Keep or download these artifacts when publishing a release.
 
 For repository documentation, `scripts/export_release_evidence.py` emits only an

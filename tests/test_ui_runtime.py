@@ -117,6 +117,8 @@ def test_failed_request_resumes_once_and_loading_destination_clears_credentials(
     assert "fixture-secret" not in (directory / "run.json").read_text(encoding="utf-8")
     assert "private-provider-diagnostic" not in (directory / "events.jsonl").read_text(encoding="utf-8")
     app.button(key="history_load_runtime").click().run(timeout=30)
+    key += "_reset1"
+    consent += "_reset1"
     assert app.text_input(key=key).value == ""
     assert not app.checkbox(key=consent).value
     assert app.button(key="history_resume_runtime").disabled
@@ -160,6 +162,7 @@ def test_generation_history_continues_missing_slots_without_evaluation(runtime_u
     assert not any(item.label == "Saved provisional score lower bound" for item in app.metric)
     assert app.button(key="history_resume_runtime").label == "Resume missing variants"
     app.button(key="history_load_runtime").click().run(timeout=30)
+    consent += "_reset1"
     assert not app.checkbox(key=consent).value
     assert app.button(key="history_resume_runtime").disabled
     app.checkbox(key=consent).check().run(timeout=30)

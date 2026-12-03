@@ -45,14 +45,16 @@ def workbench(tmp_path, request):
         port = sock.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
     log = (evidence / "streamlit.log").open("w", encoding="utf-8")
-    process = subprocess.Popen([
+    command = [
         sys.executable, "-m", "streamlit", "run", str(Path(chameleon.ui.__file__)),
         "--server.address", "127.0.0.1", "--server.port", str(port),
         "--server.headless", "true", "--browser.gatherUsageStats", "false",
         "--global.e2eTest", "true",
         "--", "--projects-dir", str(tmp_path / "Projects"),
-    ], stdout=log, stderr=subprocess.STDOUT)
-    try:
+    ]
+    process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+
+    def healthy():
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             if process.poll() is not None:
@@ -66,6 +68,23 @@ def workbench(tmp_path, request):
             time.sleep(.25)
         else:
             pytest.fail("Streamlit did not become healthy within 90 seconds")
+
+    def restart(page):
+        nonlocal process
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        healthy()
+        page.goto(url)
+        expect(page.get_by_role("heading", name="🦎 Chameleon", exact=True)).to_be_visible()
+        settled(page)
+
+    try:
+        healthy()
         with playwright.sync_playwright() as manager:
             browser = manager.chromium.launch(headless=True)
             context = browser.new_context(accept_downloads=True, viewport={"width": 1440, "height": 1100})
@@ -76,7 +95,7 @@ def workbench(tmp_path, request):
             expect(page.get_by_role("heading", name="🦎 Chameleon", exact=True)).to_be_visible()
             settled(page)
             try:
-                yield page, evidence, tmp_path
+                yield page, evidence, tmp_path, restart
                 expect(page.get_by_test_id("stException")).to_have_count(0)
             finally:
                 (evidence / "page.html").write_text(page.content(), encoding="utf-8")
@@ -139,7 +158,7 @@ def check(page, role, label):
     # Click the label a person sees, then verify the native checked state.
     control = page.get_by_role(role, name=label, exact=isinstance(label, str))
     if not control.is_checked():
-        page.get_by_text(label, exact=isinstance(label, str)).click()
+        page.get_by_text(label, exact=isinstance(label, str)).filter(visible=True).click()
     settled(page)
     expect(control).to_be_checked()
 
@@ -179,7 +198,7 @@ def select(page, label, option):
 
 def enter(page, label, value):
     settled(page)
-    control = page.get_by_label(label, exact=True)
+    control = page.get_by_label(label, exact=True).filter(visible=True)
     control.fill(value)
     control.press("Tab")
     settled(page)
@@ -223,7 +242,7 @@ def review(page, reason, decision="Approve this variant"):
 
 
 def test_text_upload_generation_review_real_inference_and_downloads(workbench):
-    page, evidence, scratch = workbench
+    page, evidence, scratch, _ = workbench
     source = pd.DataFrame([{
         "question_id": "q1", "subject": "Arithmetic", "question": "What is 2 plus 2?",
         "answer_options": '{"A":"3","B":"4"}', "correct_answer": "B",
@@ -406,7 +425,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
 def test_image_upload_transform_preview_review_and_archive(workbench):
     from PIL import Image, ImageDraw
 
-    page, evidence, scratch = workbench
+    page, evidence, scratch, _ = workbench
     check(page, "radio", "All settings")
     image = Image.new("RGB", (96, 64), "white")
     draw = ImageDraw.Draw(image)
@@ -467,7 +486,7 @@ def test_real_model_failure_history_and_resume_preserve_completed_requests(workb
     """Inject one HTTP failure; both successful answers still come from the real model."""
     from chameleon.kernel import BenchmarkKernel
 
-    page, evidence, scratch = workbench
+    page, evidence, scratch, _ = workbench
     requests = []
 
     class OneFailureProxy(BaseHTTPRequestHandler):
@@ -555,3 +574,104 @@ def test_real_model_failure_history_and_resume_preserve_completed_requests(workb
         proxy.shutdown()
         proxy.server_close()
         thread.join(timeout=10)
+
+
+def test_uploaded_wizard_and_encrypted_keys_survive_server_restart(workbench):
+    """Restart the actual Streamlit process using the same persistent workspace."""
+    from PIL import Image
+    from chameleon.storage import DraftStore
+
+    page, evidence, scratch, restart = workbench
+    secret, passphrase = "restart-fixture-api-key", "release vault passphrase 123"
+    expander(page, "Encrypted API key storage")
+    enter(page, "Vault passphrase", passphrase)
+    enter(page, "Confirm vault passphrase", passphrase)
+    page.get_by_role("button", name="Create encrypted key vault", exact=True).click()
+    settled(page)
+    expander(page, "Encrypted API key storage")
+    select(page, "Saved-key provider", "Local / OpenAI-compatible")
+    enter(page, "Saved-key API base URL", ENDPOINT)
+    enter(page, "API key to save", secret)
+    page.get_by_role("button", name="Save API key", exact=True).click()
+    settled(page)
+    expander(page, "Encrypted API key storage")
+    expect(page.get_by_label("API key to save", exact=True)).to_have_value("")
+    expander(page, "Encrypted API key storage", False)
+
+    image_path = scratch / "red.png"
+    Image.new("RGB", (24, 24), "red").save(image_path)
+    csv_path = scratch / "persistent-questions.csv"
+    pd.DataFrame([{"question_id": "q1", "question": "What color is this square?",
+        "answer_options": '{"A":"Red","B":"Blue"}', "correct_answer": "A",
+        "asset_path": "red.png", "invariants": "Keep the red square visible."}]).to_csv(csv_path, index=False)
+    select(page, "Modality", "Images")
+    upload(page, "Questions CSV", csv_path)
+    upload(page, "Assets referenced by asset_path (files or ZIP)", image_path)
+    enter(page, "Project name", "persistent-wizard")
+    page.get_by_role("button", name="Continue to model connections", exact=True).click()
+    settled(page)
+    select(page, "Target provider", "Local / OpenAI-compatible")
+    enter(page, "Target API base URL", ENDPOINT)
+    enter(page, "Target model name", MODEL)
+    page.get_by_role("button", name="Continue to experiment settings", exact=True).click()
+    settled(page)
+    check(page, "radio", "Custom μ grid")
+    enter(page, "μ values", "0.5,1")
+    enter(page, "Variants per question per nonzero μ (N)", "2")
+    select(page, "What changes?", "Asset only")
+    select(page, "Asset distortion", "Reduced brightness")
+    store = DraftStore(scratch / "Projects")
+    before = store.load()
+    assert before["state"]["setup_step"] == 2
+    assert before["state"]["new_variants"] == 2
+    assert {item["name"] for item in before["uploads"]} == {csv_path.name, image_path.name}
+    for path in (scratch / "Projects" / ".chameleon").rglob("*"):
+        if path.is_file():
+            content = path.read_bytes()
+            assert secret.encode() not in content and passphrase.encode() not in content
+
+    restart(page)
+    expect(page.get_by_text("Setup draft restored locally", exact=False)).to_be_visible()
+    expect(page.get_by_label("μ values", exact=True)).to_have_value("0.5,1")
+    expect(page.get_by_label("Variants per question per nonzero μ (N)", exact=True)).to_have_value("2")
+    expander(page, "1 · Questions and modality")
+    expect(page.get_by_text("Using saved questions file: " + csv_path.name, exact=True)).to_be_visible()
+    expect(page.get_by_text("Using saved assets: red.png", exact=True)).to_be_visible()
+    expander(page, "1 · Questions and modality", False)
+    expander(page, "Encrypted API key storage")
+    expect(page.get_by_role("button", name="Unlock saved keys", exact=True)).to_be_visible()
+    enter(page, "Vault passphrase", "wrong passphrase 123")
+    page.get_by_role("button", name="Unlock saved keys", exact=True).click()
+    settled(page)
+    expander(page, "Encrypted API key storage")
+    expect(page.get_by_text("Unable to unlock the vault.", exact=False)).to_be_visible()
+    enter(page, "Vault passphrase", passphrase)
+    page.get_by_role("button", name="Unlock saved keys", exact=True).click()
+    settled(page)
+    expander(page, "Encrypted API key storage")
+    select(page, "Saved-key provider", "Local / OpenAI-compatible")
+    enter(page, "Saved-key API base URL", ENDPOINT)
+    expect(page.get_by_text("A key is saved for this exact provider and endpoint.", exact=True)).to_be_visible()
+    enter(page, "Saved-key API base URL", "http://127.0.0.1:9876/v1")
+    expect(page.get_by_text("No saved key for this provider and endpoint.", exact=True)).to_be_visible()
+    enter(page, "Saved-key API base URL", ENDPOINT)
+    page.get_by_role("button", name="Lock saved keys", exact=True).click()
+    settled(page)
+    expander(page, "Encrypted API key storage", False)
+    page.get_by_role("button", name="Continue to review and create", exact=True).click()
+    settled(page)
+    page.get_by_role("button", name="Create project", exact=True).click()
+    expect(page.get_by_text("persistent-wizard is selected.", exact=False)).to_be_visible()
+    settled(page)
+    assert store.load() is None
+    tab(page, "Settings · μ & models")
+    expect(page.get_by_label("μ grid", exact=True)).to_have_value("0, 0.5, 1")
+    expect(page.get_by_label("Variants per nonzero μ (N)", exact=True)).to_have_value("2")
+    assert store.load() is None
+    restart(page)
+    assert store.load() is None
+    expect(page.get_by_text("Using saved questions file:", exact=False)).to_have_count(0)
+    (evidence / "restart-result.json").write_text(json.dumps({"process_restarts": 2, "restored_uploads": 2,
+        "restored_step": 2, "restored_variants": 2, "vault_locked_after_restart": True,
+        "wrong_passphrase_rejected": True, "endpoint_scope_verified": True,
+        "plaintext_secret_absent": True, "draft_cleared_after_create_and_restart": True}, indent=2), encoding="utf-8")
