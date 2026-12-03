@@ -55,7 +55,7 @@ class MediaTests(unittest.TestCase):
         }])
 
     def project(self, modality, asset, transform, axis="media", **kwargs):
-        return self.kernel.create_project(self.data(asset), modality + "_test", "test-model", [0, .5, 1],
+        return self.kernel.create_project(self.data(asset), modality + "_test", "test-model", [0, .5, 1], variants=1,
                                          modality=modality, provider="python", experiment={"axis": axis, "transform": transform}, **kwargs)
 
     def test_image_transform_is_reproducible_and_preserves_dimensions(self):
@@ -132,7 +132,7 @@ class MediaTests(unittest.TestCase):
 
         output = self.kernel.evaluate(project, answer_fn=answer)
         score = json.loads(output["score"].read_text())
-        self.assertEqual(score["chameleon_score"], 100)
+        self.assertAlmostEqual(score["chameleon_score"], 100)
         self.assertEqual(len(calls), 3)
         self.assertEqual(len({str(asset) for _, asset in calls}), 3)
         self.assertTrue(output["report"].is_file())
@@ -146,7 +146,7 @@ class MediaTests(unittest.TestCase):
                 self.assertTrue(data.loc[data.miu.ne(0), "asset_sha256"].ne(data.original_asset_sha256.iloc[0]).all())
                 self.kernel.review_variants(project, reviewer="Expert", reason="Task remains answerable with the same key.")
                 output = self.kernel.evaluate(project, answer_fn=lambda q, c, a: "A")
-                self.assertEqual(json.loads(output["score"].read_text())["chameleon_score"], 100)
+                self.assertAlmostEqual(json.loads(output["score"].read_text())["chameleon_score"], 100)
 
     def test_changed_asset_bytes_are_rejected_before_target_requests(self):
         project = self.project("image", self.image(), "brightness")
@@ -175,7 +175,7 @@ class MediaTests(unittest.TestCase):
 
         for axis in ("question", "joint"):
             with self.subTest(axis=axis):
-                project = self.kernel.create_project(self.data(self.image()), axis, "test-model", [0, 1], modality="image",
+                project = self.kernel.create_project(self.data(self.image()), axis, "test-model", [0, 1], variants=1, modality="image",
                                                      provider="python", experiment={"axis": axis, "transform": "brightness"})
                 with patch("chameleon.models.providers.create_target_adapter", return_value=Rewriter()):
                     result = self.kernel.generate_variants(project, model="rewriter", provider="openai", api_key="test-not-live")
@@ -203,7 +203,7 @@ class MediaTests(unittest.TestCase):
         self.assertEqual({tuple(info["audio_sha256"]) for info in metadata}, {tuple(metadata[0]["audio_sha256"])})
         self.kernel.review_variants(project, reviewer="Video expert", reason="All events remain visible in the complete video.")
         result = self.kernel.evaluate(project, answer_fn=lambda q, c, a: "A")
-        self.assertEqual(json.loads(result["score"].read_text())["chameleon_score"], 100)
+        self.assertAlmostEqual(json.loads(result["score"].read_text())["chameleon_score"], 100)
 
 
 if __name__ == "__main__":

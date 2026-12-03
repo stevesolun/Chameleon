@@ -15,6 +15,8 @@ from chameleon.core.datasets import normalize_original_data
 from chameleon.media.assets import local_asset, project_asset, read_variants, sha256_file
 from chameleon.media.transforms import normalize_experiment, transform_asset, validate_asset
 
+MAX_MEDIA_ATTEMPTS = 3
+
 
 class MediaModule:
     def __init__(self, modality):
@@ -115,7 +117,9 @@ class MediaModule:
                         "question_id": question.question_id, "subject": question.subject,
                         "question_text": question.question, "distorted_question": question.question if not question_mu else "",
                         "options_json": question.answer_options, "answer": question.correct_answer,
-                        "distortion_id": f"{question.question_id}_d{slot}_m{level:g}", "miu": level,
+                        "distortion_id": f"{question.question_id}_d{slot}_m{float(level)!r}", "miu": level,
+                        "trial_index": slot + 1 if level else 0,
+                        "trial_index_source": "generated_slot_v1",
                         "question_mu": question_mu, "media_mu": media_mu,
                         "axis": settings["axis"] if level else "baseline", "modality": self.module_id,
                         "benchmark_module": self.module_id, "invariants": question.invariants,
@@ -184,7 +188,12 @@ class MediaModule:
         data = data.copy()
         for column in ("miu", "question_mu", "media_mu"):
             if column in data:
-                data[column] = pd.to_numeric(data[column], errors="coerce")
+                try:
+                    # pandas' fast string parser can round adjacent float μ
+                    # values together. Python float preserves CSV round trips.
+                    data[column] = data[column].map(float)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Every {column} must be a number between 0 and 1.") from exc
         data = self._validate_anchors(project, data, question_ids)
         data = validate_benchmark_data(data, allow_incomplete=allow_incomplete)
         settings = self._settings(project)
@@ -246,6 +255,7 @@ class MediaModule:
         return data
 
     def generate_variants(self, project, *, model, api_key=None, provider="openai", base_url=None, progress_callback=None):
+        from chameleon.core.design import ensure_trial_indices
         from chameleon.distortion.generator import _checkpoint_version, _rewrite, _write_checkpoint
         from chameleon.models.providers import create_target_adapter, normalize_provider, PROVIDER_SPECS
         originals = self._originals(project)
@@ -257,13 +267,21 @@ class MediaModule:
         if path.exists():
             data = read_variants(path)
             for col in ("miu", "question_mu", "media_mu"):
-                data[col] = pd.to_numeric(data[col], errors="coerce")
+                data[col] = data[col].map(float)
             data = self._validate_anchors(project, data)
-            if set(data.distortion_id) != set(expected.distortion_id) or data.distortion_id.duplicated().any():
+            # Keep earlier checkpoints resumable when their six-significant-
+            # digit IDs were unambiguous. New slots always use exact float IDs.
+            legacy_ids = {
+                f"{row.distortion_id.rsplit('_m', 1)[0]}_m{row.miu:g}"
+                for row in expected.itertuples(index=False)
+            }
+            if (set(data.distortion_id) not in (set(expected.distortion_id), legacy_ids)
+                    or data.distortion_id.duplicated().any()):
                 raise ValueError("Saved variant slots differ from this experiment. Import a reviewed table or reset variants before regenerating.")
             for row in data.itertuples(index=False):
                 if row.asset_path:
                     project_asset(project, row.asset_path, row.asset_sha256)
+        data = ensure_trial_indices(data, variants=project.config.distortion_config.distortions_per_question)
         questions_needed = data.question_mu.gt(0) & data.distorted_question.astype(str).str.strip().eq("")
         if questions_needed.any():
             if provider == "mistral":
@@ -282,9 +300,10 @@ class MediaModule:
                     if not level:
                         continue
                     used_words = set(level_rows.distorted_question.astype(str).str.strip().str.casefold()) - {""}
-                    used_media = set()
-                    for slot, index in enumerate(level_rows.index):
+                    used_media = set(level_rows.asset_sha256.astype(str)) - {""}
+                    for index in level_rows.index:
                         record = data.loc[index]
+                        slot = int(record.trial_index) - 1
                         provenance = json.loads(record.provenance_json)
                         row_errors = []
                         try:
@@ -294,16 +313,32 @@ class MediaModule:
                             # and wording repair even when rewriting fails.
                             if record.media_mu and not record.asset_path:
                                 source = project_asset(project, record.original_asset_path, record.original_asset_sha256)
-                                seed_text = f"{settings['seed']}:{qid}:{slot}"
-                                seed = int.from_bytes(hashlib.sha256(seed_text.encode()).digest()[:4], "big")
                                 filename = hashlib.sha256(record.distortion_id.encode()).hexdigest()[:24] + suffix
-                                destination = project.project_dir / "media_assets" / (uuid4().hex + "-" + filename)
-                                detail = transform_asset(source, destination, self.module_id, settings["transform"], float(level), seed, settings["parameters"])
-                                detail["experiment_seed"] = settings["seed"]
-                                digest = sha256_file(destination)
-                                if digest in used_media:
-                                    destination.unlink(missing_ok=True)
-                                    raise ValueError("Duplicate media variants at one μ. Reduce variant count or choose another transform.")
+                                for attempt in range(MAX_MEDIA_ATTEMPTS):
+                                    seed_text = f"{settings['seed']}:{qid}:{slot}"
+                                    if attempt:
+                                        seed_text += f":retry:{attempt}"
+                                    seed = int.from_bytes(hashlib.sha256(seed_text.encode()).digest()[:4], "big")
+                                    destination = project.project_dir / "media_assets" / (uuid4().hex + "-" + filename)
+                                    try:
+                                        detail = transform_asset(source, destination, self.module_id, settings["transform"], float(level), seed, settings["parameters"])
+                                    except ValueError as exc:
+                                        # Quantized pixels/samples can collapse
+                                        # a valid strength to a no-op. Try a
+                                        # different reproducible seed, bounded.
+                                        if attempt + 1 < MAX_MEDIA_ATTEMPTS and any(
+                                                reason in str(exc) for reason in ("did not change", "unchanged bytes")):
+                                            continue
+                                        raise
+                                    detail["experiment_seed"] = settings["seed"]
+                                    detail["variant_attempt"] = attempt + 1
+                                    digest = sha256_file(destination)
+                                    if digest in used_media and settings["axis"] != "joint":
+                                        destination.unlink(missing_ok=True)
+                                        if attempt + 1 < MAX_MEDIA_ATTEMPTS:
+                                            continue
+                                        raise ValueError(f"Duplicate media variants at one μ after {MAX_MEDIA_ATTEMPTS} attempts. Reduce variant count or choose another transform.")
+                                    break
                                 immutable = destination.parent / (digest + suffix)
                                 if immutable.exists():
                                     destination.unlink()
@@ -353,11 +388,13 @@ class MediaModule:
     def evaluate(self, project, *, data=None, model=None, provider=None, base_url=None, api_key=None,
                  answer_fn=None, progress_callback=None, require_review=True):
         from chameleon.benchmark import write_benchmark_report
-        from chameleon.evaluation.direct import _model_answer
+        from chameleon.models.answers import ANSWER_PARSER_VERSION, parse_choice
         from chameleon.models.multimodal import create_multimodal_adapter
         from chameleon.core.experiment import validate_review_bindings
+        from chameleon.core.experiment import get_experiment_settings
 
         target = project.get_user_config().get("target_model", {})
+        answer_policy = get_experiment_settings(project).get("scoring", {}).get("answer_policy", "strict")
         if provider is None:
             if answer_fn is not None:
                 provider = "python"
@@ -389,14 +426,17 @@ class MediaModule:
                 options = json.loads(row.options_json)
                 asset = project_asset(project, row.asset_path, row.asset_sha256)
                 record = {"target_model_name": model, "target_model_answer": "", "raw_model_answer": "", "is_correct": None,
-                          "evaluation_status": "api_error", "evaluation_error": ""}
+                          "evaluation_status": "api_error", "evaluation_error": "", "answer_format_valid": None,
+                          "answer_parse_status": "not_evaluated"}
                 try:
                     raw = adapter(row.distorted_question, options, [{"path": str(asset), "sha256": row.asset_sha256}])
                     if not isinstance(raw, str):
                         raise TypeError("Target adapter must return a string.")
-                    answer = _model_answer(raw, options)
+                    parsed = parse_choice(raw, options, answer_policy)
+                    answer = parsed.label
                     record.update(raw_model_answer=raw, target_model_answer=answer, is_correct=answer == row.answer,
-                                  evaluation_status="completed" if answer else "invalid_answer")
+                                  evaluation_status="completed" if answer else "invalid_answer",
+                                  answer_format_valid=parsed.format_compliant, answer_parse_status=parsed.status)
                 except Exception as exc:
                     record["evaluation_error"] = type(exc).__name__
                 records.append(record)
@@ -405,6 +445,9 @@ class MediaModule:
         for column in records[0]:
             result[column] = [record[column] for record in records]
         result["is_correct"] = pd.array(result.is_correct, dtype="boolean")
+        result["answer_format_valid"] = pd.array(result.answer_format_valid, dtype="boolean")
+        result["answer_policy"] = answer_policy
+        result["answer_parser_version"] = ANSWER_PARSER_VERSION
         result["target_provider"] = adapter.metadata.get("provider", provider)
         result["adapter"] = adapter.metadata.get("adapter", "multimodal")
         result["routed_model"] = adapter.metadata.get("routed_model", model)
@@ -412,7 +455,8 @@ class MediaModule:
         result["generation_settings"] = adapter.metadata.get("generation_settings", "Independent multimodal requests")
         result["evaluated_at"] = datetime.now(timezone.utc).isoformat()
         result["response_source"] = "target_evaluation"
-        result.attrs["run_metadata"] = {**adapter.metadata, "experiment": self._settings(project), "modality": self.module_id}
+        result.attrs["run_metadata"] = {**adapter.metadata, "experiment": self._settings(project), "modality": self.module_id,
+                                        "answer_policy": answer_policy, "answer_parser_version": ANSWER_PARSER_VERSION}
         from chameleon.core.experiment import get_experiment_settings
         result.attrs["experiment_settings"] = get_experiment_settings(project)
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]

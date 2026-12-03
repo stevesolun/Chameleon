@@ -18,6 +18,7 @@ from chameleon.models.providers import (
     create_target_adapter,
     validate_endpoint,
 )
+from chameleon.models.answers import ANSWER_PARSER_VERSION, ANSWER_POLICIES, parse_choice
 
 
 def _text(value) -> str:
@@ -26,6 +27,19 @@ def _text(value) -> str:
     if isinstance(value, (float, np.floating)) and np.isnan(value):
         return ""
     return str(value).strip()
+
+
+def _float_or_nan(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return np.nan
+
+
+def _level_token(value):
+    value = float(value)
+    short = format(value, "g")
+    return short if float(short) == value else repr(value)
 
 
 def _options(value, location: str) -> Dict[str, str]:
@@ -87,7 +101,7 @@ def validate_benchmark_data(df: pd.DataFrame, *, allow_incomplete: bool = False)
                 message += " Fill every missing rewrite before reviewing or evaluating; wording edits can be saved one at a time."
             raise ValueError(message)
     result["answer"] = result["answer"].str.upper()
-    result["miu"] = pd.to_numeric(result["miu"], errors="coerce")
+    result["miu"] = result["miu"].map(_float_or_nan)
     if not (np.isfinite(result["miu"]) & result["miu"].between(0, 1)).all():
         raise ValueError("Every miu must be a finite number between 0 and 1.")
     levels = set(result["miu"])
@@ -107,7 +121,7 @@ def validate_benchmark_data(df: pd.DataFrame, *, allow_incomplete: bool = False)
         if not media_columns <= set(result):
             raise ValueError("Media benchmarks require columns: " + ", ".join(sorted(media_columns)))
         for column in ("question_mu", "media_mu"):
-            result[column] = pd.to_numeric(result[column], errors="coerce")
+            result[column] = result[column].map(_float_or_nan)
             if not (np.isfinite(result[column]) & result[column].between(0, 1)).all():
                 raise ValueError(f"Every {column} must be a finite number between 0 and 1.")
         for column in ("asset_sha256", "original_asset_sha256"):
@@ -159,7 +173,7 @@ def validate_benchmark_data(df: pd.DataFrame, *, allow_incomplete: bool = False)
     if "distortion_id" not in result:
         indexes = result.groupby(["question_id", "miu"], sort=False).cumcount()
         result["distortion_id"] = [
-            f"{qid}_d{idx}_m{level:g}"
+            f"{qid}_d{idx}_m{_level_token(level)}"
             for qid, idx, level in zip(result["question_id"], indexes, result["miu"])
         ]
     else:
@@ -181,6 +195,11 @@ def validate_benchmark_data(df: pd.DataFrame, *, allow_incomplete: bool = False)
         raise ValueError("semantic_review must be approved, rejected, or unreviewed for variants.")
     if result.loc[result["miu"].ne(0), "semantic_review"].eq("baseline").any():
         raise ValueError("Only μ=0 may have baseline review status.")
+    if "trial_index" in result:
+        # Validate supplied identity before review or any target request. Never
+        # postpone malformed trial detection until the reporting stage.
+        from chameleon.core.design import ensure_trial_indices
+        result = ensure_trial_indices(result)
     return result
 
 
@@ -206,12 +225,9 @@ def run_direct_project(
     )
 
 
-def _model_answer(raw: str, options: Dict[str, str]) -> str:
-    # A strict format requirement makes ambiguous/multiple answers observable.
-    # Accept harmless presentation punctuation without interpreting explanations.
-    candidate = raw.strip().upper()
-    match = re.fullmatch(r"[\s`*\[\(]*([A-H])[\s`*\]\)\.:]*", candidate)
-    return match.group(1) if match and match.group(1) in options else ""
+def _model_answer(raw: str, options: Dict[str, str], answer_policy: str = "strict") -> str:
+    """Compatibility wrapper; historical callers keep strict label parsing."""
+    return parse_choice(raw, options, answer_policy).label
 
 
 def evaluate_dataframe(
@@ -222,6 +238,7 @@ def evaluate_dataframe(
     answer_fn: Optional[Callable[[str, Dict[str, str]], str]] = None,
     progress_callback: Optional[Callable[[int, int], None]] = None,
     provider: str = "openai",
+    answer_policy: str = "strict",
 ) -> pd.DataFrame:
     """Evaluate rows through a provider adapter or Python callable.
 
@@ -231,6 +248,8 @@ def evaluate_dataframe(
     Invalid model output counts as an incorrect format response, separately
     identified from transport failures. Credentials are never put into results.
     """
+    if answer_policy not in ANSWER_POLICIES:
+        raise ValueError("answer_policy must be strict or choice.")
     result = validate_benchmark_data(df)
     for column in ("modality", "benchmark_module"):
         if column in result and result[column].ne("text").any():
@@ -255,17 +274,22 @@ def evaluate_dataframe(
                 "is_correct": None,
                 "evaluation_status": "api_error",
                 "evaluation_error": "",
+                "answer_format_valid": None,
+                "answer_parse_status": "not_evaluated",
             }
             try:
                 raw = adapter(row["distorted_question"], options)
                 if not isinstance(raw, str):
                     raise TypeError("Target adapter must return a string")
-                answer = _model_answer(raw, options)
+                parsed = parse_choice(raw, options, answer_policy)
+                answer = parsed.label
                 record.update(
                     raw_model_answer=raw,
                     target_model_answer=answer,
                     is_correct=answer == row["answer"],
                     evaluation_status="completed" if answer else "invalid_answer",
+                    answer_format_valid=parsed.format_compliant,
+                    answer_parse_status=parsed.status,
                 )
             except Exception as exc:
                 # SDK messages may contain headers/URLs; store only the class name.
@@ -278,6 +302,9 @@ def evaluate_dataframe(
     for column in records[0]:
         result[column] = [record[column] for record in records]
     result["is_correct"] = pd.array(result["is_correct"], dtype="boolean")
+    result["answer_format_valid"] = pd.array(result["answer_format_valid"], dtype="boolean")
+    result["answer_policy"] = answer_policy
+    result["answer_parser_version"] = ANSWER_PARSER_VERSION
     result["prompt_version"] = PROMPT_VERSION
     result["evaluated_at"] = datetime.now(timezone.utc).isoformat()
     result["response_source"] = "target_evaluation"
@@ -285,5 +312,6 @@ def evaluate_dataframe(
     result["target_provider"] = adapter.metadata["provider"]
     result["routed_model"] = adapter.metadata.get("routed_model", model)
     result["generation_settings"] = adapter.metadata["generation_settings"]
-    result.attrs["run_metadata"] = dict(adapter.metadata)
+    result.attrs["run_metadata"] = {**adapter.metadata, "answer_policy": answer_policy,
+                                    "answer_parser_version": ANSWER_PARSER_VERSION}
     return result

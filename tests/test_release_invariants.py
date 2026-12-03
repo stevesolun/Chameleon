@@ -39,7 +39,7 @@ class ReleaseInvariantTests(unittest.TestCase):
             "invariants": "There are exactly three samples; perturbations retain all rows.",
         }])
         project = self.kernel.create_project(
-            originals, "measurements", "fixture-target", [0, .5, 1], modality="time_series",
+            originals, "measurements", "fixture-target", [0, .5, 1], variants=1, modality="time_series",
             provider="python", experiment={"axis": "media", "transform": "jitter", "seed": 7},
         )
         self.assertEqual(self.kernel.generate_variants(project)["status"], "complete")
@@ -54,7 +54,7 @@ class ReleaseInvariantTests(unittest.TestCase):
             ("002", "What is 1 plus 2?", "3", "4"),
             ("003", "What is 3 plus 3?", "6", "7"),
         )])
-        project = self.kernel.create_project(originals, "partial", "fixture-generator", [0, .5, 1],
+        project = self.kernel.create_project(originals, "partial", "fixture-generator", [0, .5, 1], variants=1,
                                             provider="openai-compatible", base_url="http://localhost:1234/v1")
         from chameleon.models.providers import TargetAdapter
         # Two valid stems, four slots exhausted after three rejected responses.
@@ -222,7 +222,7 @@ class ReleaseInvariantTests(unittest.TestCase):
             "question_id": "001", "question": "What is 2 plus 2?",
             "answer_options": '{"A":"4","B":"5"}', "correct_answer": "A",
         }])
-        project = self.kernel.create_project(originals, "attribution", "fixture-target", [0, .5, 1], provider="python")
+        project = self.kernel.create_project(originals, "attribution", "fixture-target", [0, .5, 1], variants=1, provider="python")
         rows = pd.DataFrame([{
             "question_id": "001", "question_text": "What is 2 plus 2?", "options_json": '{"A":"4","B":"5"}',
             "answer": "A", "miu": mu, "distortion_id": f"001-{mu}",
@@ -262,7 +262,7 @@ class ReleaseInvariantTests(unittest.TestCase):
             "answer_options": '{"A":"Three","B":"Four"}', "correct_answer": "A",
             "asset_path": str(self.numeric_asset()), "invariants": "Exactly three sample rows remain.",
         }])
-        project = self.kernel.create_project(originals, "media-edit", "fixture-target", [0, 1],
+        project = self.kernel.create_project(originals, "media-edit", "fixture-target", [0, 1], variants=1,
                                             modality="sensor", experiment={"axis": "joint", "transform": "jitter"})
 
         class Rewriter:

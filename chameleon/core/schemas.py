@@ -136,7 +136,14 @@ class DistortionEngineConfig(BaseModel):
 class DistortionConfig(BaseModel):
     """Configuration for distortion generation."""
     miu_values: List[float] = Field(default_factory=lambda: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
-    distortions_per_question: int = Field(default=10, ge=1, le=100)
+    distortions_per_question: int = Field(default=10, ge=1)
+
+    @field_validator('distortions_per_question', mode='before')
+    @classmethod
+    def validate_variant_count(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Variants per nonzero μ must be an integer of at least 1.")
+        return value
     
     # Distortion engine configuration
     engine: DistortionEngineConfig = Field(default_factory=DistortionEngineConfig)

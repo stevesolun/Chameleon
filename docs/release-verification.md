@@ -32,7 +32,9 @@ python -m pytest tests/browser -v -s
 ```
 
 The first command exercises three original questions at μ = 0, 0.5 and 1,
-one variant per nonzero level, through the normal CLI. It retains the actual
+two variants per nonzero level, through the normal CLI: **15 target responses**.
+This small release fixture explicitly overrides the product defaults of ten
+nonzero μ levels and ten variants per level. It retains the actual
 model-generated drafts, checks checkpoint resume and review enforcement, and
 saves evaluation outputs and terminal reports. The raw drafts are preserved
 before review. Exact previously inspected equivalent rewrites are retained;
@@ -42,6 +44,13 @@ records every retained draft and every correction. The final run requires
 approved wording and complete real inference, without claiming that the tiny
 model produced every final rewrite. Unknown new wording is never automatically
 given semantic approval.
+
+The script independently recomputes each trial's accuracy, the median at each
+μ, and the final uniformly weighted score from the saved responses. It also
+writes `answer-policy-comparison.json`: strict and choice-aware parsing of those
+identical raw responses, with no additional inference. Formatting failures stay
+visible even when a verbose but unambiguous choice receives correctness credit.
+See [the score calculation](scoring.md) for formulas and a worked example.
 
 The browser journey uploads questions, creates a project, changes settings,
 generates actual model drafts, edits and reviews wording, imports a changed
@@ -55,7 +64,8 @@ reviews the result and archives drafts when the experiment changes.
 | --- | --- |
 | CLI | Every command's help, entrypoint, settings, validation, generation, resume, review/import/export, connection, evaluation, terminal/JSON reports, cancellation and project deletion |
 | Review integrity | Baseline, choices and answer keys stay fixed; edited content loses approval; rejected/unreviewed variants are blocked by default |
-| Scoring | Question balancing, confidence intervals, coverage, failed-request score withholding, fingerprints and retained earlier reports |
+| Experiment design | Mandatory baseline; default 10 nonzero μ levels × N=10; explicit/range/seeded-random grids; more than 1,000 levels and N above 100; persistent trial slots reused across models |
+| Scoring | Independent trial-median arithmetic, per-μ means/medians/counts/contributions, selected aggregation and weights, cluster-bootstrap confidence intervals, format compliance, coverage, fingerprints and retained earlier reports |
 | Dashboard | Streamlit widget journeys plus actual Chromium uploads, clicks, downloads and local-model HTTP requests |
 | Media | Every implemented transform and each question/media/joint axis using actual image, PCM WAV, FFmpeg video and numeric CSV assets |
 | Provider adapters | SDK serialization, routing, credential isolation, unsupported transport rejection; real local OpenAI-compatible inference |
@@ -70,7 +80,7 @@ the Docker release job includes it and runs these tests without that omission.
 
 GitHub Actions retains the `real-model-release-evidence` artifact for 30 days:
 model identity and hashes, original/generated/reviewed CSVs, command transcript,
-raw target responses, score JSON, Markdown reports, browser screenshots and
+raw target responses, score JSON, answer-policy comparison, Markdown reports, browser screenshots and
 Playwright traces. Keep or download these artifacts when publishing a release.
 
 ## What a passing gate means

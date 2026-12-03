@@ -21,15 +21,15 @@ and inference server separately. Retain the artifact directory even on failure.
 | Journey or action | Check |
 | --- | --- |
 | Download template, upload question CSV | Actual browser download and file upload |
-| Choose custom μ grid, save experiment | Browser controls and saved settings |
+| Choose custom μ grid, N=2 and scoring settings | Browser controls, sample-count plan and saved settings |
 | Select local endpoint and exact model ID | Browser creation and HTTP requests |
 | Generate variants | Actual model call; original draft CSV retained |
-| Review baseline and nonzero variant | Locked baseline, selected row, editable rewrite |
+| Review baseline and two nonzero trials | Locked baseline, selected row, distinct editable rewrites |
 | Save wording, reject, approve | Exact authored arithmetic fixture, bound decisions |
 | Download and import variants | Actual file controls; changed import loses old approval |
 | Test connection | Actual local-model request |
 | Evaluation consent and run | Disabled gate followed by actual model evaluation |
-| Results and complete-run download | Coverage, model ID, score, CSV and ZIP contents |
+| Results and complete-run download | Coverage, model ID, per-μ trial medians and score contributions, CSV and ZIP contents |
 | Upload image manifest plus ZIP assets | Actual browser upload and project creation |
 | Select asset-only brightness transform | Real Pillow transform; distinct content hashes |
 | Inspect paired image previews | Both original and transformed image widgets present |
@@ -37,13 +37,15 @@ and inference server separately. Retain the artifact directory even on failure.
 | Change μ with existing variants | Refusal before archive consent, successful archive after |
 | Invalid input, connection and generation recovery | `tests/test_ui_release.py` AppTest journeys |
 | All six modality settings | AppTest axis, parameter and transform controls |
+| Explicit/range/random μ and configurable repetitions | AppTest defaults, uncapped counts, reproducible grid and configuration persistence |
 | Credential destination switching | Existing `tests/test_ui.py` AppTest journeys |
 
 Generated wording is never automatically claimed to preserve semantics. The
 browser test saves the untouched model draft, then explicitly edits a known
 arithmetic paraphrase and records a fixture reviewer before evaluation. This
 exercises the same correction and approval steps a user performs. The separate
-model release script measures untouched generated variants as provisional data.
+model release script retains generated drafts and a ledger of reviewed
+corrections, then evaluates that approved corpus through the actual model.
 
 A high score is **not** a release-test assertion. Model mistakes and malformed
 answers are valid benchmark findings. Missing requests, incorrect provenance,

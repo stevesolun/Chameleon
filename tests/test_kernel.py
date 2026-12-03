@@ -115,7 +115,8 @@ class TestKernel(unittest.TestCase):
         project.update_user_config({"target_model": {"name": "updated-model"}})
 
         def offline(frame, **kwargs):
-            return evaluate_dataframe(frame, kwargs["model"], answer_fn=lambda q, o: "B")
+            return evaluate_dataframe(frame, kwargs["model"], answer_fn=lambda q, o: "B",
+                                      answer_policy=kwargs["answer_policy"])
 
         with patch("chameleon.evaluation.direct.evaluate_dataframe", side_effect=offline) as evaluator:
             reviewed = self.kernel.review_variants(project, variants(), reviewer="Tester", reason="Same arithmetic question")
@@ -123,6 +124,7 @@ class TestKernel(unittest.TestCase):
             self.assertEqual(evaluator.call_args.kwargs["provider"], "openai-compatible")
             self.assertEqual(evaluator.call_args.kwargs["base_url"], "http://localhost:8000/v1")
             self.assertEqual(evaluator.call_args.kwargs["model"], "updated-model")
+            self.assertEqual(evaluator.call_args.kwargs["answer_policy"], "choice")
             self.kernel.evaluate(project, reviewed, provider="openai")
             self.assertEqual(evaluator.call_args.kwargs["provider"], "openai")
             self.assertIsNone(evaluator.call_args.kwargs["base_url"])
@@ -139,7 +141,15 @@ class TestKernel(unittest.TestCase):
     def test_missing_reviews_block_target_before_any_request(self):
         project = self.project()
         calls = []
+        unreviewed = self.kernel.save_variants(project, variants(False))
         with self.assertRaisesRegex(ValueError, "Approve every variant"):
+            self.kernel.evaluate(project, unreviewed, answer_fn=lambda *args: calls.append(args))
+        self.assertEqual(calls, [])
+
+    def test_missing_trial_assignments_block_target_before_any_request(self):
+        project = self.project()
+        calls = []
+        with self.assertRaisesRegex(ValueError, "trial_index assignments are persisted"):
             self.kernel.evaluate(project, variants(False), answer_fn=lambda *args: calls.append(args))
         self.assertEqual(calls, [])
 

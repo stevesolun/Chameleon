@@ -102,6 +102,8 @@ def _new_rows(originals, levels, variants_per_level):
             "answer": question.correct_answer,
             "distortion_id": f"{question.question_id}_d{slot}_m{level}",
             "miu": level,
+            "trial_index": slot + 1 if level else 0,
+            "trial_index_source": "generated_slot_v1",
             "distorted_question": "" if level else question.question,
             "semantic_review": "unreviewed" if level else "baseline",
         }
@@ -113,10 +115,15 @@ def _new_rows(originals, levels, variants_per_level):
 
 def _load_checkpoint(path, originals, expected):
     data = pd.read_csv(path, dtype=str, keep_default_na=False)
-    required = set(expected.columns) - {"semantic_review", "subject"}
+    required = set(expected.columns) - {"semantic_review", "subject", "trial_index", "trial_index_source"}
     if missing := required - set(data.columns):
         raise ValueError("Saved variants are missing columns: " + ", ".join(sorted(missing)))
-    data["miu"] = pd.to_numeric(data.miu, errors="coerce")
+    def exact_float(value):
+        try:
+            return float(value)
+        except (TypeError, ValueError, OverflowError):
+            return float("nan")
+    data["miu"] = data.miu.map(exact_float)
     keys = ["question_id", "miu"]
     if data.miu.isna().any() or not data.groupby(keys).size().equals(expected.groupby(keys).size()):
         raise ValueError("Saved variants do not match the original IDs, μ grid, and configured variant counts.")
@@ -125,6 +132,20 @@ def _load_checkpoint(path, originals, expected):
         raise ValueError("Saved variants must have a distinct distortion ID for each slot within a question and μ level.")
     if "semantic_review" not in data:
         data["semantic_review"] = "unreviewed"
+    if "trial_index" not in data:
+        # Legacy checkpoints have stable slot IDs/order but no explicit trials.
+        data["trial_index"] = data.groupby(keys, sort=False).cumcount() + 1
+        data.loc[data.miu.eq(0), "trial_index"] = 0
+        data["trial_index_source"] = "legacy_row_order_v1"
+    else:
+        data["trial_index"] = pd.to_numeric(data.trial_index, errors="coerce")
+    for _, group in data.groupby(keys):
+        expected_trials = {0} if group.miu.iloc[0] == 0 else set(range(1, len(group) + 1))
+        if set(group.trial_index) != expected_trials:
+            raise ValueError("Saved variants must have trial_index 0 for baseline and 1..N at each nonzero μ.")
+    data["trial_index"] = data.trial_index.astype(int)
+    if "trial_index_source" not in data:
+        data["trial_index_source"] = "explicit"
     baseline = data.miu.eq(0)
     data.loc[baseline, "semantic_review"] = "baseline"
     data.loc[~baseline & data.distorted_question.str.strip().eq(""), "semantic_review"] = "unreviewed"

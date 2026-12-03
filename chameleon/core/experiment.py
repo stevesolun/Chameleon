@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ INPUT_FIELDS = (
     "distortion_id", "subject", "modality", "axis", "question_mu", "media_mu",
     "asset_path", "asset_sha256", "original_asset_path", "original_asset_sha256",
     "invariants", "transform", "provenance_json",
+    "trial_index",
 )
 
 
@@ -30,6 +32,14 @@ def variant_fingerprint(row):
             value = ""
         if key in ("miu", "question_mu", "media_mu"):
             value = float(value)
+        elif key == "trial_index":
+            try:
+                number = Decimal(str(value))
+            except InvalidOperation as exc:
+                raise ValueError("trial_index must be a nonnegative integer.") from exc
+            if isinstance(value, bool) or not number.is_finite() or number < 0 or number != number.to_integral_value():
+                raise ValueError("trial_index must be a nonnegative integer.")
+            value = int(number)
         elif key in ("options_json", "provenance_json") and isinstance(value, str) and value:
             value = json.loads(value)
         elif not isinstance(value, (dict, list)):
@@ -148,9 +158,12 @@ def get_experiment_settings(project):
         **({"api_key_env": engine["api_key_env_var"]} if "api_key_env_var" in engine else {}),
     }, generator=True)
     from chameleon.models.multimodal import normalize_transport_settings
+    from chameleon.core.design import normalize_mu_generation, normalize_scoring
     transport = normalize_transport_settings(config.get("transport", {}))
     return {"modality": modality, "levels": levels, "variants": variants, **experiment,
-            "generator": generator, "target": target, "transport": transport}
+            "generator": generator, "target": target, "transport": transport,
+            "mu_generation": normalize_mu_generation(distortion.get("miu_generation"), levels=levels),
+            "scoring": normalize_scoring(config.get("scoring"))}
 
 
 def validate_design(levels, variants):
@@ -159,6 +172,6 @@ def validate_design(levels, variants):
     levels = sorted(set(float(v) for v in levels))
     if len(levels) < 2 or levels[0] != 0:
         raise ValueError("Include baseline μ=0 and at least one nonzero μ level.")
-    if isinstance(variants, bool) or not isinstance(variants, int) or not 1 <= variants <= 100:
-        raise ValueError("Variants per nonzero μ must be an integer from 1 to 100.")
+    if isinstance(variants, bool) or not isinstance(variants, int) or variants < 1:
+        raise ValueError("Variants per nonzero μ must be an integer of at least 1.")
     return levels, variants

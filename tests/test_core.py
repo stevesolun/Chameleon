@@ -50,10 +50,13 @@ class TestSchemas:
         with pytest.raises(ValidationError):
             DistortionConfig(miu_values=[value])
 
-    @pytest.mark.parametrize("count", [0, 101])
+    @pytest.mark.parametrize("count", [0, -1, True, 1.5])
     def test_invalid_variant_count_rejected(self, count):
         with pytest.raises(ValidationError):
             DistortionConfig(distortions_per_question=count)
+
+    def test_large_variant_count_is_not_arbitrarily_capped(self):
+        assert DistortionConfig(distortions_per_question=1001).distortions_per_question == 1001
 
     def test_batch_accuracy_excludes_unanswered_records(self):
         records = [

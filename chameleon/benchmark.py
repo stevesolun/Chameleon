@@ -16,6 +16,8 @@ import pandas as pd
 from chameleon.evaluation.direct import validate_benchmark_data
 
 SCORE_VERSION = "chameleon-balanced-v1"
+REPEATED_SCORE_VERSION = "chameleon-repeated-v2"
+FINGERPRINT_VERSION = "chameleon-inputs-v2"
 DESIGN_VERSION = "chameleon-experiment-v1"
 MEDIA_COLUMNS = [
     "asset_path", "asset_sha256", "original_asset_path", "original_asset_sha256",
@@ -29,7 +31,7 @@ def _safe_settings(settings):
     if not isinstance(settings, dict):
         raise ValueError("Experiment settings must be a JSON object.")
     allowed = {"axis", "transform", "seed", "parameters", "miu_values", "mu_values", "levels",
-               "distortions_per_question", "variants", "modality"}
+               "distortions_per_question", "variants", "modality", "scoring", "mu_generation"}
 
     def clean(value):
         if isinstance(value, dict):
@@ -72,7 +74,10 @@ def _design_rows(data):
     if "media_mu" not in result:
         result["media_mu"] = 0.0
     for column in ("question_mu", "media_mu"):
-        result[column] = pd.to_numeric(result[column], errors="coerce")
+        try:
+            result[column] = result[column].map(float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Every {column} must be finite and in [0, 1].") from exc
         if not (np.isfinite(result[column]) & result[column].between(0, 1)).all():
             raise ValueError(f"Every {column} must be finite and in [0, 1].")
     expected_axis = np.select(
@@ -155,6 +160,134 @@ def _condition_summary(data):
     return sorted(records, key=lambda item: (item["miu"], item["axis"]))
 
 
+def _scoring_settings(data):
+    from chameleon.core.design import normalize_scoring
+    settings = json.loads(data.experiment_settings_json.iloc[0]) if "experiment_settings_json" in data else {}
+    configured = settings.get("scoring")
+    scoring = normalize_scoring(configured)
+    if "answer_policy" in data:
+        policies = data.answer_policy.drop_duplicates().tolist()
+        if len(policies) != 1:
+            raise ValueError("Summarize one answer policy per run.")
+        if configured is not None and policies[0] != scoring["answer_policy"]:
+            raise ValueError("Recorded answer policy disagrees with this run's scoring settings.")
+        scoring = normalize_scoring({**scoring, "answer_policy": policies[0]})
+    # Project settings normalize a missing historical scoring block before the
+    # evaluation reaches this module. Version the numerical semantics, not
+    # whether equivalent defaults happened to be written into the run config.
+    legacy = scoring == {
+        "aggregation": "mean", "weighting": "severity", "answer_policy": "strict",
+    }
+    return scoring, legacy
+
+
+def _trial_matrices(data, levels, *, require_trials=False):
+    """Keep explicit trial assignments fixed when resampling original questions."""
+    matrices = {}
+    question_ids = sorted(data.question_id.unique())
+    has_trials = "trial_index" in data
+    if require_trials and not has_trials:
+        raise ValueError("Trial-median scoring requires saved trial_index values. Save/import the variants through the kernel before evaluating.")
+    if has_trials:
+        indexes = pd.to_numeric(data.trial_index, errors="coerce")
+        if not (np.isfinite(indexes) & indexes.ge(0) & indexes.eq(np.floor(indexes))).all():
+            raise ValueError("Every trial_index must be a nonnegative integer.")
+        if not indexes[data.miu.eq(0)].eq(0).all() or not indexes[data.miu.gt(0)].ge(1).all():
+            raise ValueError("Baseline trial_index is 0; nonzero μ trials start at 1.")
+        data = data.assign(trial_index=indexes.astype(int))
+        if data.duplicated(["question_id", "miu", "trial_index"]).any():
+            raise ValueError("Each question/μ/trial_index combination must be unique.")
+    for level, rows in data.groupby("miu", sort=True):
+        if level == 0:
+            matrix = rows.set_index("question_id")["is_correct"].reindex(question_ids).to_numpy(dtype=float, na_value=np.nan)[:, None]
+            matrices[level] = (matrix, [0])
+        elif has_trials:
+            matrix = rows.assign(_correct=rows.is_correct.astype("Float64")).pivot(
+                index="question_id", columns="trial_index", values="_correct",
+            ).reindex(index=question_ids)
+            labels = [int(value) for value in matrix.columns]
+            counts = rows.groupby("question_id").trial_index.nunique()
+            rectangular = (counts.eq(len(labels)).all() and len(counts) == len(question_ids)
+                           and labels == list(range(1, len(labels) + 1)))
+            if not rectangular:
+                if require_trials:
+                    raise ValueError("Trial-median scoring requires the same complete trial_index set 1..N for every question at each μ.")
+                continue
+            matrices[level] = (matrix.to_numpy(dtype=float, na_value=np.nan), labels)
+    return question_ids, matrices
+
+
+def _level_reducer(matrix, aggregation, counts=None):
+    """Aggregate a complete questions × trials matrix using a named rule."""
+    if counts is None:
+        counts = np.ones(matrix.shape[0], dtype=float)
+    denominator = float(counts.sum())
+    if aggregation == "question_median":
+        return float(np.dot(counts, np.median(matrix, axis=1)) / denominator)
+    trial_accuracies = np.dot(counts, matrix) / denominator
+    return float(np.median(trial_accuracies) if aggregation == "trial_median" else trial_accuracies.mean())
+
+
+def _level_details(data, levels, weights, scoring, matrices):
+    details = []
+    level_weights = dict(zip(levels, weights))
+    for level, rows in data.groupby("miu", sort=True):
+        weight = level_weights[level]
+        completed = int(rows.is_correct.notna().sum())
+        ready = completed == len(rows) and not rows.semantic_review.eq("rejected").any()
+        counts = rows.groupby("question_id").size()
+        trial_count = int(counts.iloc[0]) if counts.nunique() == 1 else None
+        mean_accuracy = question_median = median_accuracy = selected = None
+        trials = []
+        if ready:
+            values = rows.assign(_correct=rows.is_correct.astype(float))
+            mean_accuracy = float(values.groupby("question_id")._correct.mean().mean())
+            question_median = float(values.groupby("question_id")._correct.median().mean())
+            selected = mean_accuracy if scoring["aggregation"] == "mean" else question_median
+        if level in matrices:
+            matrix, labels = matrices[level]
+            for position, label in enumerate(labels):
+                values = matrix[:, position]
+                observed = int(np.isfinite(values).sum())
+                trial_ready = observed == len(values) and not rows.semantic_review.eq("rejected").any()
+                trials.append({"trial_index": label, "accuracy": float(values.mean()) if trial_ready else None,
+                               "correct": int(np.nansum(values)), "completed": observed, "expected": len(values)})
+            if ready:
+                median_accuracy = float(np.median(matrix.mean(axis=0)))
+                selected = _level_reducer(matrix, scoring["aggregation"])
+        correct = int(rows.is_correct.fillna(False).sum())
+        formatting = _format_summary(rows)
+        details.append({
+            "miu": level, "accuracy": selected, "mean_accuracy": mean_accuracy,
+            "median_accuracy": median_accuracy, "question_median_accuracy": question_median,
+            "question_count": int(rows.question_id.nunique()), "trial_count": trial_count,
+            "variants_per_question": 1 if level == 0 else trial_count,
+            "completed": completed, "expected": len(rows), "correct": correct,
+            "incorrect": completed - correct, "invalid_answers": int(rows.evaluation_status.eq("invalid_answer").sum()),
+            "request_errors": len(rows) - completed, "weight": float(weight),
+            "weighted_contribution": None if selected is None else 100 * float(weight) * selected,
+            "format_compliant": formatting["compliant"], "format_completed": formatting["completed"],
+            "format_fraction": formatting["fraction"], "correct_noncompliant": formatting["scored_correct_noncompliant"],
+            "trials": trials,
+        })
+    return details
+
+
+def _format_summary(data):
+    if "answer_format_valid" not in data:
+        return {"compliant": None, "completed": int(data.is_correct.notna().sum()),
+                "fraction": None, "scored_correct_noncompliant": None}
+    flags = pd.array(data.answer_format_valid.map(_correctness), dtype="boolean")
+    completed = data.is_correct.notna().to_numpy()
+    available = completed & pd.notna(flags)
+    compliant = int(np.asarray(flags.fillna(False), dtype=bool)[available].sum())
+    total = int(available.sum())
+    content_correct = np.asarray(data.is_correct.fillna(False), dtype=bool)
+    noncompliant_correct = int((available & ~np.asarray(flags.fillna(False), dtype=bool) & content_correct).sum())
+    return {"compliant": compliant, "completed": total, "fraction": compliant / total if total else None,
+            "scored_correct_noncompliant": noncompliant_correct}
+
+
 def _correctness(value):
     if value is None or value is pd.NA:
         return None
@@ -197,6 +330,10 @@ def _results(df):
     scored = data["evaluation_status"].isin(["completed", "invalid_answer"])
     # Explicit error statuses override stale correctness columns from earlier runs.
     data.loc[~scored, "is_correct"] = pd.NA
+    if "answer_format_valid" in data and _scoring_settings(data)[0]["answer_policy"] == "strict":
+        format_valid = data.answer_format_valid.map(_correctness)
+        if (data.evaluation_status.eq("completed") & format_valid.eq(False)).any():
+            raise ValueError("Strict answer policy cannot mark a noncompliant answer format as completed; use invalid_answer.")
     for _, row in data[data["is_correct"].notna()].iterrows():
         if row["evaluation_status"] == "invalid_answer":
             if bool(row["is_correct"]):
@@ -249,7 +386,7 @@ def _failure_rows(data):
             "modality": row["modality"], "axis": row["axis"],
             "question_mu": float(row["question_mu"]), "media_mu": float(row["media_mu"]),
         }
-        for column in MEDIA_COLUMNS:
+        for column in MEDIA_COLUMNS + ["trial_index", "answer_policy", "answer_format_valid", "answer_parse_status", "answer_parser_version"]:
             if column in data:
                 record[column] = row[column]
         records.append(record)
@@ -259,23 +396,50 @@ def _failure_rows(data):
         "baseline_model_answer", "model_answer", "raw_model_answer", "evaluation_error",
         "semantic_review", "modality", "axis", "question_mu", "media_mu",
     ]
-    columns += [column for column in MEDIA_COLUMNS if column in data]
+    columns += [column for column in MEDIA_COLUMNS + ["trial_index", "answer_policy", "answer_format_valid", "answer_parse_status", "answer_parser_version"] if column in data]
     return pd.DataFrame.from_records(records, columns=columns)
 
 
-def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int = 42) -> Dict[str, Any]:
-    """Return a JSON-serializable score, coverage, CI, and failure breakdown.
+def _score_percent(value):
+    """Remove only floating-point residue at the exact score endpoints."""
+    value = float(value)
+    if abs(value) < 1e-12:
+        return 0.0
+    if abs(value - 100) < 1e-12:
+        return 100.0
+    return value
 
-    Missing or failed requests withhold the headline score rather than making
-    a partly evaluated run look strong. Invalid response formats count wrong.
-    CI resamples original questions, keeping every associated rewrite together.
+
+def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int = 42) -> Dict[str, Any]:
+    """Calculate an auditable score with explicit repetitions and aggregation.
+
+    Baseline is sampled once per question. Each nonzero level can have N saved
+    trials. Missing requests withhold the overall score; complete levels still
+    expose their own calculations. The bootstrap resamples whole questions and
+    recomputes the chosen reducer, including its nonlinearity for trial medians.
     """
-    if not isinstance(bootstrap_samples, int) or bootstrap_samples < 100:
+    if isinstance(bootstrap_samples, bool) or not isinstance(bootstrap_samples, int) or bootstrap_samples < 100:
         raise ValueError("bootstrap_samples must be an integer of at least 100.")
     data = _results(df)
+    scoring, legacy = _scoring_settings(data)
     levels = sorted(float(value) for value in data["miu"].unique())
-    weights = np.exp(2 * np.asarray(levels))
+    weights = np.exp(2 * np.asarray(levels)) if scoring["weighting"] == "severity" else np.ones(len(levels))
     weights /= weights.sum()
+    question_ids, matrices = _trial_matrices(data, levels, require_trials=scoring["aggregation"] == "trial_median")
+    if "trial_index" in data:
+        # The same integer slots may arrive as CSV strings, floats or integers.
+        # Their representation must not change the experiment fingerprint.
+        data["trial_index"] = pd.to_numeric(data.trial_index).astype(int)
+    if scoring["aggregation"] == "trial_median" and "experiment_settings_json" in data:
+        settings = json.loads(data.experiment_settings_json.iloc[0])
+        configured_levels = next((settings[key] for key in ("levels", "miu_values", "mu_values") if key in settings), None)
+        if configured_levels is not None:
+            from chameleon.core.design import parse_mu_levels
+            if levels != parse_mu_levels(configured_levels):
+                raise ValueError("Recorded μ levels do not match the configured experiment grid.")
+        configured_n = settings.get("variants", settings.get("distortions_per_question"))
+        if configured_n is not None and any(len(matrices[level][1]) != configured_n for level in levels if level > 0):
+            raise ValueError("Recorded trial count does not match configured variants per nonzero μ.")
     count = len(data)
     completed = int(data["is_correct"].notna().sum())
     variants = data[data["miu"].ne(0)]
@@ -285,27 +449,36 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
         "question_id", "question_text", "options_json", "answer",
         "distorted_question", "distortion_id", "miu",
     ]
-    # Paths are intentionally excluded: a copied, byte-identical dataset remains
-    # comparable. Content hashes and exact transformation provenance are included.
     if data.modality.iloc[0] != "text":
         fingerprint_columns += [
             column for column in ["modality", "axis", "question_mu", "media_mu", "asset_sha256",
                                   "original_asset_sha256", "invariants", "transform", "provenance_json"]
             if column in data
         ]
-    fingerprint_columns += [column for column in ("generator_provider", "generator_model", "question_origin") if column in data]
-    fingerprint = data[fingerprint_columns].sort_values(
-        ["question_id", "miu", "distortion_id"]
-    ).to_json(orient="records", force_ascii=False, double_precision=15)
+    fingerprint_columns += [column for column in ("generator_provider", "generator_model", "question_origin", "trial_index") if column in data]
+    canonical = data[fingerprint_columns].sort_values(["question_id", "miu", "distortion_id"])
+    canonical = canonical.astype(object).where(pd.notna(canonical), None)
+    # Python JSON preserves round-trippable floats; pandas' 15-digit JSON can
+    # collapse distinct user-specified μ coordinates into the same fingerprint.
+    fingerprint = json.dumps(canonical.to_dict(orient="records"), ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":"), allow_nan=False,
+                             default=lambda value: value.item() if isinstance(value, np.generic) else str(value))
     design = _experimental_design(data)
+    design["scoring"] = scoring
+    design["fingerprint_version"] = FINGERPRINT_VERSION
+    if "trial_index_source" in data:
+        design["trial_assignments"] = sorted(str(value) for value in data.trial_index_source.dropna().unique())
+    if "answer_parser_version" in data:
+        versions = data.answer_parser_version.drop_duplicates().tolist()
+        if len(versions) != 1:
+            raise ValueError("Summarize one answer parser version per run.")
+        design["answer_parser_version"] = str(versions[0])
     dataset_sha256 = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
-    experiment_payload = json.dumps(
-        {"dataset_sha256": dataset_sha256, "design": design},
-        sort_keys=True, ensure_ascii=False, allow_nan=False,
-    )
+    experiment_payload = json.dumps({"dataset_sha256": dataset_sha256, "design": design}, sort_keys=True,
+                                    ensure_ascii=False, allow_nan=False)
     warnings = [
         "The score measures correctness under the supplied perturbations, not proof of understanding.",
-        "Compare runs only with matching dataset and experiment fingerprints, scoring version, prompt, and model generation settings.",
+        "Compare runs only with matching dataset and experiment fingerprints, scoring version, aggregation, answer policy, prompt, and model generation settings.",
         "μ is requested distortion intensity within this transform configuration; equal μ does not mean equal difficulty across modalities or transforms.",
     ]
     if design["modality"] != "text":
@@ -315,101 +488,112 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
         ]
     if approved != len(variants):
         warnings.append("Some variants lack semantic review approval; treat the score as provisional.")
-    if len(data["question_id"].unique()) < 30:
+    if len(question_ids) < 30:
         warnings.append("This is a small question sample; confidence intervals may be unstable or degenerate.")
     if completed != count:
         warnings.append("No headline score: failed or missing target requests leave incomplete coverage.")
     if rejected:
         warnings.append("No headline score: rejected variants remain in the run.")
     demo_dataset = "data_source" in data and data["data_source"].astype(str).eq("synthetic_demo").any()
-    synthetic = demo_dataset and (
-        "response_source" not in data or data["response_source"].ne("target_evaluation").any()
-    )
+    synthetic = demo_dataset and ("response_source" not in data or data["response_source"].ne("target_evaluation").any())
     if synthetic:
         warnings.insert(0, "SYNTHETIC DEMO: these fixture answers are not evidence of real model performance.")
     elif demo_dataset:
         warnings.insert(0, "This run re-evaluates the demonstration question set; its small curated sample is not representative of a domain.")
     failures = _failure_rows(data)
+    level_details = _level_details(data, levels, weights, scoring, matrices)
+    counts = variants.groupby(["question_id", "miu"]).size()
+    n = int(counts.iloc[0]) if counts.nunique() == 1 else None
+    q, m = len(question_ids), len(levels) - 1
+    plan = {"questions": q, "nonzero_mu_count": m, "variants_per_nonzero_mu": n,
+            "baseline_requests": q, "distorted_requests": count - q, "total_requests": count,
+            "formula": "Q * (1 + M * N)" if n is not None else "Q + sum of per-question nonzero variant counts",
+            "substitution": f"{q} * (1 + {m} * {n}) = {count}" if n is not None else f"{q} + {count - q} = {count}"}
+    reducer_formulas = {
+        "trial_median": "A(mu,t) = sum_q(correct(q,mu,t)) / Q; S(mu) = median_t(A(mu,t))",
+        "mean": "S(mu) = mean_q(mean_variants(correct(q,mu,variant)))",
+        "question_median": "S(mu) = mean_q(median_variants(correct(q,mu,variant)))",
+    }
+    weight_formula = "w(mu) = 1 / (M + 1)" if scoring["weighting"] == "uniform" else "w(mu) = exp(2*mu) / sum_levels(exp(2*mu))"
+    formula = "100 * sum_mu(w(mu) * S(mu))"
     summary = {
-        "score_version": SCORE_VERSION,
+        "score_version": SCORE_VERSION if legacy else REPEATED_SCORE_VERSION,
+        "fingerprint_version": FINGERPRINT_VERSION, "scoring": scoring,
         "model": str(data["target_model_name"].iloc[0]),
         "dataset_sha256": dataset_sha256,
         "experiment_sha256": hashlib.sha256(experiment_payload.encode("utf-8")).hexdigest(),
-        "experimental_design": design,
-        "synthetic_demo": bool(synthetic),
-        "demo_dataset": bool(demo_dataset),
-        "question_count": int(data["question_id"].nunique()),
-        "row_count": count,
-        "miu_levels": levels,
+        "experimental_design": design, "synthetic_demo": bool(synthetic), "demo_dataset": bool(demo_dataset),
+        "question_count": q, "row_count": count, "sample_plan": plan, "miu_levels": levels,
         "weights": [{"miu": level, "weight": float(weight)} for level, weight in zip(levels, weights)],
-        "formula": "100 * mean_questions(sum_miu(exp(2*miu)/sum(exp(2*miu)) * mean_variant_correctness))",
-        "chameleon_score": None,
-        "confidence_interval_95": None,
-        "bootstrap": {
-            "unit": "original question (all associated variants kept together)",
-            "method": "percentile", "samples": bootstrap_samples, "seed": seed,
-            "scope": "question-sampling uncertainty on this fixed dataset; not model or paraphrase-generation randomness",
-        },
+        "formula": formula, "calculation": {"per_mu": reducer_formulas[scoring["aggregation"]],
+            "weights": weight_formula, "final": formula, "baseline": "S(0) = mean_q(correct(q,0)); one baseline response per question",
+            "median_tie": "For an even number of trials, median is the arithmetic mean of the two central trial accuracies."},
+        "chameleon_score": None, "confidence_interval_95": None,
+        "bootstrap": {"unit": "original question (all associated variants kept together)",
+            "method": "percentile; recompute the configured level reducer in each resample",
+            "samples": bootstrap_samples, "seed": seed,
+            "scope": "question-sampling uncertainty on this fixed dataset; not model or paraphrase-generation randomness"},
         "coverage": {"completed": completed, "expected": count, "fraction": completed / count},
         "semantic_review": {"approved": approved, "expected": len(variants), "rejected": rejected},
+        "answer_format": _format_summary(data),
         "status": "incomplete" if completed != count else ("rejected_paraphrases" if rejected else "complete"),
-        "baseline_accuracy": None,
-        "answer_retention_on_baseline_correct": None,
-        "answer_agreement_with_baseline": None,
-        "accuracy_by_miu": [],
-        "accuracy_by_condition": _condition_summary(data),
+        "baseline_accuracy": level_details[0]["mean_accuracy"],
+        "answer_retention_on_baseline_correct": None, "answer_agreement_with_baseline": None,
+        "accuracy_by_miu": level_details, "accuracy_by_condition": _condition_summary(data),
         "score_by_subject": [],
         "failure_counts": {str(key): int(value) for key, value in failures["failure_type"].value_counts().items()},
         "warnings": warnings,
     }
+    for condition, detail in zip(summary["accuracy_by_condition"], level_details):
+        condition["accuracy"] = detail["accuracy"]
+        condition["mean_accuracy"] = detail["mean_accuracy"]
+        condition["median_accuracy"] = detail["median_accuracy"]
     if completed != count or rejected:
         return summary
     values = data.assign(_correct=data["is_correct"].astype(float))
-    matrix = values.groupby(["question_id", "miu"])["_correct"].mean().unstack().reindex(columns=levels)
-    if matrix.isna().any().any():
+    mean_matrix = values.groupby(["question_id", "miu"])["_correct"].mean().unstack().reindex(index=question_ids, columns=levels)
+    if mean_matrix.isna().any().any():
         raise ValueError("Every original question must have evaluated results at every level.")
-    question_scores = matrix.to_numpy(dtype=float).dot(weights) * 100
-    score = float(question_scores.mean())
+    score = float(sum(item["weighted_contribution"] for item in level_details))
     rng = np.random.default_rng(seed)
-    # Bound temporary memory for large datasets; no huge samples×questions array.
-    bootstrap_means = np.array([
-        rng.choice(question_scores, size=len(question_scores), replace=True).mean()
-        for _ in range(bootstrap_samples)
-    ])
-    interval = np.quantile(bootstrap_means, [0.025, 0.975])
-    summary["chameleon_score"] = score
-    summary["confidence_interval_95"] = [float(interval[0]), float(interval[1])]
-    summary["baseline_accuracy"] = float(matrix[0.0].mean())
-    correct_at_baseline = matrix[0.0].eq(1)
+    if scoring["aggregation"] == "trial_median":
+        # Bound temporary storage: resample counts, not a bootstrap×Q×M×N tensor.
+        bootstrap_scores = []
+        for _ in range(bootstrap_samples):
+            counts_sample = np.bincount(rng.integers(0, q, size=q), minlength=q)
+            bootstrap_scores.append(100 * sum(float(weight) * _level_reducer(matrices[level][0], "trial_median", counts_sample)
+                                              for level, weight in zip(levels, weights)))
+    else:
+        reducer = "median" if scoring["aggregation"] == "question_median" else "mean"
+        balanced = values.groupby(["question_id", "miu"])["_correct"].agg(reducer).unstack().reindex(index=question_ids, columns=levels)
+        question_scores = balanced.to_numpy(dtype=float).dot(weights) * 100
+        bootstrap_scores = [rng.choice(question_scores, size=q, replace=True).mean() for _ in range(bootstrap_samples)]
+    interval = np.quantile(bootstrap_scores, [0.025, 0.975])
+    summary["chameleon_score"] = _score_percent(score)
+    summary["confidence_interval_95"] = [_score_percent(interval[0]), _score_percent(interval[1])]
+    correct_at_baseline = mean_matrix[0.0].eq(1)
     if correct_at_baseline.any():
         summary["answer_retention_on_baseline_correct"] = float(
-            matrix.loc[correct_at_baseline, [level for level in levels if level > 0]].mean(axis=1).mean()
-        )
+            mean_matrix.loc[correct_at_baseline, [level for level in levels if level > 0]].mean(axis=1).mean())
     baseline_answers = data[data["miu"].eq(0)].set_index("question_id")["target_model_answer"]
     nonzero = data[data["miu"].ne(0)].copy()
     baseline_labels = nonzero["question_id"].map(baseline_answers)
-    nonzero["_agrees"] = (
-        nonzero["target_model_answer"].eq(baseline_labels)
-        & nonzero["target_model_answer"].ne("")
-        & nonzero["evaluation_status"].eq("completed")
-    )
+    nonzero["_agrees"] = (nonzero["target_model_answer"].eq(baseline_labels) & nonzero["target_model_answer"].ne("")
+                           & nonzero["evaluation_status"].eq("completed"))
     summary["answer_agreement_with_baseline"] = float(
-        nonzero.groupby(["question_id", "miu"])["_agrees"].mean().groupby("question_id").mean().mean()
-    )
-    summary["accuracy_by_miu"] = [
-        {"miu": level, "accuracy": float(matrix[level].mean()), "question_count": len(matrix)}
-        for level in levels
-    ]
-    subjects = values.groupby("question_id")["subject"].first().reindex(matrix.index)
-    per_question = pd.DataFrame({"subject": subjects, "score": question_scores})
-    summary["score_by_subject"] = [
-        {"subject": str(subject), "chameleon_score": float(group["score"].mean()), "question_count": len(group)}
-        for subject, group in per_question.groupby("subject", sort=True)
-    ]
+        nonzero.groupby(["question_id", "miu"])["_agrees"].mean().groupby("question_id").mean().mean())
+    subjects = values.groupby("question_id")["subject"].first().reindex(question_ids)
+    for subject in sorted(subjects.unique()):
+        mask = subjects.eq(subject).to_numpy()
+        if scoring["aggregation"] == "trial_median":
+            subject_score = 100 * sum(float(weight) * _level_reducer(matrices[level][0][mask], "trial_median")
+                                      for level, weight in zip(levels, weights))
+        else:
+            subject_score = float(question_scores[mask].mean())
+        summary["score_by_subject"].append({"subject": str(subject), "chameleon_score": _score_percent(subject_score), "question_count": int(mask.sum())})
     if approved != len(variants):
         summary["status"] = "complete_unreviewed"
     return summary
-
 
 def _md(value) -> str:
     # Dataset and model output are untrusted text, never Markdown/HTML markup.
@@ -429,13 +613,15 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
     summary["run_metadata"] = {
         key: metadata[key]
         for key in ["model", "provider", "adapter", "routed_model", "prompt_version", "max_retries", "generation_settings",
+                    "answer_policy", "answer_parser_version",
                     "endpoint", "modality", "input_representation", "transport", "video_sampling", "video_fps",
                     "max_asset_bytes", "max_table_chars"]
         if key in metadata
     }
     # Column-level provenance survives exporting/reloading the results CSV.
     for key in ["prompt_version", "adapter", "target_provider", "routed_model", "benchmark_module", "generation_settings", "evaluated_at",
-                "input_representation", "transport", "video_sampling", "video_fps", "max_asset_bytes", "max_table_chars"]:
+                "input_representation", "transport", "video_sampling", "video_fps", "max_asset_bytes", "max_table_chars",
+                "answer_policy", "answer_parser_version"]:
         if key in data and data[key].nunique(dropna=False) == 1:
             metadata_key = "provider" if key == "target_provider" else key
             summary["run_metadata"][metadata_key] = str(data[key].iloc[0])
@@ -449,13 +635,27 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         f"Model: {_md(summary['model'])}  ",
         f"Provider: {_md(summary['run_metadata'].get('provider', 'not recorded'))}  ",
         f"Modality: {_md(summary['experimental_design']['modality'])}. Perturbation axis: {_md(summary['experimental_design']['axis'])}.  ",
-        f"Scoring version: `{SCORE_VERSION}`  ",
+        f"Scoring version: `{summary['score_version']}`  ",
         f"Dataset fingerprint: `{summary['dataset_sha256']}`  ",
         f"Experiment fingerprint: `{summary['experiment_sha256']}`", "",
         f"Coverage: {summary['coverage']['completed']} / {summary['coverage']['expected']} requests.",
         f"Original questions: {summary['question_count']}. μ levels: {', '.join(map(str, summary['miu_levels']))}.",
         f"Reviewer-approved variants: {summary['semantic_review']['approved']} / {summary['semantic_review']['expected']}.", "",
     ]
+    plan = summary["sample_plan"]
+    lines += ["## Sample counts", "",
+        f"Target requests per model: `{plan['substitution']}` using `{plan['formula']}`.",
+        f"Q = {plan['questions']} original questions; M = {plan['nonzero_mu_count']} nonzero μ levels; "
+        f"N = {plan['variants_per_nonzero_mu'] if plan['variants_per_nonzero_mu'] is not None else 'varies by question or level'}.",
+        f"The baseline runs once per question: {plan['baseline_requests']} baseline requests and {plan['distorted_requests']} distorted requests.", "",
+        f"Aggregation: `{summary['scoring']['aggregation']}`. Level weighting: `{summary['scoring']['weighting']}`. "
+        f"Answer policy: `{summary['scoring']['answer_policy']}`.", "",
+    ]
+    formats = summary["answer_format"]
+    if formats["fraction"] is not None:
+        lines += [f"Strict label-format compliance: {formats['compliant']} / {formats['completed']} ({formats['fraction']:.1%}). "
+                  f"Correct answers accepted despite extra answer text: {formats['scored_correct_noncompliant']}. "
+                  "Content correctness and strict output-format compliance are reported separately.", ""]
     if summary["synthetic_demo"]:
         lines[2:2] = ["**SYNTHETIC DEMO. Fixture answers, not a real model benchmark.**", ""]
     lines += ["## Experiment settings", "",
@@ -479,7 +679,34 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
               "|---|---:|---:|---:|---:|---:|"]
     for item in summary["accuracy_by_condition"]:
         accuracy = "withheld" if item["accuracy"] is None else f"{item['accuracy']:.1%}"
-        lines.append(f"| {_md(item['axis'])} | {item['question_mu']:g} | {item['media_mu']:g} | {accuracy} | {item['completed']} / {item['expected']} | {item['question_count']} |")
+        lines.append(f"| {_md(item['axis'])} | {item['question_mu']} | {item['media_mu']} | {accuracy} | {item['completed']} / {item['expected']} | {item['question_count']} |")
+    lines += ["", "## Accuracy by distortion", "",
+              "| μ | Trials per question | Correct / expected | Completed | Mean | Trial median | Selected | Weight | Contribution / 100 |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for item in summary["accuracy_by_miu"]:
+        percentage = lambda value: "withheld" if value is None else f"{value:.2%}"
+        contribution = "withheld" if item["weighted_contribution"] is None else f"{item['weighted_contribution']:.8g}"
+        lines.append(f"| {item['miu']} | {item['trial_count'] if item['trial_count'] is not None else 'varies'} | "
+                     f"{item['correct']} / {item['expected']} | {item['completed']} | {percentage(item['mean_accuracy'])} | "
+                     f"{percentage(item['median_accuracy'])} | {percentage(item['accuracy'])} | {item['weight']:.8g} | {contribution} |")
+    if formats["fraction"] is not None:
+        lines += ["", "## Answer format by distortion", "",
+                  "| μ | Strict label-format compliant / measured | Compliance | Correct despite extra answer text |",
+                  "|---|---:|---:|---:|"]
+        for item in summary["accuracy_by_miu"]:
+            fraction = "unavailable" if item["format_fraction"] is None else f"{item['format_fraction']:.2%}"
+            lines.append(f"| {item['miu']} | {item['format_compliant']} / {item['format_completed']} | {fraction} | {item['correct_noncompliant']} |")
+    lines += ["", "## Trial accuracy calculations", "",
+              "Each trial uses one saved variation of every original question. Trial accuracy is correct answers divided by original questions. "
+              "Trial assignments are saved as `trial_index` in results.csv; baseline uses trial 0. "
+              "A missing response withholds its trial accuracy rather than reducing the denominator.", ""]
+    for item in summary["accuracy_by_miu"]:
+        if not item["trials"]:
+            lines.append(f"- μ={item['miu']}: trial assignments unavailable in this legacy dataset; question-balanced mean remains available.")
+            continue
+        parts = [f"t={trial['trial_index']}: {trial['correct']}/{trial['expected']}="
+                 + ("withheld" if trial["accuracy"] is None else f"{trial['accuracy']:.8g}") for trial in item["trials"]]
+        lines.append(f"- μ={item['miu']}: " + "; ".join(parts))
     lines += [""]
     if score is not None:
         low, high = summary["confidence_interval_95"]
@@ -490,22 +717,23 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
             "Answer retention among baseline-correct questions: "
             + (f"{retention:.1%}." if retention is not None else "undefined (no baseline-correct questions)."),
             f"Answer agreement with baseline (correct or wrong): {summary['answer_agreement_with_baseline']:.1%}.",
-            "", "## Accuracy by distortion", "",
-            "| μ | Accuracy | Original questions |", "|---|---:|---:|",
+            "",
         ]
-        for item in summary["accuracy_by_miu"]:
-            lines.append(f"| {item['miu']:g} | {item['accuracy']:.1%} | {item['question_count']} |")
         lines += ["", "## Performance by subject", "", "| Subject | Chameleon Score | Questions |", "|---|---:|---:|"]
         for item in summary["score_by_subject"]:
             lines.append(f"| {_md(item['subject'])} | {item['chameleon_score']:.2f} | {item['question_count']} |")
     lines += ["", "## How the score works", "",
-        "For each original question and μ level, average correctness across its variants. "
-        "Weight these level accuracies by exp(2μ), normalize the weights to sum to one, "
-        "then average questions equally and multiply by 100. Baseline is included. "
-        "This balances questions even when they have different numbers of variants. "
-        "Each report covers one modality and perturbation axis; different experiments are not pooled.", "",
+        f"Per-level calculation: `{summary['calculation']['per_mu']}`.",
+        f"Weights: `{summary['calculation']['weights']}`.",
+        f"Final score: `{summary['calculation']['final']}`.",
+        summary["calculation"]["baseline"] + ".",
+        summary["calculation"]["median_tie"], "",
+        "The final score is the sum of the Contribution column above. "
+        "Every original question receives equal weight within a trial. Every configured μ, including the baseline, "
+        "contributes its selected accuracy using the stated normalized weight. "
+        "Each report covers one model, modality and perturbation axis; different experiments are not pooled.", "",
         "The 95% interval uses 1,000 bootstrap samples of original questions (seed 42). "
-        "All variants belonging to a question stay together. It measures question-sampling "
+        "All variants belonging to a question stay together, and the configured mean or median is recomputed in each resample. It measures question-sampling "
         "uncertainty for this fixed test set, not variability across repeated model or generator runs.", "",
         "## Failure evidence", "",
         "These are observed answer changes and format/request failures. They do not establish "
@@ -521,7 +749,8 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
             lines.append(f"- {_md(kind)}: {count}")
         for _, item in failures.head(20).iterrows():
             presented_label = "Reworded" if item["modality"] == "text" else "Presented"
-            lines += ["", f"### {_md(item['question_id'])}, μ={item['miu']:g}", "",
+            trial = f", trial={int(item['trial_index'])}" if "trial_index" in item else ""
+            lines += ["", f"### {_md(item['question_id'])}, μ={item['miu']}{trial}", "",
                 f"- Failure: {_md(item['failure_type'])}",
                 f"- Original: {_md(item['original_question'])}",
                 f"- {presented_label}: {_md(item['distorted_question'])}",
@@ -534,7 +763,7 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
             ]
             if item["modality"] != "text":
                 lines += [
-                    f"- Axis: {_md(item['axis'])}; question μ={item['question_mu']:g}; media μ={item['media_mu']:g}",
+                    f"- Axis: {_md(item['axis'])}; question μ={item['question_mu']}; media μ={item['media_mu']}",
                 ]
                 for column in MEDIA_COLUMNS:
                     if column in item and pd.notna(item[column]):

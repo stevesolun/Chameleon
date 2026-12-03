@@ -140,7 +140,7 @@ class TextModule:
         self.validate_input(load_original_files(sorted(project.original_data_dir.glob("*.csv"))))
         path = project.distorted_data_dir / "distortions_complete.csv"
         if path.exists():
-            existing = pd.read_csv(path, keep_default_na=False, dtype={"question_id": str})
+            existing = pd.read_csv(path, keep_default_na=False, dtype={"question_id": str}, float_precision="round_trip")
             existing["semantic_review"] = "unreviewed"
             existing.loc[existing.miu == 0, "semantic_review"] = "baseline"
             existing.to_csv(path, index=False)
@@ -168,6 +168,7 @@ class TextModule:
         import pandas as pd
         from chameleon.benchmark import write_benchmark_report
         from chameleon.evaluation.direct import evaluate_dataframe
+        from chameleon.core.experiment import get_experiment_settings
 
         target = project.get_user_config().get("target_model", {})
         if provider is None:
@@ -183,16 +184,16 @@ class TextModule:
             source = project.distorted_data_dir / "distortions_complete.csv"
             if not source.is_file():
                 raise FileNotFoundError(f"Generate and review paraphrases first. Missing: {source}")
-            data = pd.read_csv(source, dtype={"question_id": str}, keep_default_na=False)
+            data = pd.read_csv(source, dtype={"question_id": str}, keep_default_na=False, float_precision="round_trip")
         data = self.validate_variants(project, data)
         if require_review and not data.semantic_review.isin(["approved", "baseline"]).all():
             raise ValueError("Approve every variant before running this benchmark, or explicitly choose exploratory unreviewed evaluation.")
         results = evaluate_dataframe(
             data, model=model, provider=provider, base_url=base_url,
             api_key=api_key, answer_fn=answer_fn, progress_callback=progress_callback,
+            answer_policy=get_experiment_settings(project).get("scoring", {}).get("answer_policy", "strict"),
         )
         results["benchmark_module"] = self.module_id
-        from chameleon.core.experiment import get_experiment_settings
         results.attrs["experiment_settings"] = get_experiment_settings(project)
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]
         return write_benchmark_report(results, project.results_dir / "direct" / run_id)

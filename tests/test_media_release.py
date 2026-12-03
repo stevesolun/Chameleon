@@ -155,7 +155,7 @@ class MediaReleaseJourneys(unittest.TestCase):
         output = self.kernel.evaluate(reloaded, answer_fn=target)
         self.assertEqual(target.call_count, 3)
         summary = json.loads(output["score"].read_text(encoding="utf-8"))
-        self.assertEqual(summary["chameleon_score"], 100)
+        self.assertAlmostEqual(summary["chameleon_score"], 100)
         self.assertEqual(summary["coverage"]["completed"], 3)
         self.assertEqual(summary["experimental_design"]["modality"], modality)
         self.assertEqual(summary["experimental_design"]["axis"], axis)
@@ -205,7 +205,7 @@ class MediaReleaseJourneys(unittest.TestCase):
 
     def reviewed_image(self):
         frame, _, _, _ = self.fixture("image")
-        project = self.kernel.create_project(frame, "image", "fixture", [0, 1], modality="image",
+        project = self.kernel.create_project(frame, "image", "fixture", [0, 1], variants=1, modality="image",
             provider="python", experiment={"axis": "media", "transform": "brightness"})
         self.kernel.generate_variants(project)
         self.kernel.review_variants(project, reviewer="Structural fixture test", reason="Decoded width stays thirty-two pixels.")
@@ -249,13 +249,13 @@ class MediaReleaseJourneys(unittest.TestCase):
     def test_wrong_asset_modality_does_not_leave_a_project(self):
         audio_frame, _, _, _ = self.fixture("audio")
         with self.assertRaises((ValueError, OSError)):
-            self.kernel.create_project(audio_frame, "invalid_image", "fixture", [0, 1], modality="image",
+            self.kernel.create_project(audio_frame, "invalid_image", "fixture", [0, 1], variants=1, modality="image",
                 provider="python", experiment={"axis": "media", "transform": "brightness"})
         self.assertFalse((self.projects / "invalid_image").exists())
 
     def test_unsupported_audio_provider_rejects_before_sdk_or_requests(self):
         frame, _, _, _ = self.fixture("audio")
-        project = self.kernel.create_project(frame, "audio", "fixture", [0, 1], modality="audio",
+        project = self.kernel.create_project(frame, "audio", "fixture", [0, 1], variants=1, modality="audio",
             provider="python", experiment={"axis": "media", "transform": "gain"})
         self.kernel.generate_variants(project)
         self.kernel.review_variants(project, reviewer="Structural fixture test", reason="Audio channel count stays one.")
@@ -266,7 +266,7 @@ class MediaReleaseJourneys(unittest.TestCase):
 
     def pending_image(self, axis="joint"):
         frame, _, rewrite, _ = self.fixture("image")
-        project = self.kernel.create_project(frame, "pending", "fixture", [0, .5, 1], modality="image",
+        project = self.kernel.create_project(frame, "pending", "fixture", [0, .5, 1], variants=1, modality="image",
             provider="python", experiment={"axis": axis, "transform": "brightness"})
         adapter = Mock()
         adapter.__enter__ = Mock(return_value=adapter)
@@ -309,7 +309,7 @@ class MediaReleaseJourneys(unittest.TestCase):
         self.kernel.review_variants(project, reviewer="Fixture test", reason="Decoded all images; widths and paraphrased task agree.")
         output = self.kernel.evaluate(project, answer_fn=target)
         self.assertEqual(target.call_count, 3)
-        self.assertEqual(json.loads(output["score"].read_text(encoding="utf-8"))["chameleon_score"], 100)
+        self.assertAlmostEqual(json.loads(output["score"].read_text(encoding="utf-8"))["chameleon_score"], 100)
 
     def test_old_missing_asset_draft_repairs_then_generates_only_the_asset(self):
         project, rows, rewrite = self.pending_image()
@@ -350,7 +350,7 @@ class MediaReleaseJourneys(unittest.TestCase):
         from chameleon.modules.media import transform_asset as transform
 
         frame, _, rewrite, _ = self.fixture("image")
-        project = self.kernel.create_project(frame, "transform_failure", "fixture", [0, 1], modality="image",
+        project = self.kernel.create_project(frame, "transform_failure", "fixture", [0, 1], variants=1, modality="image",
             provider="python", experiment={"axis": "joint", "transform": "brightness"})
         adapter = Mock()
         adapter.__enter__ = Mock(return_value=adapter)
@@ -401,6 +401,181 @@ class MediaReleaseJourneys(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["model"], "new-generator")
         self.assertNotIn("method", records[0])
+
+    def exercise_multiple_variants(self, modality, transform, axis):
+        frame, _, rewrite, _ = self.fixture(modality)
+        name = f"multi_{modality}_{transform}_{axis}"
+        project = self.kernel.create_project(frame, name, "fixture", [0, .5, 1], variants=2,
+            modality=modality, provider="python", experiment={"axis": axis, "transform": transform, "seed": 31})
+        if axis == "media":
+            generated = self.kernel.generate_variants(project)
+        else:
+            adapter = Mock()
+            adapter.__enter__ = Mock(return_value=adapter)
+            adapter.__exit__ = Mock(return_value=False)
+            second = "For this input, " + rewrite[0].lower() + rewrite[1:]
+            adapter.complete.side_effect = [rewrite, second, rewrite, second]
+            with patch("chameleon.models.providers.create_target_adapter", return_value=adapter):
+                generated = self.kernel.generate_variants(project, model="fixture-generator", provider="openai")
+            self.assertEqual(adapter.complete.call_count, 4)
+        self.assertEqual(generated["status"], "complete", generated)
+        rows = self.kernel.load_variants(project)
+        self.assertEqual(rows.groupby("miu").size().to_dict(), {0: 1, .5: 2, 1: 2})
+        self.assertEqual(rows.trial_index.tolist(), [0, 1, 2, 1, 2])
+        self.assertEqual(rows.distortion_id.nunique(), 5)
+        for level, group in rows[rows.miu.gt(0)].groupby("miu"):
+            self.assertEqual(len(group[["distorted_question", "asset_sha256"]].drop_duplicates()), 2)
+        self.kernel.review_variants(project, reviewer="Structural fixture test", reason="Both trials retain decoded structural answer.")
+        calls = []
+
+        def answer(question, choices, assets):
+            calls.append(str(assets[0]))
+            actual = str(self.count_asset(modality, assets[0]))
+            return next(key for key, value in choices.items() if value == actual)
+
+        output = self.kernel.evaluate(project, answer_fn=answer)
+        self.assertEqual(len(calls), 5)
+        self.assertAlmostEqual(json.loads(output["score"].read_text(encoding="utf-8"))["chameleon_score"], 100)
+
+    def test_two_variants_for_every_nonvideo_transform_and_axis(self):
+        for modality in ("image", "audio", "time_series", "sensor"):
+            for transform in available_transforms(modality):
+                for axis in ("question", "media", "joint"):
+                    with self.subTest(modality=modality, transform=transform, axis=axis):
+                        self.exercise_multiple_variants(modality, transform, axis)
+
+    @unittest.skipUnless(HAS_VIDEO, "FFmpeg required for multiple full video variants")
+    def test_two_variants_for_every_video_transform_and_axis(self):
+        for transform in available_transforms("video"):
+            for axis in ("question", "media", "joint"):
+                with self.subTest(transform=transform, axis=axis):
+                    self.exercise_multiple_variants("video", transform, axis)
+
+    def test_adjacent_float_mu_values_keep_distinct_ids_and_resume(self):
+        from chameleon.media.assets import read_variants
+
+        frame, _, _, _ = self.fixture("image")
+        lower = .1234567
+        upper = float(np.nextafter(lower, 1.0))
+        levels = [0, lower, upper, 1]
+        project = self.kernel.create_project(frame, "precision", "fixture", levels, variants=1,
+            modality="image", provider="python", experiment={"axis": "media", "transform": "brightness"})
+        self.assertEqual(self.kernel.generate_variants(project)["status"], "complete")
+        rows = self.kernel.load_variants(project)
+        self.assertEqual(rows.miu.tolist(), levels)
+        self.assertEqual(rows.distortion_id.nunique(), len(levels))
+        self.assertEqual(read_variants(project.distorted_data_dir / "distortions_complete.csv").miu.tolist(), levels)
+        self.kernel.review_variants(project, reviewer="Structural fixture test", reason="Distinct requested intensities retain width.")
+        reviewed = self.kernel.load_variants(project)
+        self.assertEqual(self.kernel.generate_variants(project)["status"], "complete")
+        self.assertEqual(self.kernel.load_variants(project).to_dict("records"), reviewed.to_dict("records"))
+
+    def test_legacy_unambiguous_media_ids_still_resume(self):
+        project = self.reviewed_image()
+        rows = self.kernel.load_variants(project)
+        rows["distortion_id"] = [f"001_d0_m{level:g}" for level in rows.miu]
+        self.kernel.save_variants(project, rows)
+        self.kernel.review_variants(project, reviewer="Structural fixture test", reason="Legacy identifiers, unchanged image width.")
+        original = self.kernel.load_variants(project).to_dict("records")
+        self.assertEqual(self.kernel.generate_variants(project)["status"], "complete")
+        self.assertEqual(self.kernel.load_variants(project).to_dict("records"), original)
+
+    def test_thousand_level_grid_builds_one_baseline_and_n_slots(self):
+        from chameleon.modules.media import MediaModule
+
+        levels = [index / 1000 for index in range(1001)]
+        for modality in ("image", "audio", "time_series", "sensor"):
+            with self.subTest(modality=modality):
+                frame, _, _, _ = self.fixture(modality)
+                project = self.kernel.create_project(frame, "large_" + modality, "fixture", levels, variants=101,
+                    modality=modality, provider="python", experiment={"axis": "media"})
+                module = MediaModule(modality)
+                rows = module._new_rows(project, module._originals(project), module._settings(project))
+                self.assertEqual(len(rows), 1 + 1000 * 101)
+                self.assertEqual(rows.miu.eq(0).sum(), 1)
+                self.assertTrue(rows[rows.miu.ne(0)].groupby("miu").size().eq(101).all())
+                self.assertEqual(rows.distortion_id.nunique(), len(rows))
+
+    def test_two_models_reuse_identical_reviewed_media_and_retain_both_reports(self):
+        project = self.reviewed_image()
+        before = (project.distorted_data_dir / "distortions_complete.csv").read_bytes()
+        first = self.kernel.evaluate(project, model="model-one", answer_fn=lambda q, c, a: "A")
+        second = self.kernel.evaluate(project, model="model-two", answer_fn=lambda q, c, a: "B")
+        one = json.loads(first["score"].read_text(encoding="utf-8"))
+        two = json.loads(second["score"].read_text(encoding="utf-8"))
+        self.assertNotEqual(first["score"], second["score"])
+        self.assertEqual(one["model"], "model-one")
+        self.assertEqual(two["model"], "model-two")
+        self.assertEqual(one["dataset_sha256"], two["dataset_sha256"])
+        self.assertEqual(one["experiment_sha256"], two["experiment_sha256"])
+        self.assertEqual((project.distorted_data_dir / "distortions_complete.csv").read_bytes(), before)
+        self.assertTrue(first["report"].is_file())
+        self.assertTrue(second["report"].is_file())
+
+    def test_duplicate_media_only_slots_are_incomplete_not_extra_samples(self):
+        from chameleon.modules.media import transform_asset as transform
+
+        frame, _, _, _ = self.fixture("image")
+        project = self.kernel.create_project(frame, "duplicates", "fixture", [0, 1], variants=2,
+            modality="image", provider="python", experiment={"axis": "media", "transform": "brightness"})
+
+        def colliding_asset(source, destination, modality, operation, mu, seed, parameters):
+            return transform(source, destination, modality, operation, mu, 1, parameters)
+
+        with patch("chameleon.modules.media.transform_asset", side_effect=colliding_asset):
+            generated = self.kernel.generate_variants(project)
+        self.assertEqual(generated["status"], "incomplete")
+        self.assertEqual(generated["incomplete"], 1)
+        rows = self.kernel.load_variants(project)
+        self.assertEqual(rows.miu.eq(0).sum(), 1)
+        self.assertEqual(rows.miu.eq(1).sum(), 2)
+        self.assertEqual(rows.asset_path.eq("").sum(), 1)
+        self.assertTrue(rows.generation_error.str.contains("Duplicate media variants", regex=False).any())
+        target = Mock(return_value="A")
+        with self.assertRaises(ValueError):
+            self.kernel.evaluate(project, answer_fn=target, require_review=False)
+        target.assert_not_called()
+
+    def test_joint_trials_can_share_asset_when_wording_is_distinct(self):
+        from chameleon.modules.media import transform_asset as transform
+
+        frame, _, rewrite, _ = self.fixture("image")
+        project = self.kernel.create_project(frame, "joint_pairs", "fixture", [0, 1], variants=2,
+            modality="image", provider="python", experiment={"axis": "joint", "transform": "brightness"})
+
+        def colliding_asset(source, destination, modality, operation, mu, seed, parameters):
+            return transform(source, destination, modality, operation, mu, 1, parameters)
+
+        adapter = Mock()
+        adapter.__enter__ = Mock(return_value=adapter)
+        adapter.__exit__ = Mock(return_value=False)
+        adapter.complete.side_effect = [rewrite, "For this input, " + rewrite[0].lower() + rewrite[1:]]
+        with patch("chameleon.modules.media.transform_asset", side_effect=colliding_asset), \
+                patch("chameleon.models.providers.create_target_adapter", return_value=adapter):
+            generated = self.kernel.generate_variants(project, model="fixture-generator", provider="openai")
+        self.assertEqual(generated["status"], "complete", generated)
+        variants = self.kernel.load_variants(project).query("miu > 0")
+        self.assertEqual(variants.asset_sha256.nunique(), 1)
+        self.assertEqual(variants.distorted_question.nunique(), 2)
+        self.kernel.review_variants(project, reviewer="Structural fixture test", reason="Both distinct wordings ask for unchanged width.")
+        target = Mock(return_value="A")
+        self.kernel.evaluate(project, answer_fn=target)
+        self.assertEqual(target.call_count, 3)
+
+    def test_reordered_checkpoint_resumes_using_persisted_trial_identity(self):
+        frame, _, _, _ = self.fixture("image")
+        project = self.kernel.create_project(frame, "reordered", "fixture", [0, 1], variants=2,
+            modality="image", provider="python", experiment={"axis": "media", "transform": "brightness", "seed": 31})
+        self.assertEqual(self.kernel.generate_variants(project)["status"], "complete")
+        rows = self.kernel.load_variants(project)
+        expected = rows.set_index("trial_index").asset_sha256.to_dict()
+        missing = rows.index[rows.trial_index.eq(1)][0]
+        rows.loc[missing, ["asset_path", "asset_sha256"]] = ""
+        rows.at[missing, "provenance_json"] = "[]"
+        rows.iloc[::-1].to_csv(project.distorted_data_dir / "distortions_complete.csv", index=False)
+        self.assertEqual(self.kernel.generate_variants(project)["status"], "complete")
+        recovered = self.kernel.load_variants(project)
+        self.assertEqual(recovered.set_index("trial_index").asset_sha256.to_dict(), expected)
 
 
 if __name__ == "__main__":

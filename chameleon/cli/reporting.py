@@ -64,14 +64,53 @@ def render_report(directory, *, json_output=False, failure_limit=10):
     ])
     if design:
         lines.append(f"Modality: {_safe(design.get('modality', 'unknown'))}; axis: {_safe(design.get('axis', 'unknown'))}")
-    lines.extend(["", "Accuracy by distortion strength", "μ         Accuracy    Questions"])
+    scoring = summary.get("scoring", {})
+    if scoring:
+        lines.append(f"Aggregation: {_safe(scoring.get('aggregation'))}; weighting: {_safe(scoring.get('weighting'))}; answer policy: {_safe(scoring.get('answer_policy'))}")
+    plan = summary.get("sample_plan", {})
+    if plan:
+        lines.append(f"Requests per model: {_safe(plan.get('substitution'))} ({_safe(plan.get('formula'))})")
+        lines.append(f"Baseline: {plan.get('baseline_requests')} requests; distorted: {plan.get('distorted_requests')}; N: {plan.get('variants_per_nonzero_mu')}")
+    formatting = summary.get("answer_format", {})
+    if formatting.get("fraction") is not None:
+        lines.append(f"Strict label-format compliance: {formatting.get('compliant')} / {formatting.get('completed')} ({_percent(formatting.get('fraction'))})")
+        lines.append(f"Correct despite extra answer text: {formatting.get('scored_correct_noncompliant')}")
+    detailed = bool(summary.get("sample_plan"))
+    lines.extend(["", "Accuracy by distortion strength",
+                  "μ                 N     Correct/expected Completed  Mean        Trial median Selected    Weight      Contribution" if detailed
+                  else "μ         Accuracy    Questions"])
     for row in summary.get("accuracy_by_miu", []):
-        lines.append(f"{row['miu']:<9g} {_percent(row.get('accuracy')):<11} {row.get('question_count', '')}")
+        if detailed:
+            contribution = row.get("weighted_contribution")
+            shown = "withheld" if contribution is None else f"{contribution:.8g}"
+            lines.append(f"{str(row['miu']):<17} {str(row.get('trial_count', 'varies')):<5} "
+                         f"{str(row.get('correct')) + '/' + str(row.get('expected')):<16} {row.get('completed', 0):<10} "
+                         f"{_percent(row.get('mean_accuracy')):<11} {_percent(row.get('median_accuracy')):<12} "
+                         f"{_percent(row.get('accuracy')):<11} {row.get('weight', 0):<11.8g} {shown}")
+        else:
+            lines.append(f"{str(row['miu']):<9} {_percent(row.get('accuracy')):<11} {row.get('question_count', '')}")
+    if formatting.get("fraction") is not None:
+        lines.extend(["", "Answer format by distortion", "μ                 Label compliant/measured Compliance   Correct despite extra text"])
+        for row in summary.get("accuracy_by_miu", []):
+            lines.append(f"{str(row['miu']):<17} "
+                         f"{str(row.get('format_compliant')) + '/' + str(row.get('format_completed')):<24} "
+                         f"{_percent(row.get('format_fraction')):<12} {row.get('correct_noncompliant')}")
+    calculation = summary.get("calculation")
+    if calculation:
+        lines.extend(["", "Score calculation", _safe(calculation["per_mu"]), _safe(calculation["weights"]),
+                      _safe(calculation["final"]), _safe(calculation["baseline"]), _safe(calculation["median_tie"]),
+                      "Final score = sum of the Contribution column. Full precision is saved in score.json.",
+                      "", "Per-trial calculations (correct / original questions)"])
+        for row in summary.get("accuracy_by_miu", []):
+            trials = row.get("trials", [])
+            if trials:
+                rendered = "; ".join(f"t={trial['trial_index']}: {trial['correct']}/{trial['expected']} = {_percent(trial.get('accuracy'))}" for trial in trials)
+                lines.append(f"μ={row['miu']}: {rendered}")
     conditions = summary.get("accuracy_by_condition", [])
     if conditions and design.get("modality") != "text":
         lines.extend(["", "Conditions", "Axis       Question μ  Media μ     Accuracy"])
         for row in conditions:
-            lines.append(f"{_safe(row.get('axis', '')):<10} {row.get('question_mu', 0):<11g} {row.get('media_mu', 0):<11g} {_percent(row.get('accuracy'))}")
+            lines.append(f"{_safe(row.get('axis', '')):<10} {str(row.get('question_mu', 0)):<11} {str(row.get('media_mu', 0)):<11} {_percent(row.get('accuracy'))}")
     subjects = summary.get("score_by_subject", [])
     if subjects:
         lines.extend(["", "Subject scores"])
@@ -81,7 +120,8 @@ def render_report(directory, *, json_output=False, failure_limit=10):
             lines.append(f"  {_safe(row.get('subject', ''))}: {shown} ({row.get('question_count', 0)} questions)")
     lines.extend(["", f"Failures: {len(failures)}"])
     for row in failures[:failure_limit]:
-        lines.append(f"  {_safe(row.get('question_id', ''))} | μ={_safe(row.get('miu', ''))} | {_safe(row.get('failure_type', row.get('evaluation_status', 'incorrect')))}")
+        trial = f" | trial={_safe(row['trial_index'])}" if row.get("trial_index") not in (None, "") else ""
+        lines.append(f"  {_safe(row.get('question_id', ''))} | μ={_safe(row.get('miu', ''))}{trial} | {_safe(row.get('failure_type', row.get('evaluation_status', 'incorrect')))}")
         for label, keys in (
             ("Original", ("question_text", "original_question")),
             ("Variant", ("distorted_question", "variant_question")),

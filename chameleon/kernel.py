@@ -83,39 +83,91 @@ class BenchmarkKernel:
         return self._module(modality).validate_input(data)
 
     def create_project(
-        self, data, name, model, levels, variants=1, *, modality="text", provider="openai", base_url=None,
-        experiment=None,
+        self, data, name, model, levels=None, variants=10, *, modality="text", provider="openai", base_url=None,
+        experiment=None, mu_generation=None, scoring=None,
     ):
         from chameleon.core.experiment import normalize_experiment, validate_design
+        from chameleon.core.design import parse_mu_levels, mu_generation_config, normalize_mu_generation, normalize_scoring
+        if mu_generation is not None:
+            mu_generation = normalize_mu_generation(mu_generation)
+        requested = levels
+        mu_seed = mu_generation.get("seed", 42) if mu_generation and mu_generation.get("method") == "random" else 42
+        if levels is None and mu_generation:
+            if mu_generation.get("method") == "random":
+                requested, mu_seed = f"random:{mu_generation.get('count')}", mu_generation.get("seed", 42)
+            elif mu_generation.get("method") == "range":
+                requested = mu_generation.get("spec")
+        levels = parse_mu_levels(requested, seed=mu_seed)
         levels, variants = validate_design(levels, variants)
+        mu_generation = normalize_mu_generation(mu_generation or mu_generation_config(requested, seed=mu_seed), levels=levels)
+        scoring = normalize_scoring(scoring, new_project=True)
         extra = {}
         if modality in ("text", "image", "audio", "video", "time_series", "sensor"):
             extra["experiment"] = normalize_experiment(modality, experiment)
         elif experiment is not None:
             extra["experiment"] = experiment
-        return self._module(modality).create_project(
+        module = self._module(modality)
+        from chameleon.modules.text import TextModule
+        from chameleon.modules.media import MediaModule
+        builtin = type(module) in (TextModule, MediaModule)
+        expected_path = self.projects_dir / name
+        existed = expected_path.exists()
+        project = module.create_project(
             data, name=name, model=model, projects_dir=self.projects_dir,
             levels=levels, variants=variants, provider=provider, base_url=base_url, **extra,
         )
+        try:
+            if hasattr(project, "update_user_config"):
+                project.update_user_config({"scoring": scoring, "distortion": {"miu_generation": mu_generation}})
+        except Exception:
+            # Built-in modules reserved this new directory atomically. Do not
+            # leave a loadable project with silently different scoring defaults
+            # when the final settings write fails. Plugins own their storage.
+            if builtin and not existed and project.project_dir == expected_path:
+                import shutil
+                shutil.rmtree(project.project_dir)
+            raise
+        return project
 
     def get_settings(self, project):
         from chameleon.core.experiment import get_experiment_settings
         return get_experiment_settings(project)
 
     def configure(self, project, *, levels=None, variants=None, axis=None, transform=None,
-                  seed=None, parameters=None, generator=None, target=None, transport=None, reset_variants=False):
+                  seed=None, parameters=None, generator=None, target=None, transport=None, reset_variants=False,
+                  mu_generation=None, scoring=None):
         """Validate settings before changing files; archive drafts when design changes."""
         import shutil
+        import copy
         from datetime import datetime, timezone
         from uuid import uuid4
         from chameleon.core.experiment import normalize_connection, normalize_experiment, validate_design
         from chameleon.models.multimodal import normalize_transport_settings
+        from chameleon.core.design import (parse_mu_levels, mu_generation_config, normalize_mu_generation,
+                                           normalize_scoring, ensure_trial_indices)
 
         current = self.get_settings(project)
+        if mu_generation is not None:
+            mu_generation = normalize_mu_generation(mu_generation)
+        if scoring is not None and not isinstance(scoring, dict):
+            raise ValueError("Scoring settings must be an object.")
+        requested = current["levels"] if levels is None else levels
+        mu_seed = mu_generation.get("seed", 42) if mu_generation and mu_generation.get("method") == "random" else 42
+        if levels is None and mu_generation:
+            if mu_generation.get("method") == "random":
+                requested, mu_seed = f"random:{mu_generation.get('count')}", mu_generation.get("seed", 42)
+            elif mu_generation.get("method") == "range":
+                requested = mu_generation.get("spec")
         new_levels, new_variants = validate_design(
-            current["levels"] if levels is None else levels,
+            parse_mu_levels(requested, seed=mu_seed),
             current["variants"] if variants is None else variants,
         )
+        mu_generation = normalize_mu_generation(
+            mu_generation if mu_generation is not None else
+            current["mu_generation"] if levels is None else mu_generation_config(requested, seed=mu_seed),
+            levels=new_levels,
+        )
+        scoring = normalize_scoring({**current["scoring"], **(scoring or {})})
         settings = {key: current[key] for key in ("axis", "transform", "seed", "parameters")}
         if transform is not None and transform != current["transform"] and parameters is None:
             settings["parameters"] = {}
@@ -131,6 +183,13 @@ class BenchmarkKernel:
         drafts = [path for path in project.distorted_data_dir.iterdir() if path.name != ".gitkeep"]
         if changed and drafts and not reset_variants:
             raise ValueError("Changing μ, variants or transforms requires resetting generated variants. Use reset_variants=True / --reset-variants; previous results remain available.")
+        trial_update = None
+        variants_path = project.distorted_data_dir / "distortions_complete.csv"
+        if not changed and variants_path.is_file() and scoring["aggregation"] == "trial_median":
+            existing = self.load_variants(project)
+            trial_update = ensure_trial_indices(existing, previous=existing, variants=new_variants)
+            from chameleon.core.experiment import validate_review_bindings
+            trial_update = validate_review_bindings(trial_update)
         archive = None
         if changed and drafts:
             archive = project.project_dir / "variant_history" / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid4().hex[:8])
@@ -139,19 +198,32 @@ class BenchmarkKernel:
                   "model_name": generator["model"], "api_base_url": generator["base_url"],
                   "base_url": generator["base_url"], "api_key_env_var": generator["api_key_env"],
                   "api_key_env": generator["api_key_env"]}
+        previous_config = project.get_user_config()
+        updated_config = copy.deepcopy(previous_config)
+        updated_config.update({"experiment": settings, "transport": transport, "scoring": scoring})
+        distortion = updated_config.setdefault("distortion", {})
+        distortion.update({"miu_values": new_levels, "distortions_per_question": new_variants,
+                           "miu_generation": mu_generation})
+        distortion["engine"] = {**distortion.get("engine", {}), **engine}
+        updated_config["target_model"] = {**updated_config.get("target_model", {}),
+                                         "provider": target["provider"], "vendor": target["provider"],
+                                         "name": target["model"], "base_url": target["base_url"],
+                                         "api_key_env": target["api_key_env"]}
+        config_saved = False
         try:
             if archive is not None:
                 for path in drafts:
                     shutil.move(str(path), archive / path.name)
-            project.update_user_config({
-                "experiment": settings,
-                "transport": transport,
-                "distortion": {"miu_values": new_levels, "distortions_per_question": new_variants, "engine": engine},
-                "target_model": {"provider": target["provider"], "vendor": target["provider"],
-                                 "name": target["model"], "base_url": target["base_url"],
-                                 "api_key_env": target["api_key_env"]},
-            })
+            # Replace normalized schema objects. A recursive merge would retain
+            # obsolete random seeds/range specs or parameters of an old transform.
+            project.create_user_config(updated_config)
+            config_saved = True
+            if trial_update is not None:
+                from chameleon.core.experiment import write_variants_atomic
+                write_variants_atomic(variants_path, trial_update)
         except Exception:
+            if config_saved:
+                project.create_user_config(previous_config)
             if archive is not None:
                 for path in archive.iterdir():
                     shutil.move(str(path), project.distorted_data_dir / path.name)
@@ -164,7 +236,7 @@ class BenchmarkKernel:
         path = project.distorted_data_dir / "distortions_complete.csv"
         if not path.is_file():
             raise FileNotFoundError("Generate or import variants before review or evaluation.")
-        return pd.read_csv(path, keep_default_na=False, dtype={"question_id": str, "distortion_id": str})
+        return pd.read_csv(path, keep_default_na=False, dtype={"question_id": str, "distortion_id": str}, float_precision="round_trip")
 
     def save_variants(self, project, data, question_ids=None, *, allow_incomplete=False):
         """Save edits without trusting imported approvals.
@@ -175,6 +247,12 @@ class BenchmarkKernel:
         import json
         import pandas as pd
         from chameleon.core.experiment import REVIEW_FIELDS, variant_fingerprint, validate_review_bindings, write_variants_atomic
+        from chameleon.core.design import ensure_trial_indices
+        path = project.distorted_data_dir / "distortions_complete.csv"
+        old = self.load_variants(project) if path.is_file() else pd.DataFrame()
+        settings = self.get_settings(project)
+        if settings["scoring"]["aggregation"] == "trial_median" or "trial_index" in data:
+            data = ensure_trial_indices(data, previous=old, variants=settings["variants"])
         if not isinstance(allow_incomplete, bool):
             raise ValueError("allow_incomplete must be a boolean.")
         if allow_incomplete:
@@ -184,8 +262,6 @@ class BenchmarkKernel:
             candidate = validate_draft(project, data, question_ids)
         else:
             candidate = self.validate_variants(project, data, question_ids)
-        path = project.distorted_data_dir / "distortions_complete.csv"
-        old = self.load_variants(project) if path.is_file() else pd.DataFrame()
         decisions = {}
         old_groups, old_wording = set(), set()
         if not old.empty:
@@ -319,6 +395,8 @@ class BenchmarkKernel:
         if hasattr(project, "get_user_config"):
             from chameleon.core.experiment import validate_review_bindings
             data = self.load_variants(project) if data is None else data
+            if self.get_settings(project)["scoring"]["aggregation"] == "trial_median" and "trial_index" not in data:
+                raise ValueError("Save or import variants through the kernel before evaluation so trial_index assignments are persisted and reviewed.")
             data = validate_review_bindings(self.validate_variants(project, data), strict=require_review)
         return self._module(project.config.modality).evaluate(
             project, data=data, model=model, provider=provider, base_url=base_url,

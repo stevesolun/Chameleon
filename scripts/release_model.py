@@ -8,10 +8,12 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import subprocess
+from statistics import median
 import sys
 import tarfile
 import urllib.request
@@ -27,6 +29,8 @@ LLAMA_FILE = "llama-b12939-bin-ubuntu-x64.tar.gz"
 LLAMA_SHA256 = "eebe8be35ecdb31d4c34ee1c80bcc3e8b197c5373874a37818e170d60679cdd6"
 MODEL_ALIAS = "chameleon-ci"
 BASE_URL = "http://127.0.0.1:8080/v1"
+LEVELS = (0.0, 0.5, 1.0)
+VARIANTS = 2
 
 # Authored test material, with fixed answer choices and one correct answer.
 QUESTIONS = [
@@ -35,12 +39,12 @@ QUESTIONS = [
     ("planet", "science", "Which planet is known as the Red Planet?", {"A": "Venus", "B": "Jupiter", "C": "Mars"}, "C"),
 ]
 FIXTURE_REWRITES = {
-    ("addition", 0.5): "What is the sum of 2 and 2?",
-    ("addition", 1.0): "Adding 2 to 2 gives which result?",
-    ("capital", 0.5): "Which city is France's capital?",
-    ("capital", 1.0): "Name the city that serves as the capital of France.",
-    ("planet", 0.5): "Which planet has the nickname Red Planet?",
-    ("planet", 1.0): "The nickname Red Planet refers to which planet?",
+    ("addition", 0.5): ("What is the sum of 2 and 2?", "What total is obtained by adding 2 and 2?"),
+    ("addition", 1.0): ("Adding 2 to 2 gives which result?", "When 2 is added to 2, what number results?"),
+    ("capital", 0.5): ("Which city is France's capital?", "What city serves as France's capital?"),
+    ("capital", 1.0): ("Name the city that serves as the capital of France.", "France has which city as its capital?"),
+    ("planet", 0.5): ("Which planet has the nickname Red Planet?", "The Red Planet is a nickname for which planet?"),
+    ("planet", 1.0): ("The nickname Red Planet refers to which planet?", "Identify the planet commonly called the Red Planet."),
 }
 # Exact outputs inspected during the release investigation. This is an allowlist
 # for these public fixtures, not an automated semantic classifier.
@@ -199,15 +203,29 @@ def reviewed_variants(data):
     fixed = data.copy()
     fixed["question_origin"] = "baseline"
     ledger = []
+    reserved = {}
+    for _, row in fixed.iterrows():
+        group = (row.question_id, float(row.miu))
+        if float(row.miu) and str(row.distorted_question) in REVIEWED_MODEL_REWRITES.get(row.question_id, set()):
+            reserved.setdefault(group, set()).add(str(row.distorted_question))
     for index, row in fixed.iterrows():
         if float(row.miu) == 0:
             continue
         generated = str(row.distorted_question)
         retained = generated in REVIEWED_MODEL_REWRITES.get(row.question_id, set())
-        selected = generated if retained else FIXTURE_REWRITES[(row.question_id, float(row.miu))]
+        group = (row.question_id, float(row.miu))
+        used = reserved.setdefault(group, set())
+        if retained:
+            selected = generated
+        else:
+            selected = next((text for text in FIXTURE_REWRITES[group] if text not in used), None)
+            if selected is None:
+                raise AssertionError("Not enough distinct reviewed fixture rewrites for this configured N")
+            used.add(selected)
         origin = "model_generated_reviewed" if retained else "reviewer_authored_correction"
         ledger.append({
             "distortion_id": row.distortion_id, "question_id": row.question_id, "mu": float(row.miu),
+            "trial_index": int(row.trial_index),
             "original_question": row.question_text, "raw_generated_question": generated,
             "raw_generation_error": str(row.get("generation_error", "")),
             "approved_question": selected, "question_origin": origin,
@@ -250,7 +268,7 @@ def journey(root, reviewed=None):
     cli("modules", "--json")
     cli("init", "--name", "real-generated", "--data", source, "--model", MODEL_ALIAS,
         "--provider", "openai-compatible", "--base-url", BASE_URL,
-        "--mu", "0,0.5,1", "--distortions-per-question", "1", "--yes")
+        "--mu", ",".join(map(str, LEVELS)), "--distortions-per-question", str(VARIANTS), "--yes")
     cli("settings", "-p", "real-generated", "--json")
     cli("connect", "-p", "real-generated")
     cli("distort", "-p", "real-generated", "--yes", expected=None)
@@ -309,7 +327,9 @@ def journey(root, reviewed=None):
     summary = {"generation_complete": bool(complete), "generated_semantics_reviewed": True,
                "review_repair_run": True, "retained_model_variants": retained, "reviewer_authored_repairs": repairs,
                "model": MODEL_ALIAS, "question_count": len(QUESTIONS),
-               "mu": [0, 0.5, 1], "live_requests": True, "mocked": False}
+               "mu": list(LEVELS), "variants_per_question_per_mu": VARIANTS,
+               "expected_target_requests": len(QUESTIONS) * (1 + (len(LEVELS) - 1) * VARIANTS),
+               "live_requests": True, "mocked": False}
     (evidence / "journey.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print("REAL_MODEL_JOURNEY=" + json.dumps(summary), flush=True)
     assert retained > 0, "This journey must retain at least one inspected actual model paraphrase"
@@ -327,16 +347,82 @@ def verify_report(kernel, project, destination, approved):
     for filename in ("score.json", "REPORT.md", "results.csv", "failures.csv"):
         assert (destination / filename).is_file(), f"Missing report: {filename}"
     score = json.loads((destination / "score.json").read_text(encoding="utf-8"))
-    assert score["coverage"] == {"completed": 9, "expected": 9, "fraction": 1.0}
+    expected = len(QUESTIONS) * (1 + (len(LEVELS) - 1) * VARIANTS)
+    expected_variants = expected - len(QUESTIONS)
+    assert score["coverage"] == {"completed": expected, "expected": expected, "fraction": 1.0}
     assert score["synthetic_demo"] is False
-    assert score["semantic_review"]["approved"] == (6 if approved else 0)
+    assert score["semantic_review"]["approved"] == (expected_variants if approved else 0)
     assert isinstance(score["chameleon_score"], (float, int))
     assert len(score["dataset_sha256"]) == len(score["experiment_sha256"]) == 64
-    rows = pd.read_csv(destination / "results.csv", keep_default_na=False)
-    assert len(rows) == 9
+    rows = pd.read_csv(destination / "results.csv", keep_default_na=False,
+                       dtype={"raw_model_answer": str, "question_id": str, "distortion_id": str})
+    assert len(rows) == expected
     assert rows.evaluation_status.isin(["completed", "invalid_answer"]).all()
     assert rows.response_source.eq("target_evaluation").all()
+    assert rows.answer_policy.eq("choice").all()
+    assert rows.answer_format_valid.notna().all()
+    assert rows.loc[rows.miu.ne(0)].groupby(["question_id", "miu"]).size().eq(VARIANTS).all()
+    assert set(rows.loc[rows.miu.ne(0), "trial_index"]) == set(range(1, VARIANTS + 1))
+    assert score["scoring"] == {"aggregation": "trial_median", "weighting": "uniform", "answer_policy": "choice"}
+    correctness = rows.is_correct.map(lambda value: str(value).lower() == "true")
+    level_scores = []
+    for level in LEVELS:
+        condition = rows.loc[rows.miu.eq(level)].copy()
+        condition["correct"] = correctness.loc[condition.index]
+        per_trial = [float(trial.correct.mean()) for _, trial in condition.groupby("trial_index")]
+        level_scores.append(median(per_trial))
+    independently_calculated = 100 * sum(level_scores) / len(level_scores)
+    assert math.isclose(score["chameleon_score"], independently_calculated, rel_tol=1e-12, abs_tol=1e-12)
+    if approved:
+        comparison = compare_answer_policies(rows, score, destination / "results.csv")
+        path = destination.parent / "answer-policy-comparison.json"
+        path.write_text(json.dumps(comparison, indent=2, ensure_ascii=False), encoding="utf-8")
+        print("ANSWER_POLICY_COMPARISON=" + json.dumps({key: value for key, value in comparison.items() if key != "rows"}, ensure_ascii=False), flush=True)
     print("REAL_REPORT=" + json.dumps(score, ensure_ascii=False), flush=True)
+
+
+def compare_answer_policies(rows, score, source):
+    """Recompute both interpretations from identical saved responses, no inference."""
+    from chameleon.models.answers import ANSWER_PARSER_VERSION, parse_choice
+
+    row_evidence = []
+    for _, row in rows.iterrows():
+        record = {"question_id": row.question_id, "distortion_id": row.distortion_id,
+                  "mu": float(row.miu), "trial_index": int(row.trial_index),
+                  "raw_model_answer": row.raw_model_answer, "correct_answer": row.answer}
+        options = json.loads(row.options_json)
+        for policy in ("strict", "choice"):
+            parsed = parse_choice(row.raw_model_answer, options, policy)
+            record[policy] = {"parsed_choice": parsed.label, "correct": parsed.label == row.answer,
+                              "format_compliant": parsed.format_compliant, "parse_status": parsed.status}
+        row_evidence.append(record)
+    policies = {}
+    for policy in ("strict", "choice"):
+        per_mu = []
+        for level in LEVELS:
+            condition = [record for record in row_evidence if record["mu"] == level]
+            trials = []
+            for trial in sorted({record["trial_index"] for record in condition}):
+                trial_rows = [record for record in condition if record["trial_index"] == trial]
+                correct = sum(record[policy]["correct"] for record in trial_rows)
+                trials.append({"trial_index": trial, "correct": correct, "questions": len(trial_rows),
+                               "accuracy": correct / len(trial_rows)})
+            per_mu.append({"mu": level, "accuracy": median(trial["accuracy"] for trial in trials), "trials": trials})
+        policies[policy] = {
+            "chameleon_score": 100 * sum(condition["accuracy"] for condition in per_mu) / len(per_mu),
+            "correct_responses": sum(record[policy]["correct"] for record in row_evidence),
+            "invalid_responses": sum(not record[policy]["parsed_choice"] for record in row_evidence),
+            "strict_format_compliant_responses": sum(record[policy]["format_compliant"] for record in row_evidence),
+            "total_responses": len(row_evidence), "accuracy_by_mu": per_mu,
+        }
+    assert math.isclose(policies["choice"]["chameleon_score"], score["chameleon_score"], rel_tol=1e-12, abs_tol=1e-12)
+    return {"kind": "recomputation_from_saved_responses", "new_inference": False,
+            "source": source.parent.name + "/" + source.name, "source_sha256": sha256(source), "model": score["model"],
+            "dataset_sha256": score["dataset_sha256"], "source_experiment_sha256": score["experiment_sha256"],
+            "answer_parser_version": ANSWER_PARSER_VERSION,
+            "fixed_scoring": {"aggregation": "trial_median", "weighting": "uniform"},
+            "formula": "100 * mean_mu(median_trial(mean_question(correct)))",
+            "policies": policies, "rows": row_evidence}
 
 
 def main():

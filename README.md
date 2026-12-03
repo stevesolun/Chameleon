@@ -36,13 +36,14 @@ Use `--mode python` for native Python, `--port 8502` for another port, or `--che
 | Setting | Meaning |
 | --- | --- |
 | μ grid | Values from 0 to 1, including the unchanged baseline at 0. Use a preset or enter a custom grid. |
-| Variants per level | Rewrites or transformed assets per question at each nonzero μ. Baseline runs once per question. |
+| Variants per level | N rewrites or transformed assets per question at each nonzero μ. Default N = 10; any positive integer is accepted. Baseline runs once per question. |
 | Axis | `question` changes wording; `media` changes the asset; `joint` changes both at the same μ. Text uses `question`. |
 | Transform and parameters | The modality-specific operation and its maximum severity. A μ of 1 means that configured maximum. |
 | Seed | Reproducibility for local random media transformations. Hosted model generation is not made deterministic by this seed. |
 | Generator | The model used to rewrite questions. Media-only transformations do not need it. |
 | Target | The model being evaluated. It must support the selected modality. |
 | Transport settings | Media byte limits, numeric-table character limits, unit metadata, and optional Gemini video sampling rate. Oversized inputs are rejected rather than truncated. |
+| Scoring | Median trial accuracy, mean, or median outcomes per question; uniform or severity weighting; choice-aware or strict answer parsing. Every run records its settings. |
 
 In **Distortion & review**, generate variants or import prepared ones, compare each question and asset with its original, then record a named review decision. In **Evaluate**, check the model connection and run the reviewed benchmark. In **Results**, inspect the score, accuracy by μ, coverage and failure pairs, or download the report bundle.
 
@@ -95,7 +96,9 @@ chameleon settings -p first-run
 chameleon doctor -p first-run
 ```
 
-`--mu` and the original `--miu` spelling are aliases. A range such as `0-1:0.1` is also accepted. The two questions above with two variants at four nonzero levels produce 18 target requests: two baselines and sixteen variants. The quick preset uses μ = 0, 0.3, 0.6, 1; the full preset uses 0 through 1 in steps of 0.1.
+`--mu` and the original `--miu` spelling are aliases. Lists, ranges such as `0-1:0.1`, and seeded random grids such as `--mu random:1000 --mu-seed 42` are accepted. The baseline is added if omitted. `--variants`, `--n` and `-N` alias `--distortions-per-question`.
+
+New projects default to **ten nonzero μ levels (0.1 through 1.0), plus μ=0, and N=10**. Total target requests per model are `questions × (1 + nonzero_levels × N)`: 100 questions with the defaults require **10,100 responses**. The explicit example above uses two variants at four nonzero levels, so its two questions require 18 responses. Generation requests are additional. The quick preset remains an explicit smaller option.
 
 Inspect or change the same settings used by the dashboard:
 
@@ -203,11 +206,13 @@ Compare score versions and experiment fingerprints before interpreting score dif
 
 ## Interpret the score
 
-At each μ, Chameleon averages correctness across a question's variants, then averages questions. The headline score is 100 times the level accuracies weighted by `exp(2μ)`. Higher μ levels receive more weight. The 95% bootstrap interval resamples whole questions with their variants, rather than treating correlated rewrites as independent observations.
+New projects calculate N trial accuracies at each nonzero μ, each trial containing one variant of every original question. The default performance at that μ is the median of those trial accuracies. The baseline runs once. The headline score is 100 times the equally weighted average of the per-μ performances. Mean aggregation, median outcomes within each question and severity weighting are configurable alternatives.
+
+Reports show each μ's sample counts, trial accuracies, mean, median, selected performance, weight and contribution to the final score. The 95% bootstrap interval resamples whole questions with their variants and recomputes the chosen statistic. See the [complete calculation and worked example](docs/scoring.md).
 
 Read the score with baseline accuracy, response coverage, review coverage and the accuracy curve. A model that answers half of the questions correctly at every level scores 50/100 despite having no degradation. Baseline agreement includes consistently wrong answers; correctness retention describes questions that were answered correctly at baseline.
 
-A transport failure leaves the run incomplete. An invalid answer format counts as incorrect. A review rejection means the transformation needs repair, not that the target failed the original task. The report exposes original/variant pairs, media hashes and transformation provenance so those cases can be inspected.
+A transport failure leaves the run incomplete. Under the default choice-aware parser, `A: Paris` can be correct when choice A is exactly Paris, while label-only format compliance is reported separately. Conflicting or ambiguous answers remain invalid. Strict label-only parsing is available. Existing projects without scoring settings keep their legacy mean/severity/strict behavior and existing reports remain unchanged. A review rejection means the transformation needs repair. The report exposes original/variant pairs, raw responses, media hashes and transformation provenance.
 
 One modality's μ schedule is not calibrated to another's. Image blur and audio noise can use the same numerical range without being equally difficult. Compare matched experiments and keep separate modality results visible. Robustness under tested changes is evidence about those tasks, not proof of general understanding.
 

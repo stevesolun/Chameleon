@@ -134,7 +134,7 @@ def check(page, role, label):
 
 def select(page, label, option):
     settled(page)
-    container = page.get_by_test_id("stSelectbox").filter(has=page.get_by_text(label, exact=True))
+    container = page.get_by_test_id("stSelectbox").filter(has=page.get_by_text(label, exact=True)).filter(visible=True)
     control = container.locator("input")
     dropdown = page.get_by_test_id("stSelectboxVirtualDropdown")
     try:
@@ -219,8 +219,21 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     csv_path = scratch / "questions.csv"
     source.to_csv(csv_path, index=False)
     download(page, "Download CSV template", evidence / "template.csv")
+    expect(page.get_by_label("Variants per question per nonzero μ (N)", exact=True)).to_have_value("10")
+    check(page, "radio", "Random μ grid")
+    enter(page, "Number of random nonzero μ levels", "2")
+    enter(page, "μ sampling seed", "17")
+    check(page, "radio", "Range μ grid")
+    enter(page, "μ range (start-end:step)", "0-1:1")
     check(page, "radio", "Custom μ grid")
-    enter(page, "μ values", "0,1")
+    enter(page, "μ values", "1")
+    enter(page, "Variants per question per nonzero μ (N)", "2")
+    for choice in ("Mean accuracy", "Mean of per-question medians", "Median of N trial accuracies"):
+        select(page, "Accuracy aggregation", choice)
+    select(page, "Weight across μ levels", "Severity weighting: exp(2μ)")
+    select(page, "Weight across μ levels", "Equal weight for every μ")
+    select(page, "Answer matching", "Require the choice label")
+    select(page, "Answer matching", "Accept an exact label or matching choice text")
     create(page, csv_path, "browser-real-model")
     tab(page, "Settings · μ & models")
     expect(page.get_by_label("μ grid", exact=True)).to_have_value("0, 1")
@@ -239,37 +252,44 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     expect(page.get_by_text("Variant to inspect", exact=True)).to_be_visible(timeout=240000)
     generated = download(page, "Download variants for external review", evidence / "model-generated-variants.csv")
     raw = pd.read_csv(generated, keep_default_na=False)
-    assert len(raw) == 2 and set(raw.miu) == {0, 1}
+    assert len(raw) == 3 and set(raw.miu) == {0, 1}
     assert raw.loc[raw.miu.eq(0), "distorted_question"].item() == source.question.item()
-    select(page, "Variant to inspect", re.compile("μ=1"))
+    assert set(raw.loc[raw.miu.gt(0), "trial_index"]) == {1, 2}
+    variant_ids = raw.loc[raw.miu.gt(0)].sort_values("trial_index").distortion_id.tolist()
 
     # This authored correction is reviewed by construction. The unmodified model
     # output remains above as evidence, including any failed-generation slot.
-    rewrite = "Calculate the sum of 2 and 2."
-    if page.get_by_label("Question presented to the model", exact=True).input_value() != rewrite:
-        enter(page, "Question presented to the model", rewrite)
-        save = page.get_by_role("button", name="Save wording", exact=True)
-        expect(save).to_be_enabled()
-        save.click()
+    rewrites = ["Calculate the sum of 2 and 2.", "What is the sum of 2 and 2?"]
+    for variant_id, rewrite in zip(variant_ids, rewrites):
+        select(page, "Variant to inspect", re.compile(re.escape(variant_id)))
+        if page.get_by_label("Question presented to the model", exact=True).input_value() != rewrite:
+            enter(page, "Question presented to the model", rewrite)
+            save = page.get_by_role("button", name="Save wording", exact=True)
+            expect(save).to_be_enabled()
+            save.click()
     reason = "Authored fixture rewrite: same sum of 2 and 2, same choices, same correct answer B. Original model draft retained separately; not automatically approved."
-    review(page, reason, "Reject this variant")
-    review(page, reason)
+    for index, variant_id in enumerate(variant_ids):
+        select(page, "Variant to inspect", re.compile(re.escape(variant_id)))
+        if index == 0:
+            review(page, reason, "Reject this variant")
+        review(page, reason)
     approved = download(page, "Download variants for external review", evidence / "reviewed-variants.csv")
     rows = pd.read_csv(approved, keep_default_na=False)
-    assert rows.loc[rows.miu.gt(0), "semantic_review"].item() == "approved"
+    assert rows.loc[rows.miu.gt(0), "semantic_review"].eq("approved").all()
 
     # Import a changed, valid wording with an old approval fingerprint. The UI
     # must clear the approval and require a fresh decision on the exact text.
-    rows.loc[rows.miu.gt(0), "distorted_question"] = "Which value equals 2 plus 2?"
+    rows.loc[rows.miu.gt(0), "distorted_question"] = ["Which value equals 2 plus 2?", "Find the total of 2 and 2."]
     candidate = scratch / "edited-variants.csv"
     rows.to_csv(candidate, index=False)
     upload(page, "Or import a complete variants CSV", candidate)
     page.get_by_role("button", name="Import variants", exact=True).click()
     expect(page.get_by_text("Imported. New or changed variants require review; imported approval labels are not trusted.", exact=True)).to_be_visible()
     imported = download(page, "Download variants for external review", evidence / "imported-variants.csv")
-    assert pd.read_csv(imported).query("miu > 0").semantic_review.item() == "unreviewed"
-    select(page, "Variant to inspect", re.compile("μ=1"))
-    review(page, "Reviewed authored import: asking which value equals 2 plus 2 preserves the sum, choices and answer B.")
+    assert pd.read_csv(imported).query("miu > 0").semantic_review.eq("unreviewed").all()
+    for variant_id in variant_ids:
+        select(page, "Variant to inspect", re.compile(re.escape(variant_id)))
+        review(page, "Reviewed authored import: asking which value equals 2 plus 2 preserves the sum, choices and answer B.")
 
     tab(page, "3 · Evaluate")
     page.get_by_role("button", name="Test model connection", exact=True).click()
@@ -283,6 +303,8 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     tab(page, "4 · Results")
     expect(page.get_by_test_id("stMetric").filter(has=page.get_by_text("Chameleon Score", exact=True))).to_be_visible()
     expect(expander(page, "Score details and provenance")).to_contain_text("score_version")
+    expect(page.get_by_role("heading", name="Accuracy and score contribution at each μ", exact=True)).to_be_visible()
+    expect(expander(page, "Individual trial accuracies").get_by_test_id("stDataFrame")).to_be_visible()
     expect(expander(page, "Every answer and failure").get_by_test_id("stDataFrame")).to_be_visible()
     expander(page, "Complete explanation and report", False)
     expect(expander(page, "Complete explanation and report").get_by_role("heading", name="Chameleon Benchmark Report", exact=True)).to_be_visible()
@@ -291,7 +313,9 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
         assert {"REPORT.md", "score.json", "results.csv", "failures.csv"} <= set(archive.namelist())
         summary = json.loads(archive.read("score.json"))
         results = pd.read_csv(io.BytesIO(archive.read("results.csv")))
-        assert summary["coverage"]["expected"] == summary["coverage"]["completed"] == 2
+        assert summary["coverage"]["expected"] == summary["coverage"]["completed"] == 3
+        assert summary["scoring"] == {"aggregation": "trial_median", "weighting": "uniform", "answer_policy": "choice"}
+        assert set(results.loc[results.miu.gt(0), "trial_index"]) == {1, 2}
         assert summary["chameleon_score"] is not None
         assert results.evaluation_status.isin(["completed", "invalid_answer"]).all()
         assert results.target_model_name.eq(MODEL).all()
@@ -325,6 +349,7 @@ def test_image_upload_transform_preview_review_and_archive(workbench):
     select(page, "Modality", "Images")
     check(page, "radio", "Custom μ grid")
     enter(page, "μ values", "0,1")
+    enter(page, "Variants per question per nonzero μ (N)", "1")
     select(page, "What changes?", "Asset only")
     select(page, "Asset distortion", "Reduced brightness")
     upload(page, "Assets referenced by asset_path (files or ZIP)", asset_zip)

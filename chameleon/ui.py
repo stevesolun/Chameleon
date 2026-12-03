@@ -27,13 +27,14 @@ def launch(projects_dir="Projects", port=8501):
 
 
 def create_benchmark_project(data, name, model, projects_dir, levels, variants, provider="openai", base_url=None,
-                             modality="text", experiment=None):
+                             modality="text", experiment=None, mu_generation=None, scoring=None):
     """Compatibility helper; lifecycle behavior lives in the shared kernel."""
     from chameleon.kernel import BenchmarkKernel
     kernel = BenchmarkKernel(projects_dir)
     kernel.create_project(
         data, name, model, levels, variants, provider=provider, base_url=base_url,
         modality=modality, experiment=experiment,
+        mu_generation=mu_generation, scoring=scoring,
     )
     return kernel.load_project(name)
 
@@ -74,15 +75,89 @@ def report_archive(directory):
 
 
 def parse_mu_grid(value):
-    """Use the CLI parser and require an exact baseline and a distorted level."""
-    from chameleon.cli.validators import ValidationError, validate_miu_values
-    try:
-        levels = validate_miu_values(value)
-    except ValidationError as exc:
-        raise ValueError(str(exc)) from exc
-    if 0.0 not in levels or len(levels) < 2:
-        raise ValueError("Include μ=0 and at least one nonzero μ level.")
-    return levels
+    """Use the shared grid parser, including its automatic μ=0 baseline."""
+    from chameleon.core.design import parse_mu_levels
+    return parse_mu_levels(value)
+
+
+def format_mu(value):
+    """Shortest round-trippable float label without collapsing close μ values."""
+    number = float(value)
+    return str(int(number)) if number.is_integer() else repr(number)
+
+
+def _mu_controls(st, prefix, settings=None):
+    from chameleon.core.design import DEFAULT_MU_SPEC, mu_generation_config, parse_mu_levels
+
+    if settings is None:
+        mode = st.radio("Distortion grid", ["Default: 10 nonzero μ levels", "Range μ grid", "Random μ grid", "Custom μ grid"],
+                        key=f"{prefix}_mu_preset")
+        saved = {}
+    else:
+        saved = settings.get("mu_generation", {})
+        modes = ["Custom μ grid", "Range μ grid", "Random μ grid"]
+        mode = st.radio("μ grid source", modes, index={"range": 1, "random": 2}.get(saved.get("method"), 0),
+                        key=f"{prefix}_mu_mode")
+    seed = int(saved.get("seed", 42))
+    if mode.startswith("Default"):
+        spec = DEFAULT_MU_SPEC
+    elif mode == "Range μ grid":
+        spec = st.text_input("μ range (start-end:step)", saved.get("spec", DEFAULT_MU_SPEC), key=f"{prefix}_mu_range")
+    elif mode == "Random μ grid":
+        count = st.number_input("Number of random nonzero μ levels", min_value=1,
+                                value=int(saved.get("count", 10)), step=1, key=f"{prefix}_mu_random_count")
+        seed_text = st.text_input("μ sampling seed", str(seed), key=f"{prefix}_mu_random_seed",
+                                  help="Any integer, including negative values. Use the same seed to reproduce the sampled grid.")
+        try:
+            seed = int(seed_text)
+        except ValueError as exc:
+            raise ValueError("The μ sampling seed must be an integer.") from exc
+        spec = f"random:{int(count)}"
+        st.caption("The seed reproduces this grid. The exact sampled μ values are saved with the project and reused for each model.")
+    else:
+        default = ", ".join(format_mu(value) for value in settings["levels"]) if settings is not None else "0.1, 0.25, 0.5, 0.75, 1"
+        spec = st.text_input("μ grid" if settings is not None else "μ values", default,
+                            key=f"{prefix}_mu" if settings is not None else f"{prefix}_mu_values",
+                            help="Enter nonzero values in (0, 1], or a range such as 0-1:0.1. The unchanged μ=0 baseline is always included.")
+    if settings is not None and mode == "Random μ grid" and saved.get("method") == "random" and int(count) == saved.get("count") and int(seed) == saved.get("seed"):
+        levels = list(settings["levels"])
+    else:
+        levels = parse_mu_levels(spec, seed=int(seed))
+    st.caption(f"{len(levels) - 1:,} nonzero μ levels + one unchanged μ=0 baseline.")
+    with st.expander("Full μ grid" if settings is None else "Full configured μ grid"):
+        st.code(", ".join(format_mu(value) for value in levels), language=None)
+    return levels, mu_generation_config(spec, seed=int(seed))
+
+
+def _request_plan(st, question_count, levels, variants):
+    from chameleon.core.design import benchmark_plan
+    plan = benchmark_plan(question_count, levels, int(variants))
+    st.caption(
+        f"Target requests per model: {plan['question_count']:,} × (1 + {plan['nonzero_mu_count']:,} × {plan['variants_per_mu']:,}) "
+        f"= {plan['target_requests']:,}. {plan['baseline_requests']:,} baselines + {plan['distorted_requests']:,} distorted questions."
+    )
+    return plan
+
+
+def _scoring_controls(st, prefix, current=None, *, new_project=False):
+    from chameleon.core.design import normalize_scoring
+    scoring = normalize_scoring(current, new_project=new_project)
+    methods = {
+        "trial_median": "Median of N trial accuracies",
+        "mean": "Mean accuracy",
+        "question_median": "Mean of per-question medians",
+    }
+    aggregation = st.selectbox("Accuracy aggregation", list(methods), index=list(methods).index(scoring["aggregation"]),
+                               format_func=methods.get, key=f"{prefix}_aggregation")
+    st.caption("A trial contains one variant of every question at one μ. The default takes the median of the N trial accuracies. μ=0 uses one unchanged baseline per question.")
+    weights = {"uniform": "Equal weight for every μ", "severity": "Severity weighting: exp(2μ)"}
+    weighting = st.selectbox("Weight across μ levels", list(weights), index=list(weights).index(scoring["weighting"]),
+                             format_func=weights.get, key=f"{prefix}_weighting")
+    policies = {"choice": "Accept an exact label or matching choice text", "strict": "Require the choice label"}
+    answer_policy = st.selectbox("Answer matching", list(policies), index=list(policies).index(scoring["answer_policy"]),
+                                 format_func=policies.get, key=f"{prefix}_answer_policy")
+    st.caption("Answer correctness and response-format adherence are reported separately. The report shows each μ's accuracy, weight, and contribution to the score.")
+    return {"aggregation": aggregation, "weighting": weighting, "answer_policy": answer_policy}
 
 
 def parse_transform_parameters(value):
@@ -257,11 +332,20 @@ def main():
         st.markdown("1. Add your questions\n2. Generate and review variants\n3. Connect a model\n4. Explore failures")
     project = kernel.load_project(selection) if selection in projects else None
     settings = kernel.get_settings(project) if project is not None else None
+    question_count = None
     if settings is not None:
-        st.info(f"**{settings['modality']}** · μ = {', '.join(f'{v:g}' for v in settings['levels'])} · "
-                f"{settings['variants']} variant(s) per nonzero μ · {settings['axis']} changes · "
+        st.info(f"**{settings['modality']}** · {len(settings['levels']) - 1:,} nonzero μ levels + baseline · "
+                f"N = {settings['variants']:,} variant(s) per question per nonzero μ · {settings['axis']} changes · "
                 f"Target: {settings['target']['provider']} / {settings['target']['model']}")
         st.caption("The Settings tab shows and edits the same saved experiment used by the CLI.")
+        with st.expander("Saved μ values"):
+            st.code(", ".join(format_mu(value) for value in settings["levels"]), language=None)
+        try:
+            from chameleon.core.datasets import load_original_files
+            question_count = len(load_original_files(sorted(project.original_data_dir.glob("*.csv"))))
+            _request_plan(st, question_count, settings["levels"], settings["variants"])
+        except (ValueError, OSError) as exc:
+            st.warning(f"The request plan cannot be calculated from this project's source questions: {exc}")
     create_tab, settings_tab, review_tab, run_tab, report_tab = st.tabs([
         "1 · Questions", "Settings · μ & models", "2 · Distortion & review", "3 · Evaluate", "4 · Results"
     ])
@@ -275,17 +359,19 @@ def main():
         modality_names = ["text", *[name for name in modules if name != "text"]]
         modality = st.selectbox("Modality", modality_names, format_func=lambda name: modules[name]["title"], key="new_modality")
         st.caption(modules[modality]["description"])
-        preset = st.radio("Distortion grid", ["Quick: 0, 0.3, 0.6, 1", "Full: 0 to 1 in steps of 0.1", "Custom μ grid"], key="new_mu_preset")
-        mu_text = st.text_input("μ values", "0, 0.25, 0.5, 0.75, 1", key="new_mu_values", help="Comma-separated values or a range such as 0-1:0.1. Include μ=0.") if preset.startswith("Custom") else None
         levels = None
+        mu_generation = None
         experiment = None
         try:
-            levels = parse_mu_grid(mu_text) if mu_text is not None else ([0.0, 0.3, 0.6, 1.0] if preset.startswith("Quick") else [i / 10 for i in range(11)])
+            levels, mu_generation = _mu_controls(st, "new")
             experiment = _experiment_controls(st, modality, "new")
         except (ValueError, KeyError) as exc:
             st.error(str(exc))
-        variants = st.number_input("Variants per question per nonzero μ", min_value=1, max_value=100, value=1, key="new_variants")
+        from chameleon.core.design import DEFAULT_VARIANTS
+        variants = st.number_input("Variants per question per nonzero μ (N)", min_value=1, value=DEFAULT_VARIANTS, step=1, key="new_variants")
         st.caption("μ=0 is the unchanged baseline. Higher μ asks for a stronger change under the selected transform.")
+        with st.expander("Scoring settings", expanded=True):
+            new_scoring = _scoring_controls(st, "new_scoring", new_project=True)
         template = 'question_id,subject,question,answer_options,correct_answer\nmath_1,Math,What is 2 plus 2?,"{""A"":""3"",""B"":""4""}",B\n'
         if modality != "text":
             suffix = {"image": "png", "audio": "wav", "video": "mp4", "time_series": "csv", "sensor": "csv"}[modality]
@@ -314,14 +400,15 @@ def main():
                     create_url = st.text_input("Target API base URL", "http://localhost:1234/v1") if create_provider == "openai-compatible" else None
                     model = st.text_input("Target model name", key=f"create_model_{create_provider}", help="Use the exact model ID served by your provider or local server. This connection is also the initial generator; you can change it later.")
                     if levels is not None:
-                        total = len(frame) * (1 + (len(levels) - 1) * variants)
-                        st.caption(f"{len(frame)} questions → {total} target-model requests. Wording generation is a separate provider operation; asset-only transforms run locally.")
+                        _request_plan(st, len(frame), levels, variants)
+                        st.caption("Wording generation is a separate provider operation and may retry a slot; asset-only transforms run locally.")
                     submitted = st.button("Create project", type="primary", key="create_submit", disabled=levels is None or experiment is None)
                 if submitted:
                     with tempfile.TemporaryDirectory(prefix="chameleon-upload-") as directory:
                         staged = stage_uploaded_assets(frame, assets, directory) if modality != "text" else frame
                         created = create_benchmark_project(staged, name, model, projects_dir, levels, variants,
-                            create_provider, create_url, modality=modality, experiment=experiment)
+                            create_provider, create_url, modality=modality, experiment=experiment,
+                            mu_generation=mu_generation, scoring=new_scoring)
                     st.session_state["pending_project"] = created.config.project_name
                     st.rerun()
             except (ValueError, OSError, zipfile.BadZipFile) as exc:
@@ -333,15 +420,18 @@ def main():
         else:
             st.subheader("Actual experiment settings")
             st.caption("These values are saved to the project and shared with the CLI. API key values are never stored here.")
-            with st.expander("Saved settings as JSON", expanded=True):
+            with st.expander("Saved settings as JSON"):
                 st.json(settings)
             settings_key = f"settings_{selection}"
-            settings_mu = st.text_input("μ grid", ", ".join(f"{v:g}" for v in settings["levels"]), key=f"{settings_key}_mu")
-            settings_variants = st.number_input("Variants per nonzero μ", min_value=1, max_value=100,
-                value=int(settings["variants"]), key=f"{settings_key}_variants")
+            settings_variants = st.number_input("Variants per nonzero μ (N)", min_value=1,
+                value=int(settings["variants"]), step=1, key=f"{settings_key}_variants")
             try:
+                settings_levels, settings_mu_generation = _mu_controls(st, settings_key, settings)
+                if question_count is not None:
+                    _request_plan(st, question_count, settings_levels, settings_variants)
                 settings_experiment = _experiment_controls(st, settings["modality"], settings_key, settings)
-                settings_levels = parse_mu_grid(settings_mu)
+                with st.expander("Saved scoring settings", expanded=True):
+                    settings_scoring = _scoring_controls(st, f"{settings_key}_scoring", settings.get("scoring"))
                 with st.expander("Generator connection", expanded=True):
                     generator_choices = (["mistral"] if settings["modality"] == "text" else []) + ui_providers
                     generator_settings = _connection_settings(st, "Generator", generator_choices, settings["generator"], f"{settings_key}_generator")
@@ -359,7 +449,8 @@ def main():
                 if st.button("Save experiment settings", type="primary", key="save_settings"):
                     kernel.configure(project, levels=settings_levels, variants=int(settings_variants),
                         **settings_experiment, generator=generator_settings, target=target_settings,
-                        transport=transport_settings, reset_variants=reset)
+                        transport=transport_settings, reset_variants=reset,
+                        mu_generation=settings_mu_generation, scoring=settings_scoring)
                     st.session_state["settings_saved"] = True
                     st.session_state["refresh_connections"] = selection
                     st.rerun()
@@ -446,10 +537,14 @@ def main():
                     if settings["modality"] != "text":
                         st.markdown("**Task invariants to preserve**")
                         st.text(str(original.get("invariants", "")))
-                    table_columns = [column for column in ("distortion_id", "miu", "question_mu", "media_mu", "axis", "transform", "distorted_question", "semantic_review", "reviewer", "review_reason") if column in question_rows]
-                    st.dataframe(question_rows[table_columns], hide_index=True, use_container_width=True)
+                    table_columns = [column for column in ("distortion_id", "trial_index", "miu", "question_mu", "media_mu", "axis", "transform", "distorted_question", "semantic_review", "reviewer", "review_reason") if column in question_rows]
+                    review_table = question_rows[table_columns].copy()
+                    for column in ("miu", "question_mu", "media_mu"):
+                        if column in review_table:
+                            review_table[column] = review_table[column].map(lambda value: format_mu(value) if str(value).strip() else "")
+                    st.dataframe(review_table, hide_index=True, use_container_width=True)
                     row_index = st.selectbox("Variant to inspect", question_rows.index.tolist(),
-                        format_func=lambda i: f"μ={float(data.loc[i, 'miu']):g} · {data.loc[i, 'distortion_id']}",
+                        format_func=lambda i: f"μ={format_mu(data.loc[i, 'miu'])} · {data.loc[i, 'distortion_id']}",
                         key=f"variant_{selection}_{selected_q}")
                     row = data.loc[row_index]
                     assets_ready = True
@@ -619,9 +714,39 @@ def main():
                         st.warning(warning)
                     if summary.get("experimental_design"):
                         st.subheader("Experiment conditions")
-                        st.json(summary["experimental_design"])
+                        st.json(summary["experimental_design"], expanded=False)
                     if summary.get("accuracy_by_condition"):
                         st.dataframe(pd.DataFrame(summary["accuracy_by_condition"]), hide_index=True, use_container_width=True)
+                    if summary.get("accuracy_by_miu"):
+                        st.subheader("Accuracy and score contribution at each μ")
+                        reported_scoring = summary.get("scoring", {})
+                        st.caption(f"Saved method: {reported_scoring.get('aggregation', 'legacy mean')} · μ weighting: {reported_scoring.get('weighting', 'legacy severity')} · answer matching: {reported_scoring.get('answer_policy', 'legacy strict')}.")
+                        st.latex(r"\mathrm{Chameleon\ Score}=100\,\frac{\sum_{\mu}w_{\mu}A_{\mu}}{\sum_{\mu}w_{\mu}}")
+                        st.caption("Aμ is the saved aggregation at that μ. The baseline uses one answer per question. Each weighted contribution is in score points; their sum is the reported score.")
+                        by_mu = pd.DataFrame(summary["accuracy_by_miu"])
+                        columns = [column for column in (
+                            "miu", "trial_count", "N", "question_count", "expected", "completed", "correct", "incorrect",
+                            "invalid_answers", "request_errors", "mean_accuracy", "median_accuracy", "question_median_accuracy",
+                            "accuracy", "weight", "weighted_contribution", "format_compliant", "format_completed",
+                            "format_fraction", "correct_noncompliant",
+                        ) if column in by_mu]
+                        display_mu = by_mu[columns].copy()
+                        display_mu["miu"] = display_mu.miu.map(format_mu)
+                        st.dataframe(display_mu, hide_index=True, use_container_width=True)
+                        if "accuracy" in by_mu and by_mu.accuracy.notna().any():
+                            st.caption("Accuracy by μ uses the saved scoring aggregation, including the selected median or mean.")
+                            st.line_chart(by_mu.set_index("miu")["accuracy"])
+                        trials = [{"miu": format_mu(level["miu"]), **trial}
+                                  for level in summary["accuracy_by_miu"] for trial in level.get("trials", [])]
+                        if trials:
+                            with st.expander("Individual trial accuracies"):
+                                st.dataframe(pd.DataFrame(trials), hide_index=True, use_container_width=True)
+                    answer_format = summary.get("answer_format", {})
+                    if answer_format:
+                        def count_label(value):
+                            return "unavailable" if value is None else f"{value:,}"
+                        st.caption(f"Response-format adherence: {count_label(answer_format.get('compliant'))} / {count_label(answer_format.get('completed'))} completed responses. "
+                                   f"Correct answers outside the requested format: {count_label(answer_format.get('scored_correct_noncompliant'))}.")
                     with st.expander("Score details and provenance"):
                         st.json(summary)
                 with st.expander("Complete explanation and report", expanded=True):
@@ -629,13 +754,6 @@ def main():
                 results_file = chosen.parent / "results.csv"
                 if results_file.is_file():
                     results = pd.read_csv(results_file, keep_default_na=False)
-                    if "is_correct" in results and "miu" in results:
-                        valid = results[results.is_correct.astype(str).str.lower().isin(["true", "false", "1", "0"])]
-                        if not valid.empty:
-                            correct = valid.is_correct.astype(str).str.lower().isin(["true", "1"])
-                            chart = valid.assign(accuracy=correct).groupby(["question_id", "miu"]).accuracy.mean().groupby("miu").mean()
-                            st.caption("Question-balanced accuracy among completed responses at each μ level.")
-                            st.line_chart(chart)
                     with st.expander("Every answer and failure"):
                         st.dataframe(results, hide_index=True, use_container_width=True)
 

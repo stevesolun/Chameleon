@@ -77,4 +77,5 @@ def atomic_csv(path, data):
 
 
 def read_variants(path):
-    return pd.read_csv(path, dtype={"question_id": str}, keep_default_na=False)
+    return pd.read_csv(path, dtype={"question_id": str, "distortion_id": str},
+                       keep_default_na=False, float_precision="round_trip")

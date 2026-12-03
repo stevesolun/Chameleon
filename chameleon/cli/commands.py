@@ -158,8 +158,9 @@ def cmd_init(args):
         prepared.model = validate_model_name(prompt("Exact model ID", args.model))
         if prepared.provider == "openai-compatible":
             prepared.base_url = prompt("OpenAI-compatible server URL", args.base_url, "http://localhost:1234/v1")
-        prepared.miu = prompt("μ levels (list or range, e.g. 0-1:0.1)", args.miu, "0,0.3,0.6,1")
-        prepared.distortions_per_question = validate_integer(prompt("Variants per question per nonzero μ", args.distortions_per_question, "1"), min_val=1, max_val=100)
+        default_levels, default_variants = distortion_preset(args.preset or "full")
+        prepared.miu = prompt("μ levels (list, range, or random:COUNT)", args.miu, ",".join(map(str, default_levels)))
+        prepared.distortions_per_question = validate_integer(prompt("N: variants per question per nonzero μ", args.distortions_per_question, str(default_variants)), min_val=1)
         prepared.axis = prompt("Distortion axis (question, media, joint)", args.axis, "question") if prepared.modality != "text" else "question"
         if prepared.axis not in {"question", "media", "joint"}:
             raise ValidationError("Choose question, media, or joint for the distortion axis.")
@@ -454,7 +455,7 @@ def _cmd_init_legacy(args):
         print(f"   Press Enter for default: {', '.join(map(str, default_miu))}")
         
         if hasattr(args, 'miu') and args.miu:
-            miu_values = validate_miu_values(args.miu)
+            miu_values = validate_miu_values(args.miu, seed=getattr(args, "mu_seed", 42))
         else:
             miu_values = get_validated_input_with_default(
                 "\n   Enter miu values: ",
@@ -471,13 +472,13 @@ def _cmd_init_legacy(args):
         print(f"   Press Enter for default: {default_variants}")
         
         if getattr(args, "distortions_per_question", None) is not None:
-            distortions_per_question = validate_integer(args.distortions_per_question, min_val=1, max_val=100)
+            distortions_per_question = validate_integer(args.distortions_per_question, min_val=1)
         else:
             distortions_per_question = get_validated_input_with_default(
                 "   Enter distortions per question: ",
-                lambda x: validate_integer(x, min_val=1, max_val=50),
+                lambda x: validate_integer(x, min_val=1),
                 default_variants,
-                "Invalid number (must be 1-50)",
+                "Invalid number (must be a positive integer)",
                 confirm=True
             )
         
@@ -832,7 +833,7 @@ def _cmd_init_legacy(args):
             elif choice == "distortions_per_question":
                 distortions_per_question = get_validated_input(
                     "\n   Enter distortions per question: ",
-                    lambda x: validate_integer(x, min_val=1, max_val=50),
+                    lambda x: validate_integer(x, min_val=1),
                     "Invalid number",
                     confirm=True
                 )
@@ -1205,12 +1206,14 @@ def cmd_status(args):
     """Show actual shared settings, review progress, and report availability."""
     from chameleon.kernel import BenchmarkKernel
     from chameleon.core.experiment import validate_review_bindings
+    from chameleon.cli.parity import project_request_plan
     try:
         kernel = BenchmarkKernel(args.projects_dir)
         project = kernel.load_project(args.project)
         settings = kernel.get_settings(project)
         status = {"project": project.config.project_name, "settings": settings,
                   "credential_file_present": (project.project_dir / ".env").is_file(), "files": {}}
+        status["plan"] = project_request_plan(project, settings)
         for name in Project.SUBDIRS:
             directory = project.project_dir / name
             status["files"][name] = sum(1 for path in directory.rglob("*") if path.is_file() and not path.name.startswith("."))
@@ -1619,6 +1622,7 @@ def cmd_edit(args):
     """Edit direct projects through the shared settings validator."""
     from chameleon.kernel import BenchmarkKernel
     from chameleon.cli.parity import parse_parameters
+    from chameleon.core.design import mu_generation_config
     try:
         kernel = BenchmarkKernel(args.projects_dir)
         project = kernel.load_project(args.project)
@@ -1627,18 +1631,19 @@ def cmd_edit(args):
         settings = kernel.get_settings(project)
         print(f"Experiment settings: {project.config.project_name}")
         print(json.dumps(settings, indent=2, ensure_ascii=False))
-        names = ("levels", "variants", "axis", "transform", "seed", "parameters", "generator", "target", "transport")
+        names = ("levels", "variants", "axis", "transform", "seed", "parameters", "generator", "target", "transport", "scoring")
         selected = input("Field to edit (" + ", ".join(names) + "; q to cancel): ").strip()
         if selected.lower() in {"q", "quit", "exit", ""}:
             return 0
         if selected not in names:
             raise ValueError("Choose one of the displayed setting names.")
         value = input("New value (JSON object for parameters/connections/transport): ").strip()
+        specification = value
         if selected == "levels":
-            value = validate_miu_values(value)
+            value = validate_miu_values(value, seed=settings.get("mu_generation", {}).get("seed", 42))
         elif selected in {"variants", "seed"}:
             value = int(value)
-        elif selected in {"parameters", "generator", "target", "transport"}:
+        elif selected in {"parameters", "generator", "target", "transport", "scoring"}:
             value = parse_parameters(value)
         reset = False
         if selected in {"levels", "variants", "axis", "transform", "seed", "parameters"} and any(p.name != ".gitkeep" for p in project.distorted_data_dir.iterdir()):
@@ -1647,7 +1652,10 @@ def cmd_edit(args):
                 return 0
         elif not get_yes_no("Apply this setting?", default=True):
             return 0
-        project = kernel.configure(project, **{selected: value}, reset_variants=reset)
+        updates = {selected: value}
+        if selected == "levels":
+            updates["mu_generation"] = mu_generation_config(specification, seed=settings.get("mu_generation", {}).get("seed", 42))
+        project = kernel.configure(project, **updates, reset_variants=reset)
         print(json.dumps(kernel.get_settings(project), indent=2, ensure_ascii=False))
         print("Settings saved. Existing benchmark reports remain available.")
         return 0
@@ -1938,11 +1946,15 @@ def main(argv: Optional[List[str]] = None):
     init_parser.add_argument("--api-key-env", metavar="ENV_NAME", help="Save the name of the target key variable for direct evaluation")
     init_parser.add_argument("--backend", "-b", choices=[b.value for b in BackendType], help="Backend type")
     init_parser.add_argument("--description", "-d", help="Project description")
-    init_parser.add_argument("--mu", "--miu", dest="miu", help="Miu values (e.g., '0.0-1.0:0.1' or '0.1,0.3,0.5')")
-    init_parser.add_argument("--distortions-per-question", type=int, help="Distortions per question")
+    init_parser.add_argument("--mu", "--miu", dest="miu", help="μ list, range (0-1:0.1), or random:COUNT; default ten nonzero levels plus baseline")
+    init_parser.add_argument("--mu-seed", type=int, default=42, help="Seed for random μ sampling; the realized grid is saved (default: 42)")
+    init_parser.add_argument("--distortions-per-question", "--variants", "--n", "-N", type=int, help="N variants per question per nonzero μ; positive integer (default: 10)")
+    init_parser.add_argument("--aggregation", choices=("trial_median", "mean", "question_median"), help="How to aggregate repeated variants (default: trial_median)")
+    init_parser.add_argument("--mu-weighting", choices=("uniform", "severity"), help="How μ levels contribute to the score (default: uniform)")
+    init_parser.add_argument("--answer-format", choices=("choice", "strict"), help="Accept an unambiguous choice or require an exact label (default: choice)")
     init_parser.add_argument(
         "--preset", choices=("quick", "full"),
-        help="Distortion settings (default: quick with --yes, full in the wizard)",
+        help="Optional preset: full (default) uses ten nonzero μ levels and N=10; quick uses three and N=1",
     )
     init_parser.add_argument(
         "--data", action="append", type=Path, metavar="FILE",
@@ -2026,8 +2038,12 @@ def main(argv: Optional[List[str]] = None):
 
     settings_parser = add_command("settings", "Show or update the exact shared experiment settings")
     settings_parser.add_argument("--project", "-p", required=True)
-    settings_parser.add_argument("--mu", "--miu", dest="miu", help="μ grid, for example 0,0.25,0.5,1 or 0-1:0.1")
-    settings_parser.add_argument("--distortions-per-question", type=int)
+    settings_parser.add_argument("--mu", "--miu", dest="miu", help="μ list, range, or random:COUNT; baseline μ=0 is always included")
+    settings_parser.add_argument("--mu-seed", type=int, default=42, help="Seed used with --mu random:COUNT; does not resample an existing grid on its own")
+    settings_parser.add_argument("--distortions-per-question", "--variants", "--n", "-N", type=int, help="N variants per question per nonzero μ; positive integer")
+    settings_parser.add_argument("--aggregation", choices=("trial_median", "mean", "question_median"))
+    settings_parser.add_argument("--mu-weighting", choices=("uniform", "severity"))
+    settings_parser.add_argument("--answer-format", choices=("choice", "strict"))
     settings_parser.add_argument("--axis", choices=("question", "media", "joint"))
     settings_parser.add_argument("--transform")
     settings_parser.add_argument("--parameters", help="Transform parameters as a JSON object")

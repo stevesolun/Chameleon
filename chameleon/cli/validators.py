@@ -186,43 +186,13 @@ def validate_project_name(name: str) -> str:
     return name
 
 
-def validate_miu_values(miu_input: str) -> List[float]:
-    """Parse exact decimal μ lists/ranges without rounding away chosen levels."""
-    from decimal import Decimal, InvalidOperation
-    if not isinstance(miu_input, str) or not miu_input.strip():
-        raise ValidationError("No valid miu values provided")
-    number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
-    values = set()
-    for part in (item.strip() for item in miu_input.split(",")):
-        try:
-            if ":" in part:
-                match = re.fullmatch(rf"({number})\s*-\s*({number})\s*:\s*({number})", part)
-                if match is None:
-                    raise ValidationError(f"Invalid range format: {part}. Use 'start-end:step'")
-                start, end, step = (Decimal(value) for value in match.groups())
-                if not all(value.is_finite() for value in (start, end, step)):
-                    raise ValidationError("Miu values and steps must be finite.")
-                if not Decimal(0) <= start <= end <= Decimal(1):
-                    raise ValidationError("Range endpoints must satisfy 0.0 <= start <= end <= 1.0")
-                if step <= 0:
-                    raise ValidationError("Step must be finite and positive.")
-                points = int((end - start) // step) + 1
-                if points > 10_000:
-                    raise ValidationError("Miu range has too many points. Use a larger step, such as 0.1.")
-                values.update(start + index * step for index in range(points))
-            else:
-                value = Decimal(part)
-                if not value.is_finite() or not Decimal(0) <= value <= Decimal(1):
-                    raise ValidationError(f"Miu value must be finite and between 0.0 and 1.0: {part}")
-                values.add(value)
-            if len(values) > 10_000:
-                raise ValidationError("Miu grid has too many points. Use a larger step or fewer levels.")
-        except (InvalidOperation, ValueError, OverflowError) as exc:
-            raise ValidationError(f"Invalid miu value: {part}") from exc
-    converted = [float(value) for value in sorted(values)]
-    if len(set(converted)) != len(converted):
-        raise ValidationError("Miu levels are too close to distinguish at numeric precision.")
-    return converted
+def validate_miu_values(miu_input, *, seed=42) -> List[float]:
+    """Use the shared exact/list/random μ parser, including the baseline."""
+    from chameleon.core.design import parse_mu_levels
+    try:
+        return parse_mu_levels(miu_input, seed=seed)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValidationError(str(exc)) from exc
 
 
 def validate_model_name(model_name: str) -> str:

@@ -84,8 +84,9 @@ class Project:
             raise FileExistsError(f"Project already exists: {project_dir}")
         
         # Create distortion config
+        from chameleon.core.design import parse_mu_levels
         distortion_config = DistortionConfig(
-            miu_values=distortion_levels or [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+            miu_values=parse_mu_levels(distortion_levels),
             distortions_per_question=distortions_per_question,
             engine=distortion_engine or DistortionEngineConfig(),
         )

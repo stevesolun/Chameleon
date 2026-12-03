@@ -75,6 +75,7 @@ class TestDirectGenerator(unittest.TestCase):
         self.assertEqual(data.answer.tolist(), ["B"] * 3)
         self.assertEqual(data.options_json.nunique(), 1)
         self.assertEqual(data.distortion_id.nunique(), 3)
+        self.assertEqual(data.trial_index.tolist(), ["0", "1", "2"])
 
     def test_retry_is_bounded_and_resume_preserves_approved_rows(self):
         result, complete = self.generate([
@@ -180,3 +181,11 @@ class TestDirectGenerator(unittest.TestCase):
         self.assertEqual(regenerated.loc[1, "question_origin"], "generated")
         self.assertEqual(regenerated.loc[1, "generator_model"], "local-model")
         self.assertEqual(regenerated.loc[1, "semantic_review"], "unreviewed")
+
+    def test_trial_indices_survive_resume_and_legacy_checkpoints_upgrade(self):
+        self.generate([REWRITE, SECOND_REWRITE])
+        old = self.read_checkpoint().drop(columns="trial_index")
+        old.loc[2, "distorted_question"] = ""
+        old.to_csv(self.checkpoint, index=False)
+        self.generate([SECOND_REWRITE])
+        self.assertEqual(self.read_checkpoint().trial_index.tolist(), ["0", "1", "2"])

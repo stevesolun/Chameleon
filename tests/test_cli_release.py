@@ -53,7 +53,7 @@ class CliReleaseTests(unittest.TestCase):
     def create(self, name="run", *extra):
         self.ok("init", "--name", name, "--data", str(self.source), "--model", "fixture-model",
                 "--provider", "openai-compatible", "--base-url", "http://localhost:1234/v1",
-                "--mu", "0,0.5,1", "--yes", *extra)
+                "--mu", "0,0.5,1", "--variants", "1", "--yes", *extra)
         return self.kernel.load_project(name)
 
     def generate(self, *responses, name="run"):
@@ -373,6 +373,98 @@ class CliReleaseTests(unittest.TestCase):
                 code, _, errors = self.invoke("ui", "--port", port)
                 self.assertEqual(code, 1)
                 self.assertIn("between 1 and 65535", errors)
+
+    def test_defaults_plan_ten_trials_at_ten_nonzero_levels(self):
+        source = pd.read_csv(self.source, keep_default_na=False)
+        hundred = pd.concat([source] * 100, ignore_index=True)
+        hundred["question_id"] = [str(index) for index in range(100)]
+        hundred.to_csv(self.source, index=False)
+        output = self.ok("init", "--name", "defaults", "--data", str(self.source), "--model", "local-model",
+                         "--provider", "local", "--base-url", "http://localhost:1234/v1", "--yes")
+        settings = json.loads(self.ok("settings", "-p", "defaults", "--json"))
+        self.assertEqual(settings["levels"], [index / 10 for index in range(11)])
+        self.assertEqual(settings["variants"], 10)
+        self.assertEqual(settings["plan"], {
+            "question_count": 100, "nonzero_mu_count": 10, "variants_per_mu": 10,
+            "baseline_requests": 100, "distorted_requests": 10000, "target_requests": 10100,
+        })
+        self.assertIn("Planned evaluation rows 10,100", output)
+        self.assertEqual(settings["scoring"], {"aggregation": "trial_median", "weighting": "uniform", "answer_policy": "choice"})
+
+    def test_large_mu_grid_and_positive_n_are_not_artificially_capped(self):
+        self.create()
+        settings = json.loads(self.ok("settings", "-p", "run", "--mu", "0.0005-1:0.0005", "-N", "123", "--json"))
+        self.assertEqual(len(settings["levels"]), 2001)
+        self.assertEqual(settings["levels"][0], 0)
+        self.assertEqual(settings["levels"][-1], 1)
+        self.assertEqual(settings["variants"], 123)
+        self.assertEqual(settings["plan"]["target_requests"], 246001)
+        selected = json.loads(self.ok("settings", "-p", "run", "--mu", "0.125,0.875", "--n", "101", "--json"))
+        self.assertEqual(selected["levels"], [0, .125, .875])
+        self.assertEqual(selected["variants"], 101)
+
+    def test_settings_and_status_remain_usable_while_repairing_source_data(self):
+        project = self.create()
+        (project.original_data_dir / "questions.csv").write_text("incorrect,columns\n1,2\n", encoding="utf-8")
+        settings = json.loads(self.ok("settings", "-p", "run", "--variants", "20", "--json"))
+        self.assertEqual(settings["variants"], 20)
+        self.assertEqual(settings["plan"]["status"], "unavailable")
+        status = json.loads(self.ok("status", "-p", "run", "--json"))
+        self.assertEqual(status["plan"]["status"], "unavailable")
+        code, _, _ = self.invoke("validate", "-p", "run")
+        self.assertEqual(code, 1)
+
+    def test_random_mu_grid_is_seeded_persisted_and_reused(self):
+        for name in ("first", "second"):
+            self.ok("init", "--name", name, "--data", str(self.source), "--model", "local-model",
+                    "--provider", "local", "--base-url", "http://localhost:1234/v1", "--yes",
+                    "--mu", "random:1001", "--mu-seed", "7", "--variants", "2")
+        first = json.loads(self.ok("settings", "-p", "first", "--json"))
+        second = json.loads(self.ok("settings", "-p", "second", "--json"))
+        self.assertEqual(first["levels"], second["levels"])
+        self.assertEqual(len(first["levels"]), 1002)
+        self.assertEqual(first["levels"][0], 0)
+        self.assertEqual(first["mu_generation"], {"method": "random", "count": 1001, "seed": 7})
+        changed = json.loads(self.ok("settings", "-p", "first", "--target-model", "different-target", "--json"))
+        self.assertEqual(changed["levels"], first["levels"])
+        self.assertEqual(changed["mu_generation"], first["mu_generation"])
+        updated = json.loads(self.ok("settings", "-p", "first", "--mu", "random:1200", "--mu-seed", "13", "--json"))
+        self.assertEqual(len(updated["levels"]), 1201)
+        self.assertEqual(updated["mu_generation"]["seed"], 13)
+        self.assertEqual(self.kernel.get_settings(self.kernel.load_project("first"))["levels"], updated["levels"])
+        ranged = json.loads(self.ok("settings", "-p", "first", "--mu", "0.2-1:0.2", "--json"))
+        self.assertEqual(ranged["mu_generation"], {"method": "range", "spec": "0.2-1:0.2"})
+        explicit = json.loads(self.ok("settings", "-p", "first", "--mu", "0.2,0.8", "--json"))
+        self.assertEqual(explicit["mu_generation"], {"method": "explicit"})
+
+    def test_target_reruns_and_scoring_changes_reuse_exact_approved_variants(self):
+        project = self.create()
+        self.generate()
+        self.approve()
+        variants = project.distorted_data_dir / "distortions_complete.csv"
+        original = variants.read_bytes()
+        saved_grid = self.kernel.get_settings(project)["levels"]
+        models = []
+
+        def adapter(model, **kwargs):
+            models.append(model)
+            return TargetAdapter({"provider": "openai-compatible", "adapter": "test-fixture", "generation_settings": "test fixture"},
+                                 answer_fn=lambda question, choices: "B")
+
+        for model in ("first-target", "second-target"):
+            with patch("chameleon.distortion.generator.create_target_adapter", side_effect=AssertionError("Evaluation must not regenerate variants")), \
+                 patch("chameleon.evaluation.direct.create_target_adapter", side_effect=adapter):
+                self.ok("evaluate", "-p", "run", "--model", model)
+            self.assertEqual(variants.read_bytes(), original)
+            self.assertEqual(self.kernel.get_settings(self.kernel.load_project("run"))["levels"], saved_grid)
+        self.assertEqual(models, ["first-target", "second-target"])
+        settings = json.loads(self.ok("settings", "-p", "run", "--aggregation", "mean",
+                                      "--mu-weighting", "severity", "--answer-format", "strict", "--json"))
+        self.assertEqual(settings["scoring"], {"aggregation": "mean", "weighting": "severity", "answer_policy": "strict"})
+        self.assertEqual(variants.read_bytes(), original)
+        self.assertEqual(settings["levels"], saved_grid)
+        (code, _, errors), _ = self.evaluate()
+        self.assertEqual(code, 0, errors)
 
 
 if __name__ == "__main__":

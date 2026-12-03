@@ -38,7 +38,7 @@ class CliParityTests(unittest.TestCase):
         return result, output.getvalue(), errors.getvalue()
 
     def create(self, levels="0,1"):
-        result = self.invoke("init", "--name", "run", "--model", "local-model", "--provider", "openai-compatible", "--base-url", "http://localhost:1234/v1", "--data", str(self.source), "--mu", levels, "--yes")
+        result = self.invoke("init", "--name", "run", "--model", "local-model", "--provider", "openai-compatible", "--base-url", "http://localhost:1234/v1", "--data", str(self.source), "--mu", levels, "--variants", "1", "--yes")
         self.assertEqual(result[0], 0, result)
         kernel = BenchmarkKernel(self.projects)
         return kernel, kernel.load_project("run")
@@ -209,7 +209,7 @@ class CliParityTests(unittest.TestCase):
                     writer.writerow(["001", "Does the signal contain the target pattern?", '{"A":"No","B":"Yes"}', "B", asset.name, "The answer about the target pattern must remain unchanged."])
                 code, _, errors = self.invoke("init", "--name", modality, "--modality", modality,
                     "--model", "local-model", "--provider", "openai-compatible", "--base-url", "http://localhost:1234/v1",
-                    "--data", str(manifest), "--mu", "0,1", "--axis", "media", "--yes")
+                    "--data", str(manifest), "--mu", "0,1", "--variants", "1", "--axis", "media", "--yes")
                 self.assertEqual(code, 0, errors)
                 code, _, errors = self.invoke("validate", "-p", modality)
                 self.assertEqual(code, 0, errors)

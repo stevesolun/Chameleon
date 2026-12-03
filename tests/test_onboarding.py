@@ -46,8 +46,8 @@ def test_scripted_init_normalizes_data_and_prints_custom_project_path(tmp_path, 
     config = yaml.safe_load((project / "config.yaml").read_text(encoding="utf-8"))
     assert config["target_model"]["name"] == "example-model"
     assert config["target_model"]["mode"] == "direct"
-    assert config["distortion"]["miu_values"] == [0.0, 0.3, 0.6, 1.0]
-    assert config["distortion"]["distortions_per_question"] == 1
+    assert config["distortion"]["miu_values"] == [index / 10 for index in range(11)]
+    assert config["distortion"]["distortions_per_question"] == 10
     with (project / "original_data" / "questions.csv").open(encoding="utf-8") as saved:
         rows = list(csv.DictReader(saved))
     assert [row["question_id"] for row in rows] == ["001", "002"]
@@ -55,7 +55,7 @@ def test_scripted_init_normalizes_data_and_prints_custom_project_path(tmp_path, 
     assert not (project / ".env").exists()
     output = capsys.readouterr().out
     assert "shell-test-secret" not in output
-    assert "Planned evaluation rows 8" in output
+    assert "Planned evaluation rows 202" in output
     quote = '"' if os.name == "nt" else "'"
     assert f"chameleon validate --project Pilot --projects-dir {quote}{base}{quote}" in output
 
@@ -104,7 +104,7 @@ def test_custom_miu_preserves_baseline_and_rejects_unbounded_range(tmp_path, cap
     source = _questions(tmp_path / "pilot.csv")
     base = tmp_path / "projects"
     assert _init(source, base, "--miu", "0-1:1e-20") == 1
-    assert "Use a larger step" in capsys.readouterr().err
+    assert "representable list size" in capsys.readouterr().err
     assert _init(source, base, "--miu", "0.0") == 1
     assert "at least one nonzero μ" in capsys.readouterr().err
 
@@ -113,7 +113,7 @@ def test_custom_miu_preserves_baseline_and_rejects_unbounded_range(tmp_path, cap
     config = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert config["distortion"]["miu_values"] == [0.0, 0.4, 1.0]
     assert config["distortion"]["distortions_per_question"] == 3
-    assert "Added μ=0.0" in capsys.readouterr().out
+    assert "μ=0.0 baseline included once" in capsys.readouterr().out
 
 
 def test_doctor_reports_credential_presence_without_reading_values_into_environment(tmp_path, monkeypatch, capsys):

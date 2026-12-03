@@ -37,7 +37,7 @@ def workspace(tmp_path, monkeypatch):
     import chameleon.ui
 
     kernel = BenchmarkKernel(tmp_path)
-    project = kernel.create_project(QUESTIONS, "release", "test-model", [0, 1])
+    project = kernel.create_project(QUESTIONS, "release", "test-model", [0, 1], 1)
     monkeypatch.setattr(sys, "argv", ["ui.py", "--projects-dir", str(tmp_path)])
     app = AppTest.from_file(str(Path(chameleon.ui.__file__))).run(timeout=30)
     app.selectbox(key="active_project").select("release").run(timeout=30)
@@ -245,8 +245,8 @@ def test_ui_every_modality_exposes_actual_axis_transform_and_parameter_controls(
 def test_ui_invalid_custom_grid_and_csv_do_not_create_project(workspace):
     app, _, project = workspace
     app.radio(key="new_mu_preset").set_value("Custom μ grid").run(timeout=30)
-    app.text_input(key="new_mu_values").set_value("0.5,1").run(timeout=30)
-    assert any("Include μ=0" in item.value for item in app.error)
+    app.text_input(key="new_mu_values").set_value("0").run(timeout=30)
+    assert app.error
     field(app, "radio", "Add questions").set_value("Paste CSV").run(timeout=30)
     app.text_area(key="questions_csv").set_value(QUESTIONS.to_csv(index=False)).run(timeout=30)
     assert app.button(key="create_submit").disabled
@@ -268,7 +268,7 @@ def test_ui_missing_media_preview_keeps_repair_editor_visible_but_blocks_approva
     Image.new("RGB", (24, 24), "red").save(image)
     source = QUESTIONS.assign(asset_path=str(image), invariants="Preserve the red image and unchanged arithmetic question.")
     kernel = BenchmarkKernel(tmp_path / "Projects")
-    project = kernel.create_project(source, "media", "test-model", [0, 1], modality="image",
+    project = kernel.create_project(source, "media", "test-model", [0, 1], 1, modality="image",
                                     experiment={"axis": "question"})
     monkeypatch.setattr(chameleon.models.providers, "create_target_adapter", lambda **kwargs:
                         TargetAdapter({}, complete_fn=lambda messages: REWRITE))

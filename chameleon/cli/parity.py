@@ -16,6 +16,18 @@ def _project(args):
     return kernel, kernel.load_project(args.project)
 
 
+def project_request_plan(project, settings):
+    """Count the fixed source questions without making model requests."""
+    from chameleon.core.datasets import load_original_files
+    from chameleon.core.design import benchmark_plan
+    try:
+        originals = load_original_files(sorted(project.original_data_dir.glob("*.csv")))
+    except (ValueError, TypeError, OSError):
+        # Settings and status must remain usable while repairing imported data.
+        return {"status": "unavailable", "reason": "Run validate to repair the project's original data before estimating requests."}
+    return benchmark_plan(len(originals), settings["levels"], settings["variants"])
+
+
 def parse_parameters(value):
     if value is None:
         return None
@@ -39,20 +51,25 @@ def _connection_options(args, prefix):
 
 def cmd_settings(args):
     try:
+        from chameleon.core.design import mu_generation_config
         kernel, project = _project(args)
         updates = {
-            "levels": validate_miu_values(args.miu) if args.miu is not None else None,
+            "levels": validate_miu_values(args.miu, seed=args.mu_seed) if args.miu is not None else None,
+            "mu_generation": mu_generation_config(args.miu, seed=args.mu_seed) if args.miu is not None else None,
             "variants": args.distortions_per_question,
             "axis": args.axis, "transform": args.transform, "seed": args.seed,
             "parameters": parse_parameters(args.parameters),
             "transport": parse_parameters(args.transport),
             "generator": _connection_options(args, "generator"),
             "target": _connection_options(args, "target"),
+            "scoring": {key: value for key, flag in (("aggregation", "aggregation"), ("weighting", "mu_weighting"), ("answer_policy", "answer_format"))
+                        if (value := getattr(args, flag, None)) is not None} or None,
         }
         if any(value is not None for value in updates.values()):
             kernel.configure(project, **updates, reset_variants=args.reset_variants)
             project = kernel.load_project(args.project)
         settings = kernel.get_settings(project)
+        settings["plan"] = project_request_plan(project, settings)
         if args.json:
             print(json.dumps(settings, indent=2, ensure_ascii=False, allow_nan=False))
         else:

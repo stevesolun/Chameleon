@@ -23,7 +23,8 @@ from chameleon.cli.validators import (
     validate_project_name,
 )
 from chameleon.core.project import Project
-from chameleon.core.schemas import BackendType, DistortionConfig, DistortionEngineConfig, Modality
+from chameleon.core.design import DEFAULT_VARIANTS, benchmark_plan, mu_generation_config, parse_mu_levels
+from chameleon.core.schemas import BackendType, DistortionEngineConfig, Modality
 
 
 DEFAULT_PROJECTS_DIR = "Projects"
@@ -42,8 +43,7 @@ def project_command(command: str, project_name: Optional[str], projects_dir: Pat
 def distortion_preset(name: str) -> tuple[list[float], int]:
     if name == "quick":
         return [0.0, 0.3, 0.6, 1.0], 1
-    defaults = DistortionConfig()
-    return sorted({*defaults.miu_values, 1.0}), defaults.distortions_per_question
+    return parse_mu_levels(), DEFAULT_VARIANTS
 
 
 def write_user_config(
@@ -176,16 +176,14 @@ def cmd_init_noninteractive(args):
             "gemini": BackendType.GOOGLE,
         }.get(provider, BackendType.OPENAI)
 
-        levels, variants = distortion_preset(args.preset or "quick")
+        levels, variants = distortion_preset(args.preset or "full")
         if args.miu is not None:
-            levels = validate_miu_values(args.miu)
-        baseline_added = 0.0 not in levels
-        if baseline_added:
-            levels.insert(0, 0.0)
+            levels = validate_miu_values(args.miu, seed=getattr(args, "mu_seed", 42))
+        generation = mu_generation_config(args.miu, seed=getattr(args, "mu_seed", 42))
         if mode == "direct" and len(levels) < 2:
             raise ValidationError("Direct evaluation requires at least one nonzero μ level as well as the baseline.")
         if args.distortions_per_question is not None:
-            variants = validate_integer(args.distortions_per_question, min_val=1, max_val=100)
+            variants = validate_integer(args.distortions_per_question, min_val=1)
 
         projects_dir = Path(args.projects_dir).expanduser()
         project_path = projects_dir / name
@@ -215,7 +213,9 @@ def cmd_init_noninteractive(args):
             kernel = BenchmarkKernel(projects_dir)
             project = kernel.create_project(
                 data, name, model, levels, variants, modality=modality,
-                provider=provider, base_url=base_url, experiment=experiment,
+                provider=provider, base_url=base_url, experiment=experiment, mu_generation=generation,
+                scoring={key: value for key, flag in (("aggregation", "aggregation"), ("weighting", "mu_weighting"), ("answer_policy", "answer_format"))
+                         if (value := getattr(args, flag, None)) is not None} or None,
             )
             try:
                 target = {"provider": provider, "model": model, "base_url": base_url,
@@ -254,6 +254,7 @@ def cmd_init_noninteractive(args):
                 )
                 write_user_config(project, provider, engine, base_url=base_url, mode=mode,
                                   provider=provider, api_key_env=args.api_key_env)
+                project.update_user_config({"distortion": {"miu_generation": generation}})
                 data.to_csv(project.original_data_dir / "questions.csv", index=False, encoding="utf-8")
             except (Exception, KeyboardInterrupt):
                 rmtree(project.project_dir)
@@ -264,10 +265,11 @@ def cmd_init_noninteractive(args):
 
     print(f"Created {project.project_dir}")
     print(f"Imported {len(data):,} questions into original_data/questions.csv")
-    if baseline_added:
-        print("Added μ=0.0 for the original-question baseline.")
-    planned_rows = len(data) * (1 + (len(levels) - 1) * variants)
-    print(f"μ levels {', '.join(map(str, levels))} with {variants} variant(s) per nonzero level")
+    print("μ=0.0 baseline included once per question.")
+    plan = benchmark_plan(len(data), levels, variants)
+    planned_rows = plan["target_requests"]
+    print(f"μ levels {', '.join(map(str, levels))} with N={variants} variant(s) per question per nonzero level")
+    print(f"Request plan: {len(data):,} questions × (1 baseline + {len(levels) - 1:,} nonzero μ levels × N={variants:,})")
     print(f"Planned evaluation rows {planned_rows:,} (including one baseline per question)")
     print("\nNext steps")
     for command in ("validate", "doctor", "distort"):

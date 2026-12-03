@@ -17,11 +17,10 @@ class TestUIInputs(unittest.TestCase):
         stream.name = name
         return stream
 
-    def test_mu_editor_uses_shared_parser_and_requires_baseline(self):
+    def test_mu_editor_uses_shared_parser_and_adds_baseline(self):
         from chameleon.ui import parse_mu_grid
         self.assertEqual(parse_mu_grid("0-1:0.25"), [0, .25, .5, .75, 1])
-        with self.assertRaisesRegex(ValueError, "μ=0"):
-            parse_mu_grid("0.25,1")
+        self.assertEqual(parse_mu_grid("0.25,1"), [0, .25, 1])
 
     def test_stage_uploaded_assets_resolves_only_uploaded_references(self):
         from chameleon.ui import stage_uploaded_assets

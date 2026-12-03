@@ -1,0 +1,146 @@
+# Experiment size and score calculation
+
+A project fixes its original questions, answer choices, correct answers, μ grid,
+variants and review decisions. Evaluate different target models against that same
+saved experiment. Each evaluation writes its own report; changing the target does
+not regenerate the questions or redraw random μ values.
+
+## Defaults and request counts
+
+New projects use ten nonzero levels, `0.1, 0.2, …, 1.0`, and ten variants per
+question at each of those levels. The unchanged baseline `μ=0` is always included
+and is evaluated **once per question**, regardless of N.
+
+For Q original questions, M nonzero μ levels and N variants at each nonzero level:
+
+\[
+\text{target requests per model} = Q(1 + MN).
+\]
+
+For 100 questions with the defaults, this is
+`100 × (1 + 10 × 10) = 10,100` target requests: 100 baselines plus 10,000
+distorted questions. Generation attempts and connection checks are additional
+requests. A second target model makes another 10,100 target requests against the
+same reviewed inputs.
+
+N must be a positive integer. There is no application-imposed upper cap. μ values
+must be finite, with `0 < μ ≤ 1` for distortions; the baseline is added if omitted.
+Explicit lists, exact decimal ranges and seeded random grids are supported:
+
+```sh
+chameleon init --name custom --data questions.csv --model "$MODEL_ID" \
+  --mu 0.05,0.2,0.7,1 --variants 10 --yes
+
+chameleon init --name dense --data questions.csv --model "$MODEL_ID" \
+  --mu 0.001-1:0.001 --variants 20 --yes
+
+chameleon init --name random-grid --data questions.csv --model "$MODEL_ID" \
+  --mu random:1000 --mu-seed 42 --variants 10 --yes
+```
+
+Random μ values are sampled once and saved along with their seed. Reopening the
+project or evaluating another model uses the saved values. Changing a generated
+experiment's μ grid or N requires an explicit archive/reset and new review.
+
+N specifies the required number of distinct variants. Some inputs and transforms
+cannot produce that many distinct valid outputs at a particular μ, especially
+when pixel values or other measurements are quantized. Generation keeps those
+slots incomplete after bounded retries; it does not pad the experiment with
+duplicates. Repair the variants during review or revise the experiment settings.
+
+## Default: median of trial accuracies
+
+At a nonzero μ, trial j contains one variant of every original question. Its
+accuracy is:
+
+\[
+A_{\mu,j}=\frac{1}{Q}\sum_{q=1}^{Q}c_{q,\mu,j},
+\qquad c_{q,\mu,j}\in\{0,1\}.
+\]
+
+The default performance for that μ is the median across the N trial accuracies:
+
+\[
+P_\mu=\operatorname{median}(A_{\mu,1},\ldots,A_{\mu,N}).
+\]
+
+For even N, the median is the arithmetic average of the two middle sorted trial
+accuracies. The baseline has one trial, so `P₀` is its ordinary accuracy.
+
+Generated variants store `trial_index=1..N`; the baseline uses `trial_index=0`.
+Imported variants without trial indices receive a recorded assignment when
+saved. Keep those indices in review CSVs so subsequent row sorting cannot change
+trial membership. Reports use the persisted indices, never invent new groupings.
+
+This calculation differs from taking a median of binary answers within each
+question. With binary outcomes, that alternative mainly measures whether a
+majority of a question's variants were correct. It remains available as the
+explicit `question_median` option. The `mean` option averages correctness across
+variants within each question, then averages questions.
+
+## Headline score and μ weights
+
+New projects give every selected μ, including the baseline, equal weight:
+
+\[
+w_\mu=\frac{1}{M+1},\qquad
+\text{Chameleon Score}=100\sum_{\mu}w_\mu P_\mu.
+\]
+
+The report shows the selected performance, normalized weight and contribution
+`100 × wμ × Pμ` for every μ. Contributions sum to the headline score before
+display rounding. It also shows every trial accuracy, mean and median, sample
+counts, response coverage and error counts.
+
+For example, four questions, two nonzero levels and N=3 require 28 requests:
+
+| μ | Trial accuracies | Mean | Median used | Weight | Score contribution |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 100% | 100% | 100% | 1/3 | 33.333… |
+| 0.5 | 100%, 75%, 0% | 58.333…% | 75% | 1/3 | 25 |
+| 1 | 50%, 25%, 0% | 25% | 25% | 1/3 | 8.333… |
+
+The final median-based score is **66.666…/100**. Selecting mean aggregation for
+the same responses gives **61.111…/100**. Neither result should be presented
+without its aggregation setting.
+
+Optional `severity` weighting uses `exp(2μ) / Σ exp(2μ)`, giving higher μ more
+weight. Choose settings before comparing models:
+
+```sh
+chameleon settings -p custom --aggregation trial_median \
+  --mu-weighting uniform --answer-format choice
+```
+
+## Correctness and answer format are separate
+
+New projects use the `choice` answer policy. A bare label is accepted, as is a
+label with the exact corresponding choice text, such as `A: Paris`, or a unique
+exact choice text. Conflicting label/text pairs, multiple answers and ambiguous
+explanations are rejected. Parsing does not receive the answer key and does not
+use another model to guess what a response meant.
+
+The report retains the raw response, extracted choice, correctness, parsing
+status and whether the response followed the requested label-only format.
+`strict` preserves the original label-only answer contract. Changing parsing
+policy changes the experiment's scoring metadata; it does not rewrite old runs.
+
+A missing or failed target request withholds the headline score. Rejected
+variants also withhold it. Unreviewed evaluation requires an explicit opt-out and
+is marked provisional. The question-cluster bootstrap resamples whole original
+questions and recomputes the chosen aggregation, keeping their associated
+variants together. It estimates question-sampling uncertainty for this fixed
+experiment, not all randomness from generation or inference.
+
+## Existing projects and comparisons
+
+Projects without an explicit scoring configuration retain legacy mean
+aggregation, severity weighting and strict answer parsing. Their existing report
+files remain unchanged. New configurable scoring is versioned separately.
+
+Compare model runs with the same dataset, trial assignment, μ grid, N, review
+decisions, scoring settings and prompt. Different μ grids or aggregation methods
+can give different scores even for the same model. μ is requested distortion
+strength within a transform; equal μ across modalities is not calibrated equal
+difficulty. Scores measure performance on the supplied tasks, not proof of
+general understanding.
