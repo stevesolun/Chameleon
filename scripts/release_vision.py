@@ -164,16 +164,18 @@ def response_audit(rows, completed):
         if (qid not in KEYS or row["distorted_question"] != QUESTION
                 or json.loads(row["options_json"]) != OPTIONS or len(details) >= 6):
             raise ValueError("Only the public release swatches may be logged.")
-        tokens = completed[row_identity(row)]["usage"]["output_tokens"]
+        metadata = completed[row_identity(row)]
+        tokens = metadata["usage"]["output_tokens"]
         outcome = ("invalid_answer" if row["evaluation_status"] == "invalid_answer" else
                    "correct" if row["is_correct"] == "1" else "wrong_choice")
         counts[outcome] += 1
         details.append({"id": qid, "mu": float(row["mu"]), "outcome": outcome,
                         "parse_status": row["answer_parse_status"], "output_tokens": tokens,
-                        "at_cap": tokens >= OUTPUT_LIMIT, "excerpt": row["raw_model_answer"][:120]})
+                        "at_cap": tokens >= OUTPUT_LIMIT, "finish_reason": metadata.get("finish_reason"),
+                        "excerpt": row["raw_model_answer"][:120]})
     return {"outcomes": counts, "parse_counts": dict(Counter(r["parse_status"] for r in details)),
             "output_limit": OUTPUT_LIMIT, "at_cap": sum(r["at_cap"] for r in details), "responses": details,
-            "note": "A cap hit suggests possible truncation. Benchmark journals do not record finish reasons."}
+            "note": "A cap hit alone does not confirm truncation. Check each recorded finish reason."}
 
 
 def color_control(directory, endpoint):

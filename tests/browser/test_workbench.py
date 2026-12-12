@@ -141,9 +141,9 @@ def capture_top(page, destination):
 
 def expander(page, label, expanded=True):
     settled(page)
-    # The label's nearest details element is unambiguous even when the wizard
-    # contains nested cost/scoring expanders and other tabs hold similar labels.
-    details = page.get_by_text(label, exact=True).filter(visible=True).locator("xpath=ancestor::details[1]")
+    # A rendered Markdown heading can have the same text as an expander.
+    # Only the summary element labels its own details, including nested ones.
+    details = page.locator("summary").filter(has=page.get_by_text(label, exact=True)).filter(visible=True).locator("xpath=parent::details")
     container = details.locator("..")
     if (details.get_attribute("open") is not None) != expanded:
         details.locator(":scope > summary").click()

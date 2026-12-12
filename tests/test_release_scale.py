@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 from statistics import mean, median
 import tempfile
@@ -19,6 +20,65 @@ from tests.test_scoring_v2 import results
 
 
 class DefaultGridTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("CHAMELEON_RECOVERY_STRESS") == "1", "Opt-in disk-intensive recovery exercise")
+    def test_recover_10100_responses(self):
+        """Exercise the full journal and exports with no endpoint or credentials."""
+        from collections import Counter
+        import pandas as pd
+        from chameleon.core.datasets import load_project_questions
+        from chameleon.distortion.generator import _new_rows
+        from chameleon.kernel import BenchmarkKernel
+        from chameleon.pdf_report import render_pdf
+        from chameleon.runs import RunInterrupted
+        from chameleon.verification import verify_run
+
+        with tempfile.TemporaryDirectory() as temp:
+            kernel = BenchmarkKernel(temp)
+            fixture = release_scale.QUESTION
+            questions = pd.DataFrame([
+                {"question_id": str(i), "subject": "Recovery fixture",
+                 "question": f"Problem {i}. " + fixture["question_text"],
+                 "answer_options": json.dumps(fixture["answer_options"]), "correct_answer": fixture["correct_answer"]}
+                for i in range(1, 101)
+            ])
+            project = kernel.create_project(questions, "scale", "controlled-test", provider="python")
+            data = _new_rows(load_project_questions(project), release_scale.LEVELS, 10)
+            stems = release_scale.reviewed_stems()
+            data["distorted_question"] = [
+                f"Problem {row.question_id}. " + stems[row.miu, row.trial_index] for row in data.itertuples()
+            ]
+            kernel.save_variants(project, data)
+            kernel.review_variants(project, reviewer="Synthetic test", reason="Fixed arithmetic with indexed prompts")
+            calls = Counter()
+
+            def answer(question, choices):
+                calls[question] += 1
+                return "C" if int(question.partition(".")[0].split()[-1]) <= 65 else "A"
+
+            def interrupt(event):
+                if event["event"] == "row_completed" and len(calls) == 2500:
+                    raise KeyboardInterrupt
+
+            with self.assertRaises(RunInterrupted) as interrupted:
+                kernel.evaluate(project, answer_fn=answer, event_callback=interrupt)
+            saved = interrupted.exception
+            partial = verify_run(saved.reports["score"].parent)
+            self.assertTrue(partial["ok"], partial)
+            self.assertEqual(partial["completed"], 2500)
+            self.assertIsNone(partial["score"])
+            recovered = BenchmarkKernel(temp)
+            paths = recovered.evaluate(recovered.load_project("scale"), answer_fn=answer, resume_run_id=saved.run_id)
+            directory = paths["score"].parent
+            self.assertEqual(calls, Counter(data["distorted_question"]))
+            self.assertEqual(len(calls), 10100)
+            final = verify_run(directory)
+            self.assertTrue(final["ok"], final)
+            self.assertEqual(final["completed"], 10100)
+            self.assertAlmostEqual(final["score"], 65.0)
+            pdf = directory / "final_report" / "REPORT.pdf"
+            pdf.write_bytes(render_pdf(directory))
+            release_scale.verify_report_exports(pdf.with_suffix(".md"), pdf, json.loads(paths["score"].read_text(encoding="utf-8")))
+
     def test_changed_wording_cannot_inherit_review(self):
         changed = release_scale.REWRITES.replace("added to", "subtracted from", 1)
         with patch.object(release_scale, "REWRITES", changed):

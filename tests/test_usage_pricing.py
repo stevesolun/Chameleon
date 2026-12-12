@@ -20,6 +20,16 @@ from chameleon.models.usage import call_telemetry, response_telemetry
 
 
 class UsageTests(unittest.TestCase):
+    def test_finish_reasons_are_bounded_and_never_inferred_from_output_counts(self):
+        response = SimpleNamespace(choices=[SimpleNamespace(finish_reason="length")])
+        self.assertEqual(response_telemetry(response)["finish_reason"], "length")
+        shortened = {"incomplete_details": {"reason": "max_output_tokens"}}
+        self.assertEqual(response_telemetry(shortened)["finish_reason"], "max_output_tokens")
+        for info in ({"usage": {"completion_tokens": 32}}, {"choices": []},
+                     {"choices": [{"finish_reason": "private diagnostic"}]},
+                     {"choices": [{"finish_reason": {"private": "diagnostic"}}]}):
+            self.assertNotIn("finish_reason", response_telemetry(info))
+
     def test_usage_and_provider_cost_are_allowlisted(self):
         response = {"id": "response-1", "_request_id": "request-1", "headers": {"Authorization": "SECRET"},
                     "usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28,

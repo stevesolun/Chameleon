@@ -15,6 +15,11 @@ from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
 
 
+# A truncated file can also contain valid JSON with the wrong value types.
+# Streamlit renders hidden tabs, so isolate each damaged run from the workspace.
+_RUN_READ_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError)
+
+
 def launch(projects_dir="Projects", port=8501):
     """Launch an optional UI bound to this machine, not the public network."""
     if find_spec("streamlit") is None:
@@ -167,6 +172,122 @@ def _verify_saved_run(st, directory):
         with st.expander("Verification checks"):
             for check in result["checks"]:
                 st.text(check)
+
+
+def _show_saved_score(st, directory):
+    """Report damaged metrics locally, keeping verification and other tabs usable."""
+    score = _run_file(directory, "score.json")
+    if score is None:
+        return
+    try:
+        summary = json.loads(score.read_text(encoding="utf-8"))
+        if not isinstance(summary, dict):
+            raise ValueError
+        _show_score_metrics(st, summary)
+    except _RUN_READ_ERRORS:
+        st.error("The saved score could not be read. The Markdown report and run archive are still available.")
+
+
+def _show_score_metrics(st, summary):
+    import pandas as pd
+
+    metric_columns = st.columns(4)
+    headline = summary.get("chameleon_score")
+    baseline = summary.get("baseline_accuracy")
+    coverage = summary.get("coverage", {})
+    review = summary.get("semantic_review", {})
+    metric_columns[0].metric("Chameleon Score", "Withheld" if headline is None else f"{headline:.1f} / 100")
+    metric_columns[1].metric("Baseline accuracy", "Unavailable" if baseline is None else f"{baseline:.1%}")
+    metric_columns[2].metric("Response coverage", f"{coverage.get('completed', 0)} / {coverage.get('expected', 0)}")
+    metric_columns[3].metric("Reviewed variants", f"{review.get('approved', 0)} / {review.get('expected', 0)}")
+    from chameleon.benchmark import explain_responses
+    if breakdown := explain_responses(summary):
+        st.write(breakdown)
+    interval = summary.get("confidence_interval_95")
+    if interval:
+        st.caption(f"95% question-bootstrap interval: {interval[0]:.1f}–{interval[1]:.1f}. Conditional on this dataset and these variants.")
+    for warning in summary.get("warnings", []):
+        st.warning(warning)
+    if summary.get("wording_audit"):
+        from chameleon.wording import audit_note
+        with st.expander("Observed wording changes"):
+            audit = summary["wording_audit"]
+            st.caption(audit_note(audit))
+            observed = pd.DataFrame(audit["by_mu"]).rename(columns={
+                "mu": "Requested μ", "median_distance": "Median trigram distance",
+                "reused_from_lower_mu": "Reused from lower μ", "variants": "Rows"})
+            st.dataframe(observed, hide_index=True, use_container_width=True)
+    if summary.get("experimental_design"):
+        st.subheader("Experiment conditions")
+        st.json(summary["experimental_design"], expanded=False)
+    if summary.get("accuracy_by_condition"):
+        st.dataframe(pd.DataFrame(summary["accuracy_by_condition"]), hide_index=True, use_container_width=True)
+    question_types = summary.get("question_types", {})
+    has_choices = not question_types or question_types.get("multiple_choice", 0) > 0
+    if summary.get("accuracy_by_miu"):
+        st.subheader("Accuracy and score contribution at each μ")
+        reported_scoring = summary.get("scoring", {})
+        method = f"Saved method: {reported_scoring.get('aggregation', 'legacy mean')} · μ weighting: {reported_scoring.get('weighting', 'legacy severity')}"
+        if has_choices:
+            method += f" · Multiple-choice matching: {reported_scoring.get('answer_policy', 'legacy strict')}"
+        st.caption(method)
+        if question_types.get("reference_answer"):
+            rule = summary.get("answer_rules", {}).get("reference_answer", "Normalized exact match.")
+            st.caption(f"Reference-answer matching: {rule}")
+        st.latex(r"\mathrm{Chameleon\ Score}=100\,\frac{\sum_{\mu}w_{\mu}A_{\mu}}{\sum_{\mu}w_{\mu}}")
+        st.caption("Aμ is the saved aggregation at that μ. The baseline uses one answer per question. Each weighted contribution is in score points; their sum is the reported score.")
+        by_mu = pd.DataFrame(summary["accuracy_by_miu"])
+        columns = [column for column in (
+            "miu", "trial_count", "N", "question_count", "expected", "completed", "correct", "incorrect",
+            "invalid_answers", "request_errors", "mean_accuracy", "median_accuracy", "question_median_accuracy",
+            "accuracy", "weight", "weighted_contribution", "format_compliant", "format_completed",
+            "format_fraction", "correct_noncompliant",
+        ) if column in by_mu]
+        display_mu = by_mu[columns].copy()
+        display_mu["miu"] = display_mu.miu.map(format_mu)
+        st.dataframe(display_mu, hide_index=True, use_container_width=True)
+        if "accuracy" in by_mu and by_mu.accuracy.notna().any():
+            st.caption("Accuracy by μ uses the saved scoring aggregation, including the selected median or mean.")
+            st.line_chart(by_mu.set_index("miu")["accuracy"])
+        trials = [{"miu": format_mu(level["miu"]), **trial}
+                  for level in summary["accuracy_by_miu"] for trial in level.get("trials", [])]
+        if trials:
+            with st.expander("Individual trial accuracies"):
+                st.dataframe(pd.DataFrame(trials), hide_index=True, use_container_width=True)
+    answer_format = summary.get("answer_format", {})
+    if answer_format and has_choices:
+        def count_label(value):
+            return "unavailable" if value is None else f"{value:,}"
+        st.caption(f"Response-format adherence: {count_label(answer_format.get('compliant'))} / {count_label(answer_format.get('completed'))} multiple-choice responses. "
+                   f"Correct answers outside the requested format: {count_label(answer_format.get('scored_correct_noncompliant'))}.")
+    with st.expander("Score details and provenance"):
+        st.json(summary)
+
+
+def _show_run_accounting(st, kernel, project, directory):
+    """Keep the saved quote and usage independently accessible after partial file loss."""
+    if (directory / "run.json").exists() or (directory / "run.json").is_symlink():
+        try:
+            if _run_file(directory, "run.json") is None:
+                raise ValueError
+            status = kernel.run_status(project, directory.name)
+            st.subheader("Usage and cost")
+            _usage_cost(st, status)
+        except _RUN_READ_ERRORS:
+            st.warning("Usage and cost could not be read. Check run.json and events.jsonl with Verify saved run.")
+    if (directory / "estimate.json").exists() or (directory / "estimate.json").is_symlink():
+        try:
+            path = _run_file(directory, "estimate.json")
+            if path is None:
+                raise ValueError
+            estimate = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(estimate, dict):
+                raise ValueError
+            with st.expander("Estimate saved before this run"):
+                st.caption("These are the token and rate assumptions used before execution, not a provider invoice.")
+                st.json(estimate, expanded=True)
+        except _RUN_READ_ERRORS:
+            st.warning("The saved estimate could not be read. Check estimate.json with Verify saved run.")
 
 
 def _pdf_revision(directory):
@@ -1067,7 +1188,7 @@ def _operation_panel(st, kernel, project, *, defer=False):
     # full render will then trigger a fresh results view on the next tick.
     try:
         snapshot = operation_status(project)
-    except (ValueError, OSError) as exc:
+    except _RUN_READ_ERRORS as exc:
         snapshot = exc
 
     @st.fragment(run_every=2)
@@ -1076,7 +1197,7 @@ def _operation_panel(st, kernel, project, *, defer=False):
             record = snapshot if initial_render else operation_status(project)
             if isinstance(record, Exception):
                 raise record
-        except (ValueError, OSError) as exc:
+        except _RUN_READ_ERRORS as exc:
             st.error("The saved operation cannot be read safely: " + str(exc))
             return
         if not record:
@@ -1230,8 +1351,8 @@ def main():
                 st.session_state[f"{role}_url_{selection}"] = connection["base_url"]
             st.session_state[f"restored_{'generator_' if generation_restore else ''}connection_{selection}"] = connection
             st.session_state["generator_connection_loaded" if generation_restore else "run_connection_loaded"] = True
-        except (ValueError, OSError) as exc:
-            st.error(str(exc))
+        except _RUN_READ_ERRORS:
+            st.error("The saved connection could not be restored. Check the selected run in Results.")
     question_count = None
     if settings is not None:
         st.info(f"**{settings['modality']}** · {len(settings['levels']) - 1:,} nonzero μ levels + baseline · "
@@ -1911,13 +2032,14 @@ def main():
                                 st.json(events, expanded=2)
                         else:
                             st.info("No persisted events are available for this run yet.")
-                    if (directory / "events.jsonl").is_file():
-                        st.download_button("Download event log", (directory / "events.jsonl").read_bytes(),
+                    event_file = _run_file(directory, "events.jsonl")
+                    if event_file is not None:
+                        st.download_button("Download event log", event_file.read_bytes(),
                                            f"{selection}_{chosen_run}_events.jsonl", "application/x-ndjson", key=f"history_events_{selection}")
                     st.download_button("Download run evidence", report_archive(directory), f"{selection}_{chosen_run}_evidence.zip",
                                        "application/zip", key=f"history_evidence_{selection}")
-            except (ValueError, OSError, KeyError) as exc:
-                st.error(str(exc))
+            except _RUN_READ_ERRORS:
+                st.warning("Run history could not be read. Check the saved files in Results with Verify saved run.")
 
     with report_tab:
         if project is None:
@@ -1933,97 +2055,13 @@ def main():
                 chosen = st.selectbox("Saved run", reports, format_func=lambda p: str(p.parent.relative_to(project.results_dir)))
                 _report_downloads(st, chosen.parent, project.config.project_name)
                 _verify_saved_run(st, chosen.parent)
-                score = _run_file(chosen.parent, "score.json")
-                summary = None
-                if score is not None:
-                    try:
-                        summary = json.loads(score.read_text(encoding="utf-8"))
-                        if not isinstance(summary, dict):
-                            raise ValueError
-                    except (OSError, ValueError):
-                        summary = None
-                        st.error("The saved score could not be read. The Markdown report and run archive are still available.")
-                if summary is not None:
-                    metric_columns = st.columns(4)
-                    headline = summary.get("chameleon_score")
-                    baseline = summary.get("baseline_accuracy")
-                    coverage = summary.get("coverage", {})
-                    review = summary.get("semantic_review", {})
-                    metric_columns[0].metric("Chameleon Score", "Withheld" if headline is None else f"{headline:.1f} / 100")
-                    metric_columns[1].metric("Baseline accuracy", "Unavailable" if baseline is None else f"{baseline:.1%}")
-                    metric_columns[2].metric("Response coverage", f"{coverage.get('completed', 0)} / {coverage.get('expected', 0)}")
-                    metric_columns[3].metric("Reviewed variants", f"{review.get('approved', 0)} / {review.get('expected', 0)}")
-                    from chameleon.benchmark import explain_responses
-                    if breakdown := explain_responses(summary):
-                        st.write(breakdown)
-                    if (chosen.parent / "run.json").is_file():
-                        st.subheader("Usage and cost")
-                        _usage_cost(st, kernel.run_status(project, chosen.parent.name))
-                    if (chosen.parent / "estimate.json").is_file():
-                        with st.expander("Estimate saved before this run"):
-                            st.caption("These are the token and rate assumptions used before execution, not a provider invoice.")
-                            st.json(json.loads((chosen.parent / "estimate.json").read_text(encoding="utf-8")), expanded=True)
-                    interval = summary.get("confidence_interval_95")
-                    if interval:
-                        st.caption(f"95% question-bootstrap interval: {interval[0]:.1f}–{interval[1]:.1f}. Conditional on this dataset and these variants.")
-                    for warning in summary.get("warnings", []):
-                        st.warning(warning)
-                    if summary.get("wording_audit"):
-                        from chameleon.wording import audit_note
-                        with st.expander("Observed wording changes"):
-                            audit = summary["wording_audit"]
-                            st.caption(audit_note(audit))
-                            observed = pd.DataFrame(audit["by_mu"]).rename(columns={
-                                "mu": "Requested μ", "median_distance": "Median trigram distance",
-                                "reused_from_lower_mu": "Reused from lower μ", "variants": "Rows"})
-                            st.dataframe(observed, hide_index=True, use_container_width=True)
-                    if summary.get("experimental_design"):
-                        st.subheader("Experiment conditions")
-                        st.json(summary["experimental_design"], expanded=False)
-                    if summary.get("accuracy_by_condition"):
-                        st.dataframe(pd.DataFrame(summary["accuracy_by_condition"]), hide_index=True, use_container_width=True)
-                    question_types = summary.get("question_types", {})
-                    has_choices = not question_types or question_types.get("multiple_choice", 0) > 0
-                    if summary.get("accuracy_by_miu"):
-                        st.subheader("Accuracy and score contribution at each μ")
-                        reported_scoring = summary.get("scoring", {})
-                        method = f"Saved method: {reported_scoring.get('aggregation', 'legacy mean')} · μ weighting: {reported_scoring.get('weighting', 'legacy severity')}"
-                        if has_choices:
-                            method += f" · Multiple-choice matching: {reported_scoring.get('answer_policy', 'legacy strict')}"
-                        st.caption(method)
-                        if question_types.get("reference_answer"):
-                            rule = summary.get("answer_rules", {}).get("reference_answer", "Normalized exact match.")
-                            st.caption(f"Reference-answer matching: {rule}")
-                        st.latex(r"\mathrm{Chameleon\ Score}=100\,\frac{\sum_{\mu}w_{\mu}A_{\mu}}{\sum_{\mu}w_{\mu}}")
-                        st.caption("Aμ is the saved aggregation at that μ. The baseline uses one answer per question. Each weighted contribution is in score points; their sum is the reported score.")
-                        by_mu = pd.DataFrame(summary["accuracy_by_miu"])
-                        columns = [column for column in (
-                            "miu", "trial_count", "N", "question_count", "expected", "completed", "correct", "incorrect",
-                            "invalid_answers", "request_errors", "mean_accuracy", "median_accuracy", "question_median_accuracy",
-                            "accuracy", "weight", "weighted_contribution", "format_compliant", "format_completed",
-                            "format_fraction", "correct_noncompliant",
-                        ) if column in by_mu]
-                        display_mu = by_mu[columns].copy()
-                        display_mu["miu"] = display_mu.miu.map(format_mu)
-                        st.dataframe(display_mu, hide_index=True, use_container_width=True)
-                        if "accuracy" in by_mu and by_mu.accuracy.notna().any():
-                            st.caption("Accuracy by μ uses the saved scoring aggregation, including the selected median or mean.")
-                            st.line_chart(by_mu.set_index("miu")["accuracy"])
-                        trials = [{"miu": format_mu(level["miu"]), **trial}
-                                  for level in summary["accuracy_by_miu"] for trial in level.get("trials", [])]
-                        if trials:
-                            with st.expander("Individual trial accuracies"):
-                                st.dataframe(pd.DataFrame(trials), hide_index=True, use_container_width=True)
-                    answer_format = summary.get("answer_format", {})
-                    if answer_format and has_choices:
-                        def count_label(value):
-                            return "unavailable" if value is None else f"{value:,}"
-                        st.caption(f"Response-format adherence: {count_label(answer_format.get('compliant'))} / {count_label(answer_format.get('completed'))} multiple-choice responses. "
-                                   f"Correct answers outside the requested format: {count_label(answer_format.get('scored_correct_noncompliant'))}.")
-                    with st.expander("Score details and provenance"):
-                        st.json(summary)
+                _show_saved_score(st, chosen.parent)
+                _show_run_accounting(st, kernel, project, chosen.parent)
                 with st.expander("Complete explanation and report", expanded=True):
-                    st.markdown(chosen.read_text(encoding="utf-8"))
+                    try:
+                        st.markdown(chosen.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError):
+                        st.warning("The Markdown report could not be read. Check REPORT.md with Verify saved run.")
                 _show_run_answers(st, chosen.parent)
                 from chameleon.comparison import comparison_panel
                 comparison_panel(st, chosen, reports)

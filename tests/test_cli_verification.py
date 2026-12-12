@@ -1,10 +1,11 @@
 """User-facing verification over the same on-disk CLI and dashboard runs."""
 
 import json
+import os
 import unittest
 from unittest.mock import MagicMock, patch
 
-from chameleon.ui import _verify_saved_run
+from chameleon.ui import _show_run_accounting, _show_saved_score, _verify_saved_run
 from tests import test_cli_release as fixtures
 
 
@@ -71,6 +72,53 @@ class VerificationJourneyTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertFalse(json.loads(result)["ok"])
             self.assertTrue(json.loads(result)["errors"])
+
+    def test_damaged_accounting_files_still_allow_verification_and_other_sections(self):
+        directory = self.prepared()
+        project = self.kernel.load_project("run")
+        for name, content in (("run.json", b"{"), ("run.json", b"[]"), ("events.jsonl", b"null\n"),
+                              ("estimate.json", b"{"), ("estimate.json", b"false")):
+            with self.subTest(name=name, content=content):
+                path = directory / name
+                original = path.read_bytes()
+                path.write_bytes(content)
+                try:
+                    st = MagicMock()
+                    _show_run_accounting(st, self.kernel, project, directory)
+                    st.warning.assert_called_once()
+                    self.assertIn(name, st.warning.call_args.args[0])
+                    if name == "estimate.json":
+                        st.json.assert_not_called()
+                        st.subheader.assert_called_once_with("Usage and cost")
+                    else:
+                        st.json.assert_called_once()
+                    st.button.return_value = True
+                    _verify_saved_run(st, directory)
+                    st.error.assert_called_once()
+                    self.assertEqual(path.read_bytes(), content)
+                finally:
+                    path.write_bytes(original)
+
+    def test_malformed_nested_score_does_not_disable_run_accounting(self):
+        directory = self.prepared()
+        (directory / "score.json").write_text('{"coverage": null}', encoding="utf-8")
+        st = MagicMock()
+        st.columns.return_value = [MagicMock() for _ in range(4)]
+        _show_saved_score(st, directory)
+        st.error.assert_called_once()
+        _show_run_accounting(st, self.kernel, self.kernel.load_project("run"), directory)
+        st.subheader.assert_called_with("Usage and cost")
+
+    def test_linked_quote_is_not_shown(self):
+        directory = self.prepared()
+        project = self.kernel.load_project("run")
+        quote = directory / "estimate.json"
+        quote.unlink()
+        os.link(self.source, quote)
+        st = MagicMock()
+        _show_run_accounting(st, self.kernel, project, directory)
+        st.json.assert_not_called()
+        self.assertTrue(any("estimate.json" in call.args[0] for call in st.warning.call_args_list))
 
     def test_no_automatic_verification_and_no_claim_of_completion_for_paused_run(self):
         st = MagicMock()

@@ -123,6 +123,19 @@ it creates the project, restarts the process again and checks that the completed
 setup draft stays cleared. Its assertions and `restart-result.json` are part of
 the release gate; the linked CI outcome determines whether they passed.
 
+## Rehearse a large recovery without credentials
+
+The opt-in disk test runs the kernel with a controlled Python answer function.
+It builds 100 indexed copies of a known question, creates 10,100 response slots,
+interrupts after 2,500 durable completions, verifies the partial evidence and
+resumes through a new kernel. It checks each distinct prompt was submitted once,
+recomputes the expected 65/100 and inspects Markdown and PDF. The temporary
+project is removed on exit. This measures software behavior on a large journal.
+
+```sh
+CHAMELEON_RECOVERY_STRESS=1 python -m unittest tests.test_release_scale.DefaultGridTests.test_recover_10100_responses
+```
+
 ## Coverage and evidence
 
 | Layer | Release check |

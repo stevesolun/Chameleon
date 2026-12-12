@@ -159,7 +159,7 @@ chameleon settings -p first-run --json
 chameleon settings -p first-run --mu 0,0.25,0.5,0.75,1 --seed 42
 ```
 
-If variants already exist, a change to their experimental design requires `--reset-variants`. Inspect the current configuration before resetting it. For media projects, the Settings tab also exposes **Transport settings JSON**; the equivalent CLI flag is `settings --transport JSON`. See [transport settings](docs/modalities.md#transport-settings).
+If variants already exist, a change to their experimental design requires `--reset-variants`. Inspect the current configuration before resetting it. For media projects, the Settings tab also exposes **Model transport settings (JSON)**. The equivalent CLI flag is `settings --transport JSON`. See [transport settings](docs/modalities.md#transport-settings).
 
 ### 3. Generate and review
 

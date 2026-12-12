@@ -181,9 +181,43 @@ def _dataset_record(row, media):
     return (data["question_id"], data["miu"], data["distortion_id"], _dump(data).encode())
 
 
+def _check_provenance(manifest, summary):
+    """Cross-check runtime facts without assuming the requested and routed model IDs coincide."""
+    config, adapter = manifest["configuration"], manifest.get("adapter_metadata", {})
+    design, metadata = summary["experimental_design"], summary["run_metadata"]
+    experiment = config["experiment"]
+    _matches(design, {key: experiment[key] for key in ("modality", "axis")}, "Experiment design")
+    _matches(design["settings"], {**experiment, "scoring": config["scoring"]}, "Experiment settings")
+    expected = {key: config[key] for key in ("prompt_version", "answer_policy", "answer_parser_version")}
+    expected["benchmark_module"] = experiment["modality"]
+    # An injected adapter can omit model and provider metadata. The writer
+    # uses "unknown" for an absent provider and falls back to the requested
+    # model for an absent route. Sampling descriptions are adapter-specific.
+    if "model" in metadata or "model" in adapter:
+        expected["model"] = config["model"]
+    if "modality" in metadata or "modality" in adapter:
+        expected["modality"] = experiment["modality"]
+    if "provider" in adapter or metadata["provider"] != "unknown":
+        expected["provider"] = config["provider"]
+    _matches(metadata, expected, "Run metadata")
+    if "adapter_metadata" in manifest:
+        recorded = {key: adapter[key] for key in (
+            "provider", "model", "prompt_version", "max_retries", "endpoint", "modality", "transport",
+            "input_representation", "video_sampling", "video_fps", "max_asset_bytes", "max_table_chars"
+        ) if key in adapter}
+        recorded.update(adapter=adapter.get("adapter", "unknown"),
+                        generation_settings=adapter.get("generation_settings", "Independent requests"),
+                        routed_model=adapter.get("routed_model", config["model"]))
+        _matches(metadata, recorded, "Recorded adapter")
+
+
 def _results(directory, manifest, inputs, fields, states, committed, summary):
     config = manifest["configuration"]
     design, metadata = summary["experimental_design"], summary["run_metadata"]
+    provenance = {key: metadata[key] for key in (
+        "adapter", "prompt_version", "routed_model", "benchmark_module", "generation_settings", "evaluated_at"
+    )}
+    provenance.update(target_provider=metadata["provider"], modality=design["modality"])
     data = []
     levels = defaultdict(lambda: defaultdict(dict))
     statuses, reviews, failures = Counter(), Counter(), {}
@@ -192,17 +226,20 @@ def _results(directory, manifest, inputs, fields, states, committed, summary):
             identity = row_identity(row)
             _require(inputs.pop(identity, None) == _digest([row[key] for key in fields]),
                      "Duplicate, changed or unexpected input in results.csv.")
-            _require(json.loads(row["experiment_settings_json"]) == design["settings"]
-                     and row["modality"] == design["modality"] == row["benchmark_module"]
-                     and row["target_provider"] == metadata["provider"]
-                     and row["routed_model"] == metadata["routed_model"],
-                     "Model or experiment settings in results.csv changed.")
+            _matches(row, provenance, "A results.csv row")
+            _require(json.loads(row["experiment_settings_json"]) == design["settings"],
+                     "Experiment settings in results.csv changed.")
+            level = float(row["miu"])
+            axis = design["axis"] if level else "baseline"
+            _require(row["axis"] == axis
+                     and float(row["question_mu"]) == (level if axis in ("question", "joint") else 0)
+                     and float(row["media_mu"]) == (level if axis in ("media", "joint") else 0),
+                     "Perturbation coordinates in results.csv disagree with the saved design.")
             data.append(_dataset_record(row, design["modality"] != "text"))
             status = states.get(identity, "not_started")
             result = _response(row, config, status)
             if identity in committed:
                 _require(_digest(result) == committed[identity], "A results.csv answer differs from its journal.")
-            level = float(row["miu"])
             question = levels[level][row["question_id"]]
             trial = int(row.get("trial_index", len(question) + 1 if level else 0))
             _require(trial not in question, "Duplicate question, μ and trial in results.csv.")
@@ -351,6 +388,7 @@ def verify_run(directory):
         _require(summary.get("fingerprint_version") == "chameleon-inputs-v3",
                  "This report uses an unsupported input fingerprint version.")
         _matches(summary, {"model": config["model"], "scoring": config["scoring"]}, "Run configuration")
+        _check_provenance(manifest, summary)
         _matches(summary["execution"], {key: manifest[key] for key in (
             "run_id", "status", "resume_count", "fingerprint", "input_fingerprint", "usage",
             "usage_coverage", "cost")}, "Saved execution")

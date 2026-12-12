@@ -116,6 +116,14 @@ class VerificationTests(unittest.TestCase):
             ("results.csv", {"mu": "0.5"}),
             ("results.csv", {"trial_index": "2"}),
             ("results.csv", {"target_provider": "other"}),
+            ("results.csv", {"prompt_version": "other"}),
+            ("results.csv", {"adapter": "other"}),
+            ("results.csv", {"generation_settings": "other"}),
+            ("results.csv", {"routed_model": "other"}),
+            ("results.csv", {"evaluated_at": "other"}),
+            ("results.csv", {"axis": "media"}),
+            ("results.csv", {"question_mu": "0"}),
+            ("results.csv", {"media_mu": "1"}),
             ("results.csv", {"experiment_settings_json": "{}"}),
             ("failures.csv", {"raw_model_answer": "DO_NOT_LEAK"}),
             ("failures.csv", {"correct_answer": "A"}),
@@ -128,6 +136,37 @@ class VerificationTests(unittest.TestCase):
             path.write_bytes(saved)
         change_csv(folder / "results.csv", lambda rows: rows.pop())
         self.invalid(folder)
+
+    def test_consistent_row_and_report_edits_still_disagree_with_run(self):
+        folder = self.run_folder("B")
+        paths = [folder / "score.json", folder / "final_report" / "score.json"]
+        results = folder / "results.csv"
+        original = {path: path.read_bytes() for path in paths + [results]}
+        for key in ("model", "provider", "prompt_version", "answer_policy", "answer_parser_version",
+                    "adapter", "routed_model", "generation_settings"):
+            with self.subTest(key=key):
+                for path in paths:
+                    change_json(path, lambda score: score["run_metadata"].update({key: "DO_NOT_LEAK"}))
+                if key != "model":
+                    column = "target_provider" if key == "provider" else key
+
+                    def update_all(rows):
+                        for row in rows:
+                            row[column] = "DO_NOT_LEAK"
+
+                    change_csv(results, update_all)
+                self.invalid(folder)
+                for path, data in original.items():
+                    path.write_bytes(data)
+        self.verified(folder)
+
+    def test_custom_adapter_route_and_missing_optional_model(self):
+        from chameleon.models.providers import TargetAdapter
+        adapter = TargetAdapter({"provider": "python", "adapter": "custom", "routed_model": "local/fixture"},
+                                answer_fn=lambda *args: "B")
+        with patch("chameleon.evaluation.direct.create_target_adapter", return_value=adapter):
+            folder = self.run_folder("B")
+        self.assertEqual(self.verified(folder)["score"], 100)
 
     def test_score_changes_detected_even_if_both_copies_agree(self):
         folder = self.run_folder("B")
@@ -246,5 +285,12 @@ class MediaVerificationTests(unittest.TestCase):
         result = verify_run(folder)
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["score"], 100)
+        paths = (folder / "score.json", folder / "final_report" / "score.json")
+        original = paths[0].read_bytes()
+        for path in paths:
+            change_json(path, lambda score: score["run_metadata"].update(input_representation="other"))
+        self.assertFalse(verify_run(folder)["ok"])
+        for path in paths:
+            path.write_bytes(original)
         change_csv(folder / "results.csv", lambda rows: rows[1].update(asset_sha256="a" * 64))
         self.assertFalse(verify_run(folder)["ok"])
