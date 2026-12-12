@@ -12,6 +12,23 @@ from tests.live.test_provider_smoke import selected_model, skip_reason
 
 
 class ProviderSmokeHarnessTests(unittest.TestCase):
+    def test_enabled_live_gate_fails_on_zero_requests_or_skipped_selected_route(self):
+        skipped = {"provider": "openai", "modality": "text", "status": "skipped", "requests": 0}
+        passed = {"provider": "gemini", "modality": "text", "status": "passed", "requests": 1}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "matrix.json"
+            env = {"CHAMELEON_LIVE_PROVIDER_TESTS": "1", "CHAMELEON_LIVE_PROVIDER_REPORT": str(path)}
+            with patch.dict(os.environ, env, clear=True), patch.object(live_smoke.LiveProviderSmokeTests, "records", [skipped]):
+                with self.assertRaisesRegex(AssertionError, "no routes ran"):
+                    live_smoke.LiveProviderSmokeTests.tearDownClass()
+                self.assertEqual(json.loads(path.read_text())["counts"]["passed"], 0)
+                live_smoke.LiveProviderSmokeTests.records.append(passed)
+                live_smoke.LiveProviderSmokeTests.tearDownClass()
+                os.environ["CHAMELEON_LIVE_OPENAI_MODEL"] = "configured"
+                with self.assertRaisesRegex(AssertionError, "openai/text"):
+                    live_smoke.LiveProviderSmokeTests.tearDownClass()
+                self.assertEqual(json.loads(path.read_text())["counts"]["skipped"], 1)
+
     def test_no_opt_in_or_selected_key_never_constructs_a_client(self):
         cases = [
             ({"OPENAI_API_KEY": "fixture-secret", "CHAMELEON_LIVE_OPENAI_MODEL": "exact-model"}, "opt_in_disabled"),

@@ -308,9 +308,12 @@ def _score(summary, config, levels, statuses, reviews, output, has_trials):
         if not mu:
             _matches(summary, {"baseline_accuracy": average}, "Baseline")
     state = "incomplete" if completed != total else ("rejected_paraphrases" if reviews["rejected"] else "complete")
+    if state == "complete" and reviews["approved"] != total - q:
+        state = "complete_unreviewed"
+        output["status"] = state
     if abs(score - 100) < 1e-12:
         score = 100.0
-    output["score"] = score if state == "complete" else None
+    output["score"] = score if state in ("complete", "complete_unreviewed") else None
     _matches(summary, {"question_count": q, "row_count": total, "status": state,
                        "chameleon_score": output["score"]}, "Overall score")
     _matches(summary["execution"], {"total": total, "completed": completed, "correct": correct,

@@ -131,6 +131,16 @@ class LiveProviderSmokeTests(unittest.TestCase):
         path = Path(os.getenv("CHAMELEON_LIVE_PROVIDER_REPORT", ".release-test/providers/provider-matrix.json"))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+        if os.getenv("CHAMELEON_LIVE_PROVIDER_TESTS") == "1" and not report["counts"]["failed"]:
+            skipped = [
+                f"{row['provider']}/{row['modality']}" for row in cls.records
+                if row["status"] == "skipped" and selected_model(row["provider"], row["modality"], os.environ)
+            ]
+            if skipped:
+                raise AssertionError("Configured live routes were skipped. Check keys and transport support for "
+                                     + ", ".join(skipped) + " in the provider matrix.")
+            if not report["counts"]["passed"]:
+                raise AssertionError("Live provider checks enabled but no routes ran. Set an exact model ID and its provider key.")
 
     def check_route(self, provider, modality):
         record = {"provider": provider, "modality": modality, "status": "skipped", "requests": 0}

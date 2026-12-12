@@ -8,6 +8,8 @@ The same kernel powers the **browser dashboard, CLI and Python API**. Executable
 
 Qwen2.5-0.5B-Instruct ran locally through llama.cpp with 676 MB of weights. It answered the capital and planet questions correctly every time and missed all five versions of the arithmetic question. The result was **66.67/100** at each μ and overall. Three questions are enough to check the software but too few to rank models. The CSV identifies which rewrites came from the generator and which a reviewer supplied. Read [how the score works](docs/scoring.md) and [how to resume a run or estimate costs](docs/run-management.md).
 
+**Release scope** · Start with a [local text evaluation](docs/general-availability.md) using an OpenAI-compatible server. The release suite also exercises real image and numeric-table inference. Check the support matrix before planning a hosted, audio or video study.
+
 ## Start the dashboard
 
 ```bash
@@ -212,6 +214,18 @@ chameleon estimate -p first-run
 
 Resume keeps completed responses and retries unresolved rows in the same recorded run. A different experiment or target needs a new run. The cost calculator separates generator and target request counts, assumed tokens and pricing provenance; unknown prices remain unknown. Reports retain provider-reported token usage where available. See [run management and costs](docs/run-management.md) for details and flags.
 
+### 6. Verify a result and compare models
+
+In **Results**, click **Verify saved run**. For a comparison, run another model on the same reviewed project, choose its result, then open **Compare saved runs**. Select the earlier reference and click **Compare runs**. You can download the comparison as JSON. The equivalent commands use the IDs from `chameleon runs`.
+
+```bash
+chameleon verify -p first-run --run RUN_ID
+chameleon compare -p first-run --reference RUN_ID --candidate SECOND_RUN_ID
+chameleon compare -p first-run --reference RUN_ID --candidate SECOND_RUN_ID --json > comparison.json
+```
+
+Both commands work from saved evidence without sending model requests. Verification checks the journal, inputs, answers and score. Comparison requires two complete, reviewed runs on identical trials and reports the difference in score points with gains and losses at each μ. For text rewrites, inspect **Observed wording changes** for repeated wording and any levels where measured change decreased. [See the calculations and limits](docs/scoring.md).
+
 ## Run a media benchmark
 
 Add `asset_path` and a nonblank `invariants` description to each question row. Relative paths resolve against the manifest's directory. The importer copies each asset into the project and records its content hash. See the [media manifest example and format requirements](docs/modalities.md#input-manifest).
@@ -314,7 +328,7 @@ The optional `chameleon demo` command is an explicitly synthetic offline fixture
 
 Run `python -m pytest tests` for the regression suite. The separate
 [real model release journey](docs/release-verification.md) downloads a pinned
-Qwen model under 1 GB, uses actual local inference, exercises the CLI and
+Qwen model and a small SmolVLM vision model, uses local inference, exercises the CLI and
 Chromium dashboard, and saves reports, generated questions and browser traces.
 It also documents the tested actions and the limits of that evidence.
 

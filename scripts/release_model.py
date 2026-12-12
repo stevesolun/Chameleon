@@ -751,12 +751,15 @@ def main():
     if args.action == "journey":
         journey(root, args.reviewed)
         if __package__:
+            from .release_numeric import journey as check_numeric
             from .release_scale import run_default_grid
             from .release_vision import journey as check_vision
         else:
+            from release_numeric import journey as check_numeric
             from release_scale import run_default_grid
             from release_vision import journey as check_vision
         run_default_grid(root)
+        check_numeric(root)
         if not args.text_only:
             check_vision(root)
     elif args.action == "probe":

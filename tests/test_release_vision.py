@@ -12,6 +12,28 @@ from scripts import release_vision as vision
 
 
 class ReleaseVisionTests(unittest.TestCase):
+    def test_audit_separates_invalid_replies_from_wrong_choices_and_cap_hits(self):
+        from chameleon.runs import row_identity
+
+        rows, telemetry = [], {}
+        for index, (status, correct, tokens) in enumerate((
+                ("completed", "1", 2), ("invalid_answer", "0", 32), ("completed", "0", 32))):
+            row = {"question_id": "tile1", "distortion_id": f"row{index}", "miu": str(index / 2),
+                   "mu": str(index / 2), "trial_index": "1" if index else "0",
+                   "distorted_question": vision.QUESTION, "options_json": json.dumps(vision.OPTIONS),
+                   "evaluation_status": status, "answer_parse_status": status, "is_correct": correct,
+                   "raw_model_answer": "A" if correct == "1" else ("B" if status == "completed" else "?" * 600)}
+            rows.append(row)
+            telemetry[row_identity(row)] = {"usage": {"output_tokens": tokens}}
+        audit = vision.response_audit(rows, telemetry)
+        self.assertEqual(audit["outcomes"], {"correct": 1, "wrong_choice": 1, "invalid_answer": 1})
+        self.assertEqual(audit["at_cap"], 2)
+        self.assertEqual(len(audit["responses"][1]["excerpt"]), 120)
+        self.assertEqual(len(rows[1]["raw_model_answer"]), 600)
+        rows[0]["distorted_question"] = "Private question"
+        with self.assertRaisesRegex(ValueError, "public release swatches"):
+            vision.response_audit(rows, telemetry)
+
     def test_reviewed_brightness_pairs_keep_opposite_answers_and_one_question(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

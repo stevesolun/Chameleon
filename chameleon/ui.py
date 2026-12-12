@@ -153,6 +153,8 @@ def _verify_saved_run(st, directory):
         result = verify_run(directory)
     if result["ok"]:
         st.success("Run evidence verified.")
+        if result["status"] == "complete_unreviewed":
+            st.warning("The score is provisional because some variants lack review. It cannot be used for paired comparisons.")
         score = result["score"]
         summary = "Score withheld." if score is None else f"Recalculated score of {score:.2f} / 100."
         st.write(f"{result['completed']:,} of {result['rows']:,} responses completed. {summary}")
@@ -1951,6 +1953,9 @@ def main():
                     metric_columns[1].metric("Baseline accuracy", "Unavailable" if baseline is None else f"{baseline:.1%}")
                     metric_columns[2].metric("Response coverage", f"{coverage.get('completed', 0)} / {coverage.get('expected', 0)}")
                     metric_columns[3].metric("Reviewed variants", f"{review.get('approved', 0)} / {review.get('expected', 0)}")
+                    from chameleon.benchmark import explain_responses
+                    if breakdown := explain_responses(summary):
+                        st.write(breakdown)
                     if (chosen.parent / "run.json").is_file():
                         st.subheader("Usage and cost")
                         _usage_cost(st, kernel.run_status(project, chosen.parent.name))
@@ -1963,6 +1968,15 @@ def main():
                         st.caption(f"95% question-bootstrap interval: {interval[0]:.1f}–{interval[1]:.1f}. Conditional on this dataset and these variants.")
                     for warning in summary.get("warnings", []):
                         st.warning(warning)
+                    if summary.get("wording_audit"):
+                        from chameleon.wording import audit_note
+                        with st.expander("Observed wording changes"):
+                            audit = summary["wording_audit"]
+                            st.caption(audit_note(audit))
+                            observed = pd.DataFrame(audit["by_mu"]).rename(columns={
+                                "mu": "Requested μ", "median_distance": "Median trigram distance",
+                                "reused_from_lower_mu": "Reused from lower μ", "variants": "Rows"})
+                            st.dataframe(observed, hide_index=True, use_container_width=True)
                     if summary.get("experimental_design"):
                         st.subheader("Experiment conditions")
                         st.json(summary["experimental_design"], expanded=False)

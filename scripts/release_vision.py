@@ -5,11 +5,14 @@ changes, but each answer is checked directly against all decoded pixels before
 approval. Model correctness is measured, never used as the release threshold.
 """
 import argparse
+import base64
+from collections import Counter
 from contextlib import contextmanager
 import json
 import math
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import time
@@ -35,6 +38,7 @@ QUESTION = "What color is the image?"
 OPTIONS = {"A": "Red", "B": "Blue"}
 KEYS = {"tile1": "A", "tile2": "B"}
 LEVELS = (0.0, 0.5, 1.0)
+OUTPUT_LIMIT = 32
 
 
 def download(root):
@@ -65,7 +69,7 @@ def serve(root, log):
         "--model", str(root / "models" / WEIGHTS), "--mmproj", str(root / "models" / PROJECTOR),
         "--alias", MODEL, "--host", "127.0.0.1", "--port", str(port), "--n-gpu-layers", "0",
         "--ctx-size", "4096", "--threads", "2", "--parallel", "1", "--seed", "42",
-        "--temp", "0", "--n-predict", "32",
+        "--temp", "0", "--n-predict", str(OUTPUT_LIMIT),
     ]
     libraries = {str(path.parent) for path in runtime.rglob("libllama.so*")}
     env = dict(os.environ, LD_LIBRARY_PATH=":".join(sorted(libraries)))
@@ -149,6 +153,59 @@ def prepare(kernel, directory, endpoint):
     return project
 
 
+def response_audit(rows, completed):
+    """Bounded diagnostics only for this script's six public, synthetic swatches."""
+    from chameleon.runs import row_identity
+
+    counts = {"correct": 0, "wrong_choice": 0, "invalid_answer": 0}
+    details = []
+    for row in rows:
+        qid = row["question_id"]
+        if (qid not in KEYS or row["distorted_question"] != QUESTION
+                or json.loads(row["options_json"]) != OPTIONS or len(details) >= 6):
+            raise ValueError("Only the public release swatches may be logged.")
+        tokens = completed[row_identity(row)]["usage"]["output_tokens"]
+        outcome = ("invalid_answer" if row["evaluation_status"] == "invalid_answer" else
+                   "correct" if row["is_correct"] == "1" else "wrong_choice")
+        counts[outcome] += 1
+        details.append({"id": qid, "mu": float(row["mu"]), "outcome": outcome,
+                        "parse_status": row["answer_parse_status"], "output_tokens": tokens,
+                        "at_cap": tokens >= OUTPUT_LIMIT, "excerpt": row["raw_model_answer"][:120]})
+    return {"outcomes": counts, "parse_counts": dict(Counter(r["parse_status"] for r in details)),
+            "output_limit": OUTPUT_LIMIT, "at_cap": sum(r["at_cap"] for r in details), "responses": details,
+            "note": "A cap hit suggests possible truncation. Benchmark journals do not record finish reasons."}
+
+
+def color_control(directory, endpoint):
+    """Unscored, image-first controls with identical free-response prompts."""
+    from openai import OpenAI
+
+    observations = {}
+    prompt = QUESTION + " Answer with one word."
+    with OpenAI(base_url=endpoint, api_key="local-control", timeout=60, max_retries=0) as client:
+        for qid in ("text_only", *KEYS):
+            content = [{"type": "text", "text": prompt}]
+            if qid in KEYS:
+                tile = directory / (qid + ".png")
+                check_pixels(tile, KEYS[qid])
+                image = base64.b64encode(tile.read_bytes()).decode("ascii")
+                content.insert(0, {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image}})
+            reply = client.chat.completions.create(
+                model=MODEL, messages=[{"role": "user", "content": content}], temperature=0, max_tokens=16,
+            )
+            choice = reply.choices[0]
+            text = choice.message.content or ""
+            observations[qid] = {"excerpt": text[:100], "finish_reason": choice.finish_reason,
+                                 "input_tokens": reply.usage.prompt_tokens, "output_tokens": reply.usage.completion_tokens}
+            if qid in KEYS:
+                colors = set(re.findall(r"\b(?:red|blue)\b", text.casefold()))
+                observations[qid]["unique_color_matches"] = colors == {OPTIONS[KEYS[qid]].casefold()}
+    extra = {q: observations[q]["input_tokens"] - observations["text_only"]["input_tokens"] for q in KEYS}
+    return {"scored": False, "requests": 3, "prompt": prompt, "responses": observations,
+            "additional_input_tokens_with_image": extra,
+            "both_colors_identified": all(observations[q]["unique_color_matches"] for q in KEYS)}
+
+
 def check_report(project, directory):
     from chameleon.cli.reporting import export_reports
     from chameleon.verification import verify_run
@@ -177,7 +234,10 @@ def check_report(project, directory):
     assert math.isclose(score["chameleon_score"], 100 * sum(accuracy) / len(accuracy), abs_tol=1e-12)
     files = export_reports(project, directory, {"markdown": None, "pdf": None})
     exports = release.verify_report_exports(files["markdown"], files["pdf"], score)
+    with (directory / "events.jsonl").open(encoding="utf-8") as stream:
+        completed = {e["row_id"]: e["telemetry"] for e in map(json.loads, stream) if e["event"] == "row_completed"}
     return {"target_responses": expected, "mu": LEVELS, "accuracy_by_mu": accuracy,
+            "response_audit": response_audit(rows, completed),
             "usage": score["usage"], "exports": exports, "run_id": directory.name}
 
 
@@ -195,6 +255,7 @@ def journey(root):
         project = prepare(kernel, directory, endpoint)
         output = kernel.evaluate(project)
         metadata.update(check_report(project, output["report"].parent))
+        metadata["unscored_color_control"] = color_control(directory, endpoint)
     (directory / "journey.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     print("REAL_VISION_JOURNEY=" + json.dumps(metadata), flush=True)
 

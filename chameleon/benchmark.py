@@ -16,6 +16,7 @@ import pandas as pd
 
 from chameleon.evaluation.direct import validate_benchmark_data
 from chameleon.models.answers import parse_answer, answer_is_correct, REFERENCE_MATCH_RULE
+from chameleon.wording import audit_note, wording_audit
 
 SCORE_VERSION = "chameleon-balanced-v1"
 REPEATED_SCORE_VERSION = "chameleon-repeated-v2"
@@ -564,6 +565,9 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
         condition["accuracy"] = detail["accuracy"]
         condition["mean_accuracy"] = detail["mean_accuracy"]
         condition["median_accuracy"] = detail["median_accuracy"]
+    audit = wording_audit(data)
+    if audit:
+        summary["wording_audit"] = audit
     if completed != count or rejected:
         return summary
     values = data.assign(_correct=data["is_correct"].astype(float))
@@ -643,6 +647,33 @@ def _accounting_table(summary):
     return lines
 
 
+def explain_responses(summary):
+    """Separate pooled answer counts from the weighted per-level score."""
+    levels = summary.get("accuracy_by_miu") or []
+    if not levels or any("correct" not in row or "completed" not in row for row in levels):
+        return ""
+    correct = sum(row["correct"] for row in levels)
+    completed = sum(row["completed"] for row in levels)
+    if not completed:
+        return "No completed responses to score."
+    parts = [f"Raw accuracy across completed responses is {correct}/{completed} ({correct / completed:.1%})."]
+    invalid = sum(row.get("invalid_answers", 0) for row in levels)
+    if invalid:
+        parts.append(f"{invalid} of {completed} responses could not be parsed and counted as incorrect. "
+                     "Check the raw answers and the model output limit.")
+    score = summary.get("chameleon_score")
+    if score is not None and abs(score - 100 * correct / completed) > 0.005:
+        method = summary.get("scoring", {}).get("aggregation")
+        if method == "trial_median" and score in (0, 100) and all(
+                row.get("accuracy") == score / 100 for row in levels):
+            parts.append(f"Every μ had a trial median of {score:.0f}%, so the weighted score is {score:.2f}/100.")
+        else:
+            reducer = {"trial_median": "trial medians", "question_median": "means of question medians",
+                       "mean": "mean accuracies"}.get(method, "accuracies")
+            parts.append(f"The Chameleon Score weights the per-μ {reducer}. Raw accuracy counts each response equally.")
+    return " ".join(parts)
+
+
 def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
     """Write a portable, auditable report without storing runtime credentials."""
     data = _results(df)
@@ -676,6 +707,7 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
     lines = [
         "# Chameleon Benchmark Report", "",
         f"**Chameleon Score: {label}**", "",
+        explain_responses(summary), "",
         "| Original questions | Completed requests | Correct | Incorrect | Unanswered |",
         "|---:|---:|---:|---:|---:|",
         f"| {summary['question_count']:,} | {summary['coverage']['completed']:,} / {summary['coverage']['expected']:,} "
@@ -737,6 +769,15 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
     for name in ["input_representation", "transport", "video_sampling", "video_fps", "max_asset_bytes", "max_table_chars"]:
         if name in summary["run_metadata"]:
             lines.append(f"- {_md(name)}: {_md(summary['run_metadata'][name])}")
+    if summary.get("wording_audit"):
+        audit = summary["wording_audit"]
+        lines += ["", "## Observed wording changes", "", audit_note(audit), "",
+                  "The table shows median character trigram Dice distance from the original. "
+                  "These diagnostics do not change the Chameleon Score.", "",
+                  "| Requested μ | Questions and variants | Median distance | Reused from lower μ |",
+                  "|---:|---:|---:|---:|"]
+        for level in audit["by_mu"]:
+            lines.append(f"| {level['mu']} | {level['variants']} | {level['median_distance']:.1%} | {level['reused_from_lower_mu']} |")
     lines += ["", "## Coverage and accuracy by condition", "",
               "| Axis | Question μ | Media μ | Accuracy | Completed / expected | Questions |",
               "|---|---:|---:|---:|---:|---:|"]

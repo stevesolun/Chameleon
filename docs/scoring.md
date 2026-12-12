@@ -154,6 +154,24 @@ questions and recomputes the chosen aggregation, keeping their associated
 variants together. It estimates question-sampling uncertainty for this fixed
 experiment, not all randomness from generation or inference.
 
+## How much did the wording change?
+
+μ requests a strength from the generator. **Observed wording changes** measures
+what happened to the actual questions after review. Each rewritten question is
+compared with its own original. Chameleon normalizes Unicode to NFC, folds case,
+collapses whitespace and adds a space at each end before counting overlapping
+three-character sequences. For each sequence, count the smaller of its two
+frequencies toward the overlap. The distance is
+`1 − 2 × overlap / (original count + variant count)` using the total sequence
+counts. Zero means identical trigram counts and one means no shared trigrams.
+
+The report gives the median distance at each question μ. It counts rows whose
+normalized wording already appeared at a lower μ for the same question, and
+steps where the median falls. Review these rows before interpreting a flat or
+irregular curve. This diagnostic has no effect on the score. A single changed
+digit can change the answer even if the distance is tiny. Asset-only runs omit
+this measurement.
+
 ## Existing projects and comparisons
 
 Projects without an explicit scoring configuration retain legacy mean
@@ -166,3 +184,16 @@ can give different scores even for the same model. μ is requested distortion
 strength within a transform; equal μ across modalities is not calibrated equal
 difficulty. Scores measure performance on the supplied tasks, not proof of
 general understanding.
+
+`chameleon compare` verifies two saved direct evaluations and reports
+**candidate score minus reference score** in points. It pairs responses by
+original question, μ and trial. Gains count incorrect-to-correct flips and
+losses count the reverse. Because a median is nonlinear, the net number of
+flips need not equal the change in headline score.
+
+For each of 1,000 bootstrap samples (seed 42), draw original questions with
+replacement and use the same draws for both models, keeping all their trials.
+Recompute the configured aggregation and weights, subtract, then take the 2.5th
+and 97.5th percentiles of the differences. One original gives no interval.
+Small samples can give misleadingly narrow intervals. The interval excludes
+variation from new rewrites, sampling model responses and provider changes.

@@ -16,6 +16,7 @@ def _load_run(directory):
     score = json.loads((directory / "score.json").read_text(encoding="utf-8"))
     record = json.loads((directory / "run.json").read_text(encoding="utf-8"))
     if (score.get("status") != "complete" or score.get("synthetic_demo") or
+            score["semantic_review"]["approved"] != score["semantic_review"]["expected"] or
             record.get("status") != "complete" or score.get("chameleon_score") is None):
         raise ValueError("Both runs need complete coverage and approved variants.")
     config = record["configuration"]
@@ -76,6 +77,8 @@ def compare_runs(reference, candidate):
         raise ValueError("Choose two different saved runs.")
     before, contract, first = _load_run(reference)
     after, other_contract, second = _load_run(candidate)
+    if before["execution"]["run_id"] == after["execution"]["run_id"]:
+        raise ValueError("Both folders contain the same run. Choose two different evaluations.")
     if any(before.get(k) != after.get(k) for k in (
             "dataset_sha256", "experiment_sha256", "score_version", "scoring", "miu_levels", "weights")):
         raise ValueError("Runs use different inputs, trial assignments or scoring. Evaluate the same reviewed experiment.")
@@ -94,8 +97,8 @@ def compare_runs(reference, candidate):
     elif q < 30:
         warnings.append("Small question sample. The interval may be unstable or degenerate.")
     return {
-        "reference": {"run_id": reference.name, "model": before["model"], "score": before["chameleon_score"]},
-        "candidate": {"run_id": candidate.name, "model": after["model"], "score": after["chameleon_score"]},
+        "reference": {"run_id": before["execution"]["run_id"], "model": before["model"], "score": before["chameleon_score"]},
+        "candidate": {"run_id": after["execution"]["run_id"], "model": after["model"], "score": after["chameleon_score"]},
         "experiment_sha256": before["experiment_sha256"], "scoring": before["scoring"],
         "delta_points": after["chameleon_score"] - before["chameleon_score"],
         "paired_interval_95": interval, "question_count": q, "paired_responses": len(first),

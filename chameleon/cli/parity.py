@@ -166,6 +166,8 @@ def cmd_verify(args):
             print(f"Run {_safe(result['run_id'])} · {_safe(result['status'] or 'unknown status')}")
         if result["ok"]:
             print(f"Completed responses: {result['completed']:,} / {result['rows']:,}")
+            if result["status"] == "complete_unreviewed":
+                print("Provisional score. Some variants lack approval. Paired comparisons require reviewed runs.")
             print("Score withheld." if result["score"] is None else f"Recalculated score: {result['score']:.2f} / 100")
         for check in result["checks"]:
             print(f"  {_safe(check)}")

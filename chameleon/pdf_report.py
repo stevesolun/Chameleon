@@ -217,6 +217,9 @@ def _draw_report(summary, examples):
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
     ]))
     story.append(Spacer(1, 10))
+    from chameleon.benchmark import explain_responses
+    if breakdown := explain_responses(summary):
+        note(breakdown)
     interval = summary.get("confidence_interval_95")
     if score is None:
         note("The score is withheld for incomplete coverage or rejected variants. Failed requests remain unscored.")
@@ -256,6 +259,13 @@ def _draw_report(summary, examples):
                            ]))
     story.append(Spacer(1, 7))
     note("Counts use the planned denominator. N/A means unavailable. Rounding can affect the displayed sum.")
+    if summary.get("wording_audit"):
+        from chameleon.wording import audit_note
+        audit = summary["wording_audit"]
+        heading("Observed wording changes")
+        note(audit_note(audit))
+        note("Median character trigram distance at the highest μ: "
+             f"{_percent(audit['by_mu'][-1]['median_distance'])}. The full curve is in the Markdown report.")
     heading("How the score works")
     calculation = summary["calculation"]
     note(f"Aggregation: {scoring['aggregation'].replace('_', ' ')}. Weighting: {scoring['weighting']}. "

@@ -1,5 +1,6 @@
 """Paired differences must use the same inputs, prompt and resampling draws."""
 import json
+import shutil
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +50,9 @@ class PairedTests(unittest.TestCase):
 
     def test_modified_evidence_and_different_experiments_are_rejected(self):
         project, reference, candidate = self.evaluated()
+        clone = shutil.copytree(reference, self.root / "duplicate")
+        with self.assertRaisesRegex(ValueError, "same run"):
+            compare_runs(reference, clone)
         (candidate / "results.csv").write_text("altered", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "failed verification"):
             compare_runs(reference, candidate)
@@ -59,6 +63,20 @@ class PairedTests(unittest.TestCase):
         self.assertEqual(self.evaluate()[0][0], 0)
         with self.assertRaisesRegex(ValueError, "different inputs"):
             compare_runs(reference, self.kernel.latest_report(project))
+
+    def test_provisional_scores_can_be_checked_but_never_compared(self):
+        project = self.create()
+        self.assertEqual(self.generate()[0][0], 0)
+        self.assertEqual(self.evaluate(extra=("--allow-unreviewed",))[0][0], 0)
+        exploratory = self.kernel.latest_report(project)
+        result = json.loads(self.ok("verify", "-p", "run", "--json"))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "complete_unreviewed")
+        self.assertIn("Provisional", self.ok("verify", "-p", "run"))
+        self.approve()
+        self.assertEqual(self.evaluate()[0][0], 0)
+        with self.assertRaisesRegex(ValueError, "approved"):
+            compare_runs(exploratory, self.kernel.latest_report(project))
 
     def test_paired_cluster_bootstrap_reuses_draws_for_nonlinear_reducers(self):
         first = results()

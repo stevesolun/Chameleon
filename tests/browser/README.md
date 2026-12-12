@@ -21,6 +21,7 @@ and inference server separately. Retain the artifact directory even on failure.
 | Journey or action | Check |
 | --- | --- |
 | Download template, upload question CSV | Actual browser download and file upload |
+| Verify and compare | Inspect the answer key in setup, verify saved evidence and view wording changes. Run the same project again through the CLI and compare the dashboard JSON download with CLI output. |
 | Four-step guided setup and Back | Data, model connection, experiment, review/create; choices persist across navigation; generator uses the same model |
 | Pre-create cost calculator | Planned request count, unknown local price, downloaded quote before project creation |
 | Choose custom μ grid, N=2 and scoring settings | Browser controls, sample-count plan and saved settings |

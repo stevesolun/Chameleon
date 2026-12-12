@@ -2,8 +2,9 @@
 
 Chameleon has two complementary release gates. The ordinary CI workflow tests
 the package, shared kernel, CLI and dashboard on Linux, macOS and Windows. The
-real-model workflow downloads a pinned public model, starts a CPU inference
-server and exercises the actual CLI and Chromium dashboard over HTTP.
+real-model workflow downloads pinned public models, runs CPU inference
+and exercises the actual CLI and Chromium dashboard over HTTP. See the
+[support boundaries](general-availability.md) before interpreting the results.
 
 ## Reproduce the real model journey
 
@@ -45,6 +46,25 @@ approved wording and complete real inference, without claiming that the tiny
 model produced every final rewrite. Unknown new wording is never automatically
 given semantic approval.
 
+The same journey then runs three additional checks.
+
+* **Default grid.** One fixed question and 100 reviewed, authored variants
+  exercise all ten positive μ levels with ten trials per level plus the
+  baseline. The test checks 101 distinct real responses, usage, trial medians,
+  score and both document exports. A separate offline arithmetic test exercises
+  10,100 simulated response rows. The authored fixture isolates evaluation
+  from the small generator's ability to produce 100 distinct valid rewrites.
+* **Numeric tables.** Two fixtures use Qwen on time series and sensor data,
+  each at three levels. Independent checks ensure the peak time and ordering
+  of the two sensors remain unchanged. Inputs are CSV text.
+* **Vision.** A second loopback server uses pinned, hash-checked SmolVLM-256M
+  weights and a vision projector. The six scored requests pair identical
+  wording with two different correct answers at three brightness levels.
+  Three separate unscored requests compare a text-only prompt with two
+  image-first controls. Inspect response excerpts, parsing and output counts
+  in the vision evidence. Use `python scripts/release_model.py journey --text-only`
+  to omit the vision model while retaining the CSV-as-text checks.
+
 The script independently recomputes each trial's accuracy, the median at each
 μ, and the final uniformly weighted score from the saved responses. It also
 writes `answer-policy-comparison.json`: strict and choice-aware parsing of those
@@ -82,7 +102,9 @@ and a pre-create cost estimate. It creates the project, changes saved settings,
 generates actual model drafts, edits and reviews wording, imports a changed
 review file, checks the connection, evaluates and downloads the report ZIP.
 It also exercises the live-price refresh control, explicit manual-rate estimates,
-run history and persisted event downloads.
+run history and persisted event downloads. The dashboard verifies the first
+run, then compares it with another evaluation of the same project from the
+CLI. The downloaded comparison must match the CLI JSON exactly.
 Separate target/generator configuration and persistence are covered by the
 Streamlit AppTest suite; the Chromium journey uses the same model for both.
 An image journey uploads a ZIP, transforms the image, checks paired previews,
@@ -192,6 +214,8 @@ The `live-provider-smoke-evidence` artifact contains
 explicit skipped status. Missing credentials, missing model IDs, unsupported
 transports and disabled opt-in are not successful validation. No raw SDK
 diagnostics or credentials are exported.
+When explicitly enabled, the gate fails if no route ran or if a selected
+route was skipped. The matrix is written even if this configuration check fails.
 
 The release workflow separately refreshes the public OpenRouter and LiteLLM
 pricing catalogs, verifies exact lookups for six provider routes and retains
@@ -206,9 +230,8 @@ model score is not required: incorrect answers and invalid formats are legitimat
 benchmark results. A tiny model may need its generated drafts corrected during
 review. Semantic review is still required for each new dataset and transformation.
 
-Live local text inference does not certify every hosted vendor or a particular
-audio, image or video model. Media lifecycle tests use explicitly identified
-Python targets that compute answers from real assets; they do not impersonate
-multimodal LLMs. The browser gate covers Chromium on Linux, not Safari, mobile
-devices or every possible setting combination. Scores on three example questions
-are an integration test, not a publishable comparison of model capability.
+The local models cover the specified text, image and numeric fixtures. Other
+media lifecycle tests use Python targets that compute answers from real assets.
+Live audio, video and hosted-provider support needs a separate check for each
+model. The browser gate covers Chromium on Linux. Safari, mobile devices and
+other setting combinations may behave differently.

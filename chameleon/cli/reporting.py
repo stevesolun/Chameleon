@@ -309,6 +309,9 @@ def render_report(directory, *, json_output=False, failure_limit=10, exports=Non
         f"Status: {_safe(summary.get('status', 'unknown'))}",
         "Chameleon Score " + ("withheld (incomplete or invalid run)" if score is None else f"{score:.2f} / 100"),
     ]
+    from chameleon.benchmark import explain_responses
+    if breakdown := explain_responses(summary):
+        lines.append(breakdown)
     if interval:
         lines.append(f"95% confidence interval: {interval[0]:.2f} to {interval[1]:.2f}")
     lines.extend([
@@ -371,6 +374,12 @@ def render_report(directory, *, json_output=False, failure_limit=10, exports=Non
             if trials:
                 rendered = "; ".join(f"t={trial['trial_index']}: {trial['correct']}/{trial['expected']} = {_percent(trial.get('accuracy'))}" for trial in trials)
                 lines.append(f"μ={row['miu']}: {rendered}")
+    audit = summary.get("wording_audit")
+    if audit:
+        from chameleon.wording import audit_note
+        lines.extend(["", "Observed wording changes", _safe(audit_note(audit)), "μ                  Median trigram distance   Reused"])
+        for level in audit["by_mu"]:
+            lines.append(f"{str(level['mu']):<18} {level['median_distance']:<25.1%} {level['reused_from_lower_mu']}")
     conditions = summary.get("accuracy_by_condition", [])
     if conditions and design.get("modality") != "text":
         lines.extend(["", "Conditions", "Axis       Question μ  Media μ     Accuracy"])

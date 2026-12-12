@@ -47,6 +47,20 @@ def results(baseline=BASELINE, matrices=None, scoring=None):
 
 
 class RepeatedScoringTests(unittest.TestCase):
+    def test_zero_medians_do_not_hide_partial_success_or_invalid_answers(self):
+        from chameleon.benchmark import explain_responses
+        matrix = {i / 10: [[1] * n + [0] * (10 - n)] for i, n in enumerate([3] * 8 + [2] * 2, 1)}
+        frame = results(baseline=[0], matrices=matrix)
+        frame.loc[0, ["evaluation_status", "target_model_answer", "raw_model_answer", "answer_format_valid"]] = [
+            "invalid_answer", "", "undecided", False]
+        summary = self.summary(frame)
+        self.assertEqual(summary["chameleon_score"], 0)
+        note = explain_responses(summary)
+        self.assertIn("28/101 (27.7%)", note)
+        self.assertIn("1 of 101 responses could not be parsed", note)
+        self.assertIn("Every μ had a trial median of 0%", note)
+        self.assertEqual(explain_responses({}), "")
+
     def summary(self, frame, **kwargs):
         return summarize_results(frame, bootstrap_samples=100, **kwargs)
 

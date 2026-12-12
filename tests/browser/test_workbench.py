@@ -474,6 +474,30 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     tab(page, "3 · Evaluate")
     expect(page.get_by_role("checkbox", name=re.compile("Send the reviewed questions"))).not_to_be_checked()
     expect(page.get_by_label("Target API key", exact=True)).to_have_value("")
+    # Create a second real evaluation from the CLI on the same three inputs.
+    # Reopen the dashboard and compare its download with the terminal output.
+    prefix = [sys.executable, "-m", "chameleon", "--projects-dir", str(projects)]
+    again = subprocess.run([*prefix, "evaluate", "-p", "browser-real-model", "--mode", "direct", "--json"],
+                           capture_output=True, text=True, encoding="utf-8", timeout=120)
+    assert again.returncode == 0, again.stderr
+    repeat_id = json.loads(again.stdout)["summary"]["execution"]["run_id"]
+    assert run_id != repeat_id
+    tab(page, "Runs & activity")
+    page.get_by_role("button", name="Refresh run history", exact=True).click()
+    settled(page)
+    tab(page, "4 · Results")
+    expander(page, "Observed wording changes")
+    comparison = expander(page, "Compare saved runs")
+    comparison.get_by_role("button", name="Compare runs", exact=True).click()
+    expect(page.get_by_role("button", name="Download comparison JSON", exact=True)).to_be_visible(timeout=30000)
+    paired = json.loads(download(page, "Download comparison JSON", evidence / "paired-comparison.json").read_text())
+    left, right = paired["reference"]["run_id"], paired["candidate"]["run_id"]
+    assert {left, right} == {run_id, repeat_id} and paired["paired_responses"] == 3
+    terminal = subprocess.run([*prefix, "compare", "-p", "browser-real-model", "--reference", left,
+                               "--candidate", right, "--json"], capture_output=True, text=True,
+                              encoding="utf-8", timeout=90)
+    assert terminal.returncode == 0 and json.loads(terminal.stdout) == paired
+    assert (run / "events.jsonl").read_bytes() == saved_events
     transcript = Path(".release-test/evidence/terminal-report.txt")
     if transcript.is_file():
         transcript_page = page.context.new_page()
