@@ -264,7 +264,9 @@ class MediaModule:
                           progress_callback=None, event_callback=None):
         from chameleon.core.design import ensure_trial_indices
         from chameleon.core.experiment import get_experiment_settings, normalize_connection
-        from chameleon.distortion.generator import MAX_ATTEMPTS, _checkpoint_version, _rewrite, _write_checkpoint
+        from chameleon.distortion.generator import (
+            MAX_ATTEMPTS, PARAPHRASE_VERSION, _answer_terms, _checkpoint_version, _rewrite, _write_checkpoint,
+        )
         from chameleon.models.providers import create_target_adapter
         from chameleon.models.pricing import estimate_measured_usage, estimate_project
         from chameleon.runs import RunJournal, row_identity
@@ -327,7 +329,7 @@ class MediaModule:
                              "base_url": base_url if needs_generator else None,
                              "api_key_env": env_name,
                              "modality": self.module_id, "experiment": settings,
-                             "prompt_version": "chameleon-paraphrase-v2", "max_attempts": MAX_ATTEMPTS,
+                             "prompt_version": PARAPHRASE_VERSION, "max_attempts": MAX_ATTEMPTS,
                              "max_transform_attempts": MAX_MEDIA_ATTEMPTS,
                              "resumed_from_checkpoint": resumed_from_checkpoint,
                              "skipped_completed_variants": int((data.miu.ne(0) & ~pending).sum())}
@@ -338,6 +340,7 @@ class MediaModule:
                                          configuration=configuration, event_callback=event_callback, cost_estimate=quote)
         with journal_context as journal, connection as adapter:
             for qid, group in data.groupby("question_id", sort=False):
+                answer_terms = _answer_terms(group.iloc[0]) if needs_generator else ()
                 for level, level_rows in group.groupby("miu", sort=False):
                     if not level:
                         continue
@@ -434,7 +437,7 @@ class MediaModule:
                         try:
                             if record.question_mu and not record.distorted_question.strip():
                                 rewritten, reason = _rewrite(adapter, record.question_text, level, slot + 1, used_words,
-                                                             attempt_callback=record_attempt)
+                                                             attempt_callback=record_attempt, answer_terms=answer_terms)
                                 if not rewritten:
                                     raise ValueError("Question rewrite failed validation: " + reason)
                                 data.at[index, "distorted_question"] = rewritten

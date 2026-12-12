@@ -217,10 +217,13 @@ def _draw_report(summary, examples):
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
     ]))
     story.append(Spacer(1, 10))
+    from chameleon.benchmark import PAIR_LABELS, PAIR_NOTE, explain_responses
+    if breakdown := explain_responses(summary):
+        note(breakdown)
     interval = summary.get("confidence_interval_95")
     if score is None:
         note("The score is withheld for incomplete coverage or rejected variants. Failed requests remain unscored.")
-    elif interval:
+    elif interval and summary.get("question_count") != 1:
         note(f"95% question-bootstrap interval: {interval[0]:.2f} to {interval[1]:.2f}. "
              f"Accuracy retained on baseline-correct questions: {_percent(summary.get('answer_retention_on_baseline_correct'))}.")
     note(f"Original questions: {plan['questions']:,}. Target requests per model: {plan['substitution']}. "
@@ -243,19 +246,39 @@ def _draw_report(summary, examples):
         ]
         rows.append([paragraph(v, 8, teal if i == 6 else black, bold=i == 6, align=2 if i else 0)
                      for i, v in enumerate(values)])
+    table_style = [
+        ("BACKGROUND", (0, 0), (-1, 0), HexColor(black)),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [HexColor(tint), HexColor("#FFFFFF")]),
+        ("LINEBELOW", (0, -1), (-1, -1), 0.5, HexColor(line)),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]
     story.append(LongTable(rows, repeatRows=1, colWidths=[usable * p / 100 for p in (12, 8, 11, 13, 11, 11, 12, 11, 11)],
-                           style=[
-                               ("BACKGROUND", (0, 0), (-1, 0), HexColor(black)),
-                               ("ROWBACKGROUNDS", (0, 1), (-1, -1), [HexColor(tint), HexColor("#FFFFFF")]),
-                               ("LINEBELOW", (0, -1), (-1, -1), 0.5, HexColor(line)),
-                               ("LEFTPADDING", (0, 0), (-1, -1), 4),
-                               ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-                               ("TOPPADDING", (0, 0), (-1, -1), 6),
-                               ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-                               ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                           ]))
+                           style=table_style))
     story.append(Spacer(1, 7))
     note("Counts use the planned denominator. N/A means unavailable. Rounding can affect the displayed sum.")
+    pairs = summary.get("response_diagnostics", {}).get("by_mu")
+    if pairs:
+        heading("Changes from baseline")
+        note(PAIR_NOTE)
+        changes = [[paragraph(label, 7.7, "#FFFFFF", bold=True, align=2 if i else 0)
+                    for i, label in enumerate(PAIR_LABELS.values())]]
+        for row in pairs:
+            changes.append([paragraph(row[key], 8, black, align=2 if i else 0)
+                            for i, key in enumerate(PAIR_LABELS)])
+        story.append(LongTable(changes, repeatRows=1, style=table_style,
+                               colWidths=[usable * p / 100 for p in (12, 18, 20, 20, 16, 14)]))
+        story.append(Spacer(1, 7))
+    if summary.get("wording_audit"):
+        from chameleon.wording import audit_note
+        audit = summary["wording_audit"]
+        heading("Observed wording changes")
+        note(audit_note(audit))
+        note("Median character trigram distance at the highest μ: "
+             f"{_percent(audit['by_mu'][-1]['median_distance'])}. The full curve is in the Markdown report.")
     heading("How the score works")
     calculation = summary["calculation"]
     note(f"Aggregation: {scoring['aggregation'].replace('_', ' ')}. Weighting: {scoring['weighting']}. "
@@ -301,12 +324,20 @@ def _draw_report(summary, examples):
                     f"{row['failure_type'].replace('_', ' ')}")
         fields = [paragraph(identity, 10, teal, bold=True, after=5, limit=160)]
         for label, key in (("Original", "original_question"), ("Presented", "distorted_question"),
-                           ("Choices", "options_json"), ("Expected", "correct_answer"),
-                           ("Model", "model_answer"), ("Raw response", "raw_model_answer")):
+                           ("Choices", "options_json")):
             if key == "options_json" and row.get(key) in ("{}", "", None):
                 continue
             fields.append(paragraph(f"{label}: {row.get(key) or '(empty)'}", 9, after=3, limit=260))
+        expected, received = row.get("correct_answer") or "(empty)", row.get("model_answer") or "(empty)"
+        if len(expected) + len(received) < 65 and row.get("question_type") == "multiple_choice":
+            fields.append(paragraph(f"Expected: {expected}   /   Model: {received}", 9, after=3))
+        else:
+            fields.append(paragraph(f"Expected: {expected}", 9, after=3, limit=260))
+            fields.append(paragraph(f"Model: {received}", 9, after=3, limit=260))
+        fields.append(paragraph(f"Raw response: {row.get('raw_model_answer') or '(empty)'}", 9, after=3, limit=260))
         story.append(KeepTogether([Spacer(1, 6), *fields]))
+    # Keep the section title and both hashes together at a page boundary.
+    start = len(story)
     heading("Scope and reproducibility")
     note("The score measures correctness under these specific perturbations. Inspect the original and presented inputs "
          "before drawing conclusions about a failure. Compare only matched designs and scoring versions.")
@@ -315,5 +346,6 @@ def _draw_report(summary, examples):
             story.append(paragraph(f"{label} SHA-256: {summary[key]}", 8, muted, after=3))
     if unsupported:
         note("Characters unavailable in the embedded font are printed as [U+code] Unicode values.")
+    story[start:] = [KeepTogether(story[start:])]
     doc.build(story)
     return output.getvalue()

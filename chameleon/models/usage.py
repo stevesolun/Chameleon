@@ -5,6 +5,16 @@ import re
 from collections.abc import Mapping
 
 
+OUTPUT_LIMIT_REASONS = frozenset({"length", "max_output_tokens", "max_tokens"})
+FINISH_REASONS = OUTPUT_LIMIT_REASONS | {"stop", "content_filter", "tool_calls", "function_call"}
+
+
+def finish_reason(telemetry):
+    """Unknown or provider-specific diagnostics must not enter the public CSV."""
+    reason = telemetry.get("finish_reason") if isinstance(telemetry, Mapping) else None
+    return reason if isinstance(reason, str) and reason in FINISH_REASONS else ""
+
+
 def call_telemetry(adapter):
     """Adapters without optional telemetry, including old plugins, stay usable."""
     value = getattr(adapter, "last_call", None)
@@ -86,6 +96,14 @@ def response_telemetry(response, *, source="provider_response", currency=None):
     result = {"usage": usage, "usage_source": source if usage else "unavailable",
               "request_id": request_id,
               "response_id": _identifier(_field(response, "id")), "cost": None, "cost_estimate": None}
+    # Token counts alone cannot distinguish a complete answer from a cutoff.
+    # Never record arbitrary provider diagnostics in a public event journal.
+    choices = _field(response, "choices")
+    reason = _field(choices[0], "finish_reason") if isinstance(choices, (list, tuple)) and choices else None
+    if reason is None:
+        reason = _field(_field(response, "incomplete_details"), "reason")
+    if isinstance(reason, str) and reason in FINISH_REASONS:
+        result["finish_reason"] = reason
     if unverified_sdk_zero:
         result["usage_note"] = "SDK supplied only zero counters without upstream provenance; measured usage is unavailable."
     billed = _number(_field(raw, "cost"))

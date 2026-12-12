@@ -382,12 +382,14 @@ This read-only preflight does not unlock credentials or call a provider.
             if not frame.semantic_review.isin(["baseline", "approved"]).all():
                 raise ValueError("Approve every variant through semantic review before continuing evaluation.")
             if not advancing and previous.get("run_id"):
-                from chameleon.runs import RunJournal, evaluation_configuration, run_directory, run_status
+                from chameleon.runs import RunJournal, evaluation_configuration, run_directory
                 configuration = evaluation_configuration(project, connection["model"], connection["provider"], connection["base_url"],
                                                          kernel.get_settings(project)["scoring"]["answer_policy"], True)
                 candidate = RunJournal(run_directory(project, previous["run_id"]), inputs=frame, configuration=configuration, resume=True)
-                if candidate.fingerprint != run_status(project, previous["run_id"])["fingerprint"]:
-                    raise ValueError("Cannot continue: reviewed inputs or model request settings changed. Restore the saved inputs or start a new operation.")
+                # Verify the saved answers and inputs before any paid probe.
+                # The worker repeats this under its own lock and repairs only
+                # an incomplete tail beyond the last published checkpoint.
+                candidate._load_checkpoint()
         return {**previous, "next_stage": stage, "next_configuration": connection}
 
 

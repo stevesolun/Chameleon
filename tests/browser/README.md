@@ -21,6 +21,7 @@ and inference server separately. Retain the artifact directory even on failure.
 | Journey or action | Check |
 | --- | --- |
 | Download template, upload question CSV | Actual browser download and file upload |
+| Verify and compare | Inspect the answer key in setup, verify saved evidence and view wording changes. Run the same project again through the CLI and compare the dashboard JSON download with CLI output. |
 | Four-step guided setup and Back | Data, model connection, experiment, review/create; choices persist across navigation; generator uses the same model |
 | Pre-create cost calculator | Planned request count, unknown local price, downloaded quote before project creation |
 | Choose custom μ grid, N=2 and scoring settings | Browser controls, sample-count plan and saved settings |
@@ -32,7 +33,7 @@ and inference server separately. Retain the artifact directory even on failure.
 | Test connection | Actual local-model request |
 | Evaluation consent and run | Disabled gate followed by actual model evaluation |
 | Cost calculator | Live catalog refresh control, manual rates, estimated tokens and downloaded quote |
-| Results and complete-run download | Coverage, model ID, per-μ trial medians and score contributions, CSV and ZIP contents |
+| Results and complete-run download | Coverage, model ID, per-μ medians and baseline changes, filtering and restoring the answer table, CSV and ZIP contents |
 | Download Markdown, prepare and download PDF | Read actual files, verify model and score, compare with the same run reopened in the CLI |
 | Manual reference-answer launch | Structured configuration, diagnostic reply, estimate, consent and launch with a simulated HTTP provider |
 | Pause and quota recovery | Pause during generation, review, inject HTTP 429 during evaluation, resume only unfinished requests |

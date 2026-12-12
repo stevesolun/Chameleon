@@ -8,6 +8,8 @@ The same kernel powers the **browser dashboard, CLI and Python API**. Executable
 
 Qwen2.5-0.5B-Instruct ran locally through llama.cpp with 676 MB of weights. It answered the capital and planet questions correctly every time and missed all five versions of the arithmetic question. The result was **66.67/100** at each μ and overall. Three questions are enough to check the software but too few to rank models. The CSV identifies which rewrites came from the generator and which a reviewer supplied. Read [how the score works](docs/scoring.md) and [how to resume a run or estimate costs](docs/run-management.md).
 
+**Release scope** · Start with a [local text evaluation](docs/general-availability.md) using an OpenAI-compatible server. The release suite also exercises real image and numeric-table inference. Check the support matrix before planning a hosted, audio or video study.
+
 ## Start the dashboard
 
 ```bash
@@ -157,7 +159,7 @@ chameleon settings -p first-run --json
 chameleon settings -p first-run --mu 0,0.25,0.5,0.75,1 --seed 42
 ```
 
-If variants already exist, a change to their experimental design requires `--reset-variants`. Inspect the current configuration before resetting it. For media projects, the Settings tab also exposes **Transport settings JSON**; the equivalent CLI flag is `settings --transport JSON`. See [transport settings](docs/modalities.md#transport-settings).
+If variants already exist, a change to their experimental design requires `--reset-variants`. Inspect the current configuration before resetting it. For media projects, the Settings tab also exposes **Model transport settings (JSON)**. The equivalent CLI flag is `settings --transport JSON`. See [transport settings](docs/modalities.md#transport-settings).
 
 ### 3. Generate and review
 
@@ -189,7 +191,7 @@ chameleon report -p first-run --markdown --pdf
 chameleon report -p first-run --json > report.json
 ```
 
-Evaluation prints its report in the terminal. `report` reopens the latest saved run; use `--run RUN_ID` for an earlier one. The terminal report includes the Chameleon Score, confidence interval, baseline accuracy, response/review coverage, per-μ results and paired failures. It reads the same output as the dashboard. JSON output contains `run_directory`, `summary` and `failures`.
+Evaluation prints its report in the terminal. `report` reopens the latest saved run; use `--run RUN_ID` for an earlier one. The terminal report includes the Chameleon Score, its confidence interval when available, baseline accuracy, response and review coverage, per-μ results and paired failures. It reads the same output as the dashboard. JSON output contains `run_directory`, `summary` and `failures`.
 
 Each direct run under `Projects/first-run/results/direct/` contains `results.csv`, `failures.csv` and a `final_report/` folder with `REPORT.md` and `score.json`. The Markdown links to the run's CSV evidence. Keep the complete run folder when sharing those links.
 
@@ -211,6 +213,18 @@ chameleon estimate -p first-run
 ```
 
 Resume keeps completed responses and retries unresolved rows in the same recorded run. A different experiment or target needs a new run. The cost calculator separates generator and target request counts, assumed tokens and pricing provenance; unknown prices remain unknown. Reports retain provider-reported token usage where available. See [run management and costs](docs/run-management.md) for details and flags.
+
+### 6. Verify a result and compare models
+
+In **Results**, click **Verify saved run**. For a comparison, run another model on the same reviewed project, choose its result, then open **Compare saved runs**. Select the earlier reference and click **Compare runs**. You can download the comparison as JSON. The equivalent commands use the IDs from `chameleon runs`.
+
+```bash
+chameleon verify -p first-run --run RUN_ID
+chameleon compare -p first-run --reference RUN_ID --candidate SECOND_RUN_ID
+chameleon compare -p first-run --reference RUN_ID --candidate SECOND_RUN_ID --json > comparison.json
+```
+
+Both commands work from saved evidence without sending model requests. Verification checks the journal, inputs, answers and score. Comparison requires two complete, reviewed runs on identical trials and reports the difference in score points with gains and losses at each μ. For text rewrites, inspect **Observed wording changes** for repeated wording and any levels where measured change decreased. [See the calculations and limits](docs/scoring.md).
 
 ## Run a media benchmark
 
@@ -296,6 +310,8 @@ New projects calculate N trial accuracies at each nonzero μ, each trial contain
 
 Reports show each μ's sample counts, trial accuracies, mean, median, selected performance, weight and contribution to the final score. The 95% bootstrap interval resamples whole questions with their variants and recomputes the chosen statistic. See the [complete calculation and worked example](docs/scoring.md).
 
+**A zero score can still include correct answers.** In the [one-question example](docs/scoring.md#why-can-28-correct-answers-score-zero), Qwen answered 28 of 101 requests correctly, yet the median at every μ was zero. One original question gives no confidence interval. Open **Changes from baseline** to see losses and recoveries. In **Every answer and failure**, filter by changed correctness, invalid answers, output cutoffs or unanswered requests. The CSV keeps the raw answer and the provider's finish reason when available.
+
 Read the score with baseline accuracy, response coverage, review coverage and the accuracy curve. A model that answers half of the questions correctly at every level scores 50/100 despite having no degradation. Baseline agreement includes consistently wrong answers; correctness retention describes questions that were answered correctly at baseline.
 
 A transport failure leaves the run incomplete. Under the default choice-aware parser, `A: Paris` can be correct when choice A is exactly Paris, while label-only format compliance is reported separately. Conflicting or ambiguous answers remain invalid. Strict label-only parsing is available. Existing projects without scoring settings keep their legacy mean/severity/strict behavior and existing reports remain unchanged. A review rejection means the transformation needs repair. The report exposes original/variant pairs, raw responses, media hashes and transformation provenance.
@@ -314,7 +330,7 @@ The optional `chameleon demo` command is an explicitly synthetic offline fixture
 
 Run `python -m pytest tests` for the regression suite. The separate
 [real model release journey](docs/release-verification.md) downloads a pinned
-Qwen model under 1 GB, uses actual local inference, exercises the CLI and
+Qwen model and a small SmolVLM vision model, uses local inference, exercises the CLI and
 Chromium dashboard, and saves reports, generated questions and browser traces.
 It also documents the tested actions and the limits of that evidence.
 

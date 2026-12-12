@@ -112,6 +112,32 @@ chameleon settings -p custom --aggregation trial_median \
   --mu-weighting uniform --answer-format choice
 ```
 
+## Why can 28 correct answers score zero?
+
+On the one-question Qwen release fixture, raw accuracy was 28/101 (27.7%).
+The original was wrong. At every positive μ, at most four of the ten variants
+were correct. Sorting the ten binary answers puts zeros in both middle slots,
+so each median is zero. Five correct would yield a median of 0.5 and six would
+yield 1.0. Equal weights across eleven zeros give **0/100**. Repeating one
+question tests software behavior. It cannot measure a model's general accuracy.
+
+### Changes from baseline
+
+Each nonzero trial is paired with the same question at μ=0. A flat curve can
+hide equal numbers of losses and recoveries. For example, two questions can
+both change correctness and still leave accuracy at 50%. The per-μ table counts
+answers that stayed correct, became wrong, recovered, or stayed wrong. Invalid
+replies count as wrong. If either side is missing, that pair is unpaired.
+These are raw counts. They do not affect the headline or represent independent
+questions. In **Results** open **Every answer and failure** to inspect the rows.
+
+The CSV field `finish_reason` records the provider's reported stop condition.
+`length`, `max_tokens` and `max_output_tokens` flag output limits. A blank
+field means the reason was unavailable. Token counts alone cannot establish a
+cutoff. A truncated answer can still parse, and a complete answer can fail the
+format rule. `score.json` keeps counts and paired transitions under
+`response_diagnostics`. No diagnostic triggers a retry or changes correctness.
+
 ## Correctness and answer format are separate
 
 New projects use the `choice` answer policy. A bare label is accepted, as is a
@@ -152,7 +178,28 @@ variants also withhold it. Unreviewed evaluation requires an explicit opt-out an
 is marked provisional. The question-cluster bootstrap resamples whole original
 questions and recomputes the chosen aggregation, keeping their associated
 variants together. It estimates question-sampling uncertainty for this fixed
-experiment, not all randomness from generation or inference.
+experiment. It excludes generation and inference randomness. With one original
+question, resampling cannot estimate variation across questions. New direct runs
+return `confidence_interval_95: null` and use zero bootstrap samples for this case.
+Older saved reports may still contain a degenerate interval.
+
+## How much did the wording change?
+
+μ requests a strength from the generator. **Observed wording changes** measures
+what happened to the actual questions after review. Each rewritten question is
+compared with its own original. Chameleon normalizes Unicode to NFC, folds case,
+collapses whitespace and adds a space at each end before counting overlapping
+three-character sequences. For each sequence, count the smaller of its two
+frequencies toward the overlap. The distance is
+`1 − 2 × overlap / (original count + variant count)` using the total sequence
+counts. Zero means identical trigram counts and one means no shared trigrams.
+
+The report gives the median distance at each question μ. It counts rows whose
+normalized wording already appeared at a lower μ for the same question, and
+steps where the median falls. Review these rows before interpreting a flat or
+irregular curve. This diagnostic has no effect on the score. A single changed
+digit can change the answer even if the distance is tiny. Asset-only runs omit
+this measurement.
 
 ## Existing projects and comparisons
 
@@ -166,3 +213,16 @@ can give different scores even for the same model. μ is requested distortion
 strength within a transform; equal μ across modalities is not calibrated equal
 difficulty. Scores measure performance on the supplied tasks, not proof of
 general understanding.
+
+`chameleon compare` verifies two saved direct evaluations and reports
+**candidate score minus reference score** in points. It pairs responses by
+original question, μ and trial. Gains count incorrect-to-correct flips and
+losses count the reverse. Because a median is nonlinear, the net number of
+flips need not equal the change in headline score.
+
+For each of 1,000 bootstrap samples (seed 42), draw original questions with
+replacement and use the same draws for both models, keeping all their trials.
+Recompute the configured aggregation and weights, subtract, then take the 2.5th
+and 97.5th percentiles of the differences. One original gives no interval.
+Small samples can give misleadingly narrow intervals. The interval excludes
+variation from new rewrites, sampling model responses and provider changes.

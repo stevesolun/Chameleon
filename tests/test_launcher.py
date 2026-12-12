@@ -6,8 +6,10 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
+import venv
 
 
 spec = importlib.util.spec_from_file_location("chameleon_checkout_start", Path(__file__).parents[1] / "start.py")
@@ -116,6 +118,42 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(launcher.main(["--mode", "python", "--check"]), 0)
         install.assert_not_called()
         process.assert_not_called()
+
+    def test_check_respects_requested_runtime_and_detach(self):
+        with patch.object(launcher, "docker_status", return_value=(False, "Docker is unavailable.")), \
+                patch.object(launcher, "port_available", return_value=True), \
+                patch.object(launcher, "python_ready", return_value=True) as native, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(launcher.main(["--check", "--mode", "docker"]), 1)
+            native.assert_not_called()
+            self.assertEqual(launcher.main(["--check"]), 0)
+            native.assert_called_once()
+            self.assertEqual(launcher.main(["--check", "--detach"]), 1)
+
+    def test_python_probe_requires_this_checkout_and_matching_install(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(launcher, "ROOT", Path(directory)), \
+                patch.object(launcher, "REQUIRED_IMPORTS", ("json",)):
+            root = Path(directory)
+            for checkout in (root, root / "other"):
+                (checkout / "chameleon").mkdir(parents=True)
+                (checkout / "chameleon/__init__.py").write_text('__version__ = "2.1.0"')
+            venv.EnvBuilder(with_pip=False).create(root / ".venv")
+            python = launcher.environment_python()
+            site = Path(subprocess.check_output(
+                [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                text=True,
+            ).strip())
+            metadata = site / "chameleon_eval-2.1.0.dist-info"
+            metadata.mkdir()
+            (metadata / "METADATA").write_text("Name: chameleon-eval\nVersion: 2.1.0\n")
+            self.assertFalse(launcher.python_ready(python))
+            pointer = site / "editable.pth"
+            pointer.write_text(str(root / "other") + "\n")
+            self.assertFalse(launcher.python_ready(python))
+            pointer.write_text(str(root) + "\n")
+            self.assertTrue(launcher.python_ready(python))
+            (metadata / "METADATA").write_text("Name: chameleon-eval\nVersion: 2.0.0\n")
+            self.assertFalse(launcher.python_ready(python))
 
     def test_detached_docker_stays_running_after_verified_startup(self):
         with patch.object(launcher, "docker_status", return_value=(True, "ready")), \

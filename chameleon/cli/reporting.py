@@ -309,7 +309,10 @@ def render_report(directory, *, json_output=False, failure_limit=10, exports=Non
         f"Status: {_safe(summary.get('status', 'unknown'))}",
         "Chameleon Score " + ("withheld (incomplete or invalid run)" if score is None else f"{score:.2f} / 100"),
     ]
-    if interval:
+    from chameleon.benchmark import PAIR_LABELS, PAIR_NOTE, explain_responses
+    if breakdown := explain_responses(summary):
+        lines.append(breakdown)
+    if interval and summary.get("question_count") != 1:
         lines.append(f"95% confidence interval: {interval[0]:.2f} to {interval[1]:.2f}")
     lines.extend([
         f"Baseline accuracy: {_percent(summary.get('baseline_accuracy'))}",
@@ -354,6 +357,13 @@ def render_report(directory, *, json_output=False, failure_limit=10, exports=Non
                          f"{_percent(row.get('accuracy')):<11} {row.get('weight', 0):<11.8g} {shown}")
         else:
             lines.append(f"{str(row['miu']):<9} {_percent(row.get('accuracy')):<11} {row.get('question_count', '')}")
+    pairs = summary.get("response_diagnostics", {}).get("by_mu")
+    if pairs:
+        widths = [max(8, len(label)) if key != "miu" else 17 for key, label in PAIR_LABELS.items()]
+        lines.extend(["", "Changes from baseline", PAIR_NOTE,
+                      "  ".join(label.rjust(width) for label, width in zip(PAIR_LABELS.values(), widths))])
+        for row in pairs:
+            lines.append("  ".join(_safe(row[key]).rjust(width) for key, width in zip(PAIR_LABELS, widths)))
     if formatting.get("fraction") is not None:
         lines.extend(["", "Answer format by distortion", "μ                 Label compliant/measured Compliance   Correct despite extra text"])
         for row in summary.get("accuracy_by_miu", []):
@@ -371,6 +381,12 @@ def render_report(directory, *, json_output=False, failure_limit=10, exports=Non
             if trials:
                 rendered = "; ".join(f"t={trial['trial_index']}: {trial['correct']}/{trial['expected']} = {_percent(trial.get('accuracy'))}" for trial in trials)
                 lines.append(f"μ={row['miu']}: {rendered}")
+    audit = summary.get("wording_audit")
+    if audit:
+        from chameleon.wording import audit_note
+        lines.extend(["", "Observed wording changes", _safe(audit_note(audit)), "μ                  Median trigram distance   Reused"])
+        for level in audit["by_mu"]:
+            lines.append(f"{str(level['mu']):<18} {level['median_distance']:<25.1%} {level['reused_from_lower_mu']}")
     conditions = summary.get("accuracy_by_condition", [])
     if conditions and design.get("modality") != "text":
         lines.extend(["", "Conditions", "Axis       Question μ  Media μ     Accuracy"])
@@ -392,6 +408,7 @@ def render_report(directory, *, json_output=False, failure_limit=10, exports=Non
             ("Variant", ("distorted_question", "variant_question")),
             ("Expected", ("answer", "correct_answer")),
             ("Received", ("model_answer", "target_model_answer", "raw_model_answer", "raw_response")),
+            ("Finish reason", ("finish_reason",)),
             ("Error", ("evaluation_error",)),
             ("Asset", ("asset_path",)),
         ):

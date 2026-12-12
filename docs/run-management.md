@@ -80,6 +80,23 @@ Execution events preserve row attempts, completed results, failures and reported
 
 The UI displays progress for the active operation and lets you inspect saved runs and their events. Reopening a report makes no model request. Reports retain missing coverage and withhold the headline score until every required response is available and the review requirements are satisfied.
 
+## Check the saved evidence
+
+Run `chameleon verify -p first-run --run RUN_ID --json` or click **Verify saved
+run** in Results. This read-only check reconstructs completed rows from the
+journal, checks their inputs and answers, and compares the recalculated score,
+coverage and usage with the saved run. An intact interrupted run can pass
+verification while its score is withheld. Unreviewed results remain provisional.
+A passing check establishes internal consistency. Human review still decides
+whether a rewrite preserved the question and answer.
+
+New checkpoints include the length and SHA-256 digest of the saved journal
+prefix. If that prefix is missing, shortened or altered, resume stops before
+new requests. Keep the project together, including its logs. Restore a complete
+backup if verification fails. Avoid deleting the journal or editing the score
+to force a restart. Older checkpoints can only be checked against the evidence
+they recorded. These checks cannot authenticate an untrusted project.
+
 ## Continue generation
 
 Run `chameleon distort -p first-run --yes` again to fill missing variant components. The saved variant table remains authoritative, including wording you edited and reviewed. Completed variants are skipped. For joint media experiments, a saved transformed asset is reused when only the question needs another attempt, and a valid question is retained when its asset transformation failed.

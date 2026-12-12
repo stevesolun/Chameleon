@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent
 REQUIRED_IMPORTS = (
     "streamlit", "openai", "litellm", "pandas", "pydantic", "yaml",
     "dotenv", "scipy", "matplotlib", "seaborn", "statsmodels", "sklearn", "reportlab",
+    "PIL.Image", "cryptography.hazmat.primitives.ciphers.aead", "cryptography.hazmat.primitives.kdf.scrypt",
 )
 
 
@@ -52,10 +53,20 @@ def environment_python():
 def python_ready(executable):
     if not Path(executable).is_file():
         return False
-    command = "import " + ", ".join(REQUIRED_IMPORTS)
+    # Isolated mode prevents the current directory or PYTHONPATH from making
+    # a missing install (or an editable install of a different checkout) pass.
+    command = (
+        "from importlib.metadata import version\n"
+        "from pathlib import Path\n"
+        "import chameleon\n"
+        "if Path(chameleon.__file__).resolve() != Path('chameleon/__init__.py').resolve() "
+        "or version('chameleon-eval') != chameleon.__version__:\n"
+        "    raise SystemExit(1)\n"
+        "import " + ", ".join(REQUIRED_IMPORTS)
+    )
     try:
         result = subprocess.run(
-            [str(executable), "-c", command], cwd=ROOT,
+            [str(executable), "-I", "-c", command], cwd=ROOT,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
         )
         return result.returncode == 0
@@ -166,9 +177,16 @@ def main(argv=None):
     own_port = not free_port and using_docker and owns_docker_port(args.port)
     if args.check:
         print(docker_message)
-        print("Local Python environment: " + ("ready" if python_ready(environment_python()) else "needs installation"))
+        runtime_ready = docker_ready
+        if args.mode != "docker":
+            native_ready = python_ready(environment_python())
+            print("Local Python environment: " + ("ready" if native_ready else "needs installation"))
+            runtime_ready = runtime_ready or native_ready
         print(f"Port {args.port}: " + ("available" if free_port else "this checkout's Docker dashboard is running" if own_port else "unavailable"))
-        return 0 if (docker_ready or python_ready(environment_python())) and (free_port or own_port) else 1
+        if args.detach and not using_docker:
+            print("--detach requires a working Docker installation.", file=sys.stderr)
+            return 1
+        return 0 if runtime_ready and (free_port or own_port) else 1
     if not free_port and not own_port:
         print(f"Cannot use port {args.port}. Another process is using it, or this environment cannot bind a local server. Stop the existing server or run: python start.py --port {args.port + 1 if args.port < 65535 else 8501}", file=sys.stderr)
         return 1

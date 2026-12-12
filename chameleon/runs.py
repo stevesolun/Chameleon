@@ -14,6 +14,8 @@ from uuid import uuid4
 
 import pandas as pd
 
+from chameleon.models.usage import call_telemetry, finish_reason
+
 
 SUCCESS_STATUSES = {"completed", "invalid_answer"}
 
@@ -275,13 +277,40 @@ class RunJournal:
         self.resume, self.kind, self.callback = resume, kind, event_callback
         self.estimate = _public(cost_estimate) if cost_estimate is not None else None
         self.records, self.active = {}, set()
+        self.finish_reasons = {}
         self.committed = set()
+        self._event_digest = hashlib.sha256()
+        self._event_count = 0
         self.manifest, self.lock = {}, None
         from chameleon.operations import current_control
         self.control = current_control()
         from chameleon.run_metrics import RunMetrics
         scoring = self.configuration.get("scoring", {}) if kind == "evaluation" else {"aggregation": "mean"}
         self.metrics = RunMetrics(inputs, self.row_ids, scoring)
+
+    def _load_checkpoint(self, *, repair_tail=False):
+        """Load a fresh journal under the project or run lock, without submitting any requests."""
+        _safe_artifacts(self.directory)
+        self.manifest = json.loads((self.directory / "run.json").read_text(encoding="utf-8"))
+        if not isinstance(self.manifest, dict) or self.manifest.get("run_id") != self.run_id or self.manifest.get("kind") != self.kind:
+            raise ValueError("Saved run identity changed; refusing unsafe resume.")
+        if self.manifest.get("fingerprint") != self.fingerprint:
+            raise ValueError("Cannot resume: reviewed inputs, model destination, scoring, prompt/parser or generation settings changed. Restore the saved configuration or start a new run.")
+        # Preserve literal questions, subjects and model names such as
+        # '001'. _input_records parses only μ and trial fields as numbers.
+        snapshot = pd.read_csv(self.directory / "inputs.csv", keep_default_na=False, dtype=str)
+        stored_hash = hashlib.sha256(_dump(sorted(_input_records(snapshot), key=_dump)).encode()).hexdigest()
+        if stored_hash != self.input_fingerprint:
+            raise ValueError("Saved run input snapshot changed; refusing unsafe resume.")
+        if (self.directory / "estimate.json").is_file():
+            self.estimate = json.loads((self.directory / "estimate.json").read_text(encoding="utf-8"))
+            if hashlib.sha256(_dump(self.estimate).encode()).hexdigest() != self.manifest.get("estimate_sha256"):
+                raise ValueError("Saved run estimate changed; refusing unsafe resume.")
+        else:
+            if self.manifest.get("estimate_file"):
+                raise ValueError("Saved run estimate is missing; refusing unsafe resume.")
+            self.estimate = None
+        self._replay(repair_tail=repair_tail)
 
     def __enter__(self):
         _safe_artifacts(self.directory)
@@ -294,24 +323,7 @@ class RunJournal:
         self.lock.acquire()
         try:
             if self.resume:
-                self.manifest = json.loads((self.directory / "run.json").read_text(encoding="utf-8"))
-                if self.manifest.get("fingerprint") != self.fingerprint:
-                    raise ValueError("Cannot resume: inputs, model destination, scoring, prompt/parser or generation settings changed. Restore the saved configuration or start a new run.")
-                snapshot = pd.read_csv(self.directory / "inputs.csv", keep_default_na=False,
-                                       dtype={key: str for key in ("question_id", "distortion_id", "answer", "options_json", "question_type")},
-                                       float_precision="round_trip")
-                stored_hash = hashlib.sha256(_dump(sorted(_input_records(snapshot), key=_dump)).encode()).hexdigest()
-                if stored_hash != self.input_fingerprint:
-                    raise ValueError("Saved run input snapshot changed; refusing unsafe resume.")
-                if (self.directory / "estimate.json").is_file():
-                    self.estimate = json.loads((self.directory / "estimate.json").read_text(encoding="utf-8"))
-                    if hashlib.sha256(_dump(self.estimate).encode()).hexdigest() != self.manifest.get("estimate_sha256"):
-                        raise ValueError("Saved run estimate changed; refusing unsafe resume.")
-                else:
-                    if self.manifest.get("estimate_file"):
-                        raise ValueError("Saved run estimate is missing; refusing unsafe resume.")
-                    self.estimate = None
-                self._replay(repair_tail=True)
+                self._load_checkpoint(repair_tail=True)
                 self.manifest["resume_count"] = self.manifest.get("resume_count", 0) + 1
                 self.manifest["skipped_completed"] = sum(record.get("evaluation_status") in SUCCESS_STATUSES for record in self.records.values())
             else:
@@ -427,38 +439,56 @@ class RunJournal:
         self.manifest["connection_checks_file"] = "connection_checks.json"
         self.manifest["connection_checks_sha256"] = hashlib.sha256(_dump(snapshot).encode()).hexdigest()
 
+    def _track_event(self, line):
+        self._event_digest.update(line.rstrip(b"\r\n") + b"\n")
+        self._event_count += 1
+
     def _replay(self, repair_tail=False):
         path = self.directory / "events.jsonl"
-        if not path.exists():
-            return
+        if not path.is_file():
+            raise ValueError("Saved run journal is missing. Restore events.jsonl before resuming.")
+        # Each append is fsynced *before* run.json is replaced. A crash can
+        # therefore leave additional valid events, never fewer committed ones.
+        expected = self.manifest.get("journal_event_count")
+        if "journal_event_count" in self.manifest or "journal_sha256" in self.manifest:
+            if type(expected) is not int or expected < 1 or not isinstance(self.manifest.get("journal_sha256"), str):
+                raise ValueError("Invalid run journal checkpoint; refusing unsafe resume.")
         offset = 0
+        known_rows = set(self.row_ids)
+        truncated = unterminated = False
         with path.open("rb") as stream:
             while raw := stream.readline():
                 try:
                     event = json.loads(raw)
                 except (ValueError, UnicodeDecodeError):
-                    if stream.read(1):
-                        raise ValueError("Run journal is corrupt before its final record; refusing unsafe resume.")
-                    if repair_tail:
-                        with path.open("r+b") as writer:
-                            writer.truncate(offset)
-                            writer.flush()
-                            os.fsync(writer.fileno())
+                    if raw.endswith(b"\n"):
+                        raise ValueError("Run journal contains a corrupt record; refusing unsafe resume.")
+                    truncated = True
                     break
+                self._track_event(raw)
+                if self._event_count == expected and self._event_digest.hexdigest() != self.manifest["journal_sha256"]:
+                    raise ValueError("Saved run journal changed. Restore events.jsonl before resuming.")
+                if (not isinstance(event, dict) or event.get("run_id") != self.run_id or event.get("kind") != self.kind
+                        or not isinstance(event.get("event"), str)):
+                    raise ValueError("Invalid run journal event; refusing unsafe resume.")
                 offset += len(raw)
-                if repair_tail and not raw.endswith(b"\n"):
-                    with path.open("ab") as writer:
-                        writer.write(b"\n")
-                        writer.flush()
-                        os.fsync(writer.fileno())
-                    offset += 1
+                unterminated = not raw.endswith(b"\n")
                 row_id = event.get("row_id")
+                if event["event"] in ("row_started", "row_completed", "row_failed", "row_indeterminate", "row_deferred"):
+                    if not isinstance(row_id, str) or row_id not in known_rows:
+                        raise ValueError("Unrecognized row in the run journal; refusing unsafe resume.")
+                    if self.records.get(row_id, {}).get("evaluation_status") in SUCCESS_STATUSES:
+                        raise ValueError("Run journal repeats a completed response; refusing unsafe resume.")
                 if event["event"] == "row_started":
                     self.active.add(row_id)
                     self.committed.discard(row_id)
                     self.metrics.start(row_id)
                 elif event["event"] in ("row_completed", "row_failed"):
+                    if not isinstance(event.get("result"), dict):
+                        raise ValueError("Missing response in the run journal; refusing unsafe resume.")
                     self.records[row_id] = event["result"]
+                    if event["event"] == "row_completed":
+                        self.finish_reasons[row_id] = finish_reason(event.get("telemetry"))
                     self.committed.add(row_id)
                     self.metrics.complete(row_id, event["result"], event.get("telemetry"))
                     self.active.discard(row_id)
@@ -471,6 +501,22 @@ class RunJournal:
                     self.metrics.defer(row_id)
                 elif event["event"] == "generation_attempt_completed":
                     self.metrics.record_telemetry(event.get("telemetry") or {})
+        # Legacy journals have no digest. At minimum, never lose a response
+        # or a measured request that the published manifest already recorded.
+        snapshot = self.snapshot()
+        if (self._event_count < (expected or 1)
+                or snapshot["completed"] < self.manifest.get("completed", 0)
+                or snapshot["usage_coverage"]["requests"] < self.manifest.get("usage_coverage", {}).get("requests", 0)):
+            raise ValueError("Saved run journal is incomplete. Restore events.jsonl before resuming.")
+        if repair_tail and (truncated or unterminated):
+            with path.open("r+b") as writer:
+                writer.seek(offset)
+                if truncated:
+                    writer.truncate()
+                else:
+                    writer.write(b"\n")
+                writer.flush()
+                os.fsync(writer.fileno())
 
     @property
     def pending_row_ids(self):
@@ -488,10 +534,13 @@ class RunJournal:
         snapshot = self.snapshot()
         payload = {"event": event, "timestamp": _now(), "run_id": self.run_id, "kind": self.kind,
                    "snapshot": snapshot, **_public(details)}
-        with (self.directory / "events.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(_dump(payload) + "\n")
+        line = (_dump(payload) + "\n").encode("utf-8")
+        with (self.directory / "events.jsonl").open("ab") as stream:
+            stream.write(line)
             stream.flush()
             os.fsync(stream.fileno())
+        self._track_event(line)
+        self.manifest.update(journal_event_count=self._event_count, journal_sha256=self._event_digest.hexdigest())
         if event in ("row_completed", "row_failed"):
             self.committed.add(details["row_id"])
         self.manifest.update(snapshot)
@@ -547,6 +596,8 @@ class RunJournal:
     def _commit_row(self, row_id, result, telemetry, event):
         result, telemetry = _public(result), _public(telemetry)
         self.records[row_id] = result
+        if event == "row_completed":
+            self.finish_reasons[row_id] = finish_reason(telemetry)
         self.active.discard(row_id)
         self.metrics.complete(row_id, result, telemetry)
         self.event(event, row_id=row_id, result=result, telemetry=telemetry)
@@ -647,6 +698,9 @@ def evaluate_rows(data, adapter, model, answer_policy, invoke, *, journal=None, 
     from chameleon.models.providers import PROMPT_VERSION
     result = data.copy()
     records, current, interrupted, paused, pause_reason = {}, None, False, False, None
+    # Track only the final, completed attempt. Keep the journal result schema
+    # stable so older checkpoints can be resumed without rewriting their hashes.
+    reasons = dict(journal.finish_reasons) if journal is not None else {}
     if journal is not None:
         records.update(journal.records)
     try:
@@ -673,8 +727,9 @@ def evaluate_rows(data, adapter, model, answer_policy, invoke, *, journal=None, 
                                   answer_format_valid=parsed.format_compliant, answer_parse_status=parsed.status)
                 except Exception as error:
                     record["evaluation_error"] = type(error).__name__
-                from chameleon.models.usage import call_telemetry
                 telemetry = call_telemetry(adapter)
+                if record["evaluation_status"] in SUCCESS_STATUSES:
+                    reasons[row_id] = finish_reason(telemetry)
                 telemetry.setdefault("latency_seconds", time.monotonic() - started)
                 if journal is not None and journal.estimate is not None:
                     from chameleon.models.pricing import estimate_measured_usage
@@ -716,15 +771,17 @@ def evaluate_rows(data, adapter, model, answer_policy, invoke, *, journal=None, 
         elif current is not None:
             current = None
         interrupted = True
-    complete = []
+    complete, saved_reasons = [], []
     for _, row in result.iterrows():
         key = row_identity(row)
+        saved_reasons.append(reasons.get(key, "") if key in records else "")
         complete.append(records.get(key, {"target_model_name": model, "target_model_answer": "", "raw_model_answer": "",
                                          "is_correct": None, "evaluation_status": "indeterminate" if key == current else "not_started",
                                          "evaluation_error": "InterruptedBeforeCommit" if key == current else "",
                                          "answer_format_valid": None, "answer_parse_status": "not_evaluated"}))
     for field in complete[0]:
         result[field] = [record.get(field) for record in complete]
+    result["finish_reason"] = saved_reasons
     result["is_correct"] = pd.array(result.is_correct, dtype="boolean")
     result["answer_format_valid"] = pd.array(result.answer_format_valid, dtype="boolean")
     metadata = dict(adapter.metadata)

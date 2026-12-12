@@ -2183,7 +2183,7 @@ def main(argv: Optional[List[str]] = None):
     workflow_parser.add_argument("--vault", action="store_true", help="Use saved encrypted credentials for each exact direct provider destination")
     workflow_parser.set_defaults(func=cmd_workflow)
     
-    from chameleon.cli.parity import cmd_settings, cmd_review, cmd_report, cmd_connect, cmd_modules, cmd_runs, cmd_estimate
+    from chameleon.cli.parity import cmd_settings, cmd_review, cmd_report, cmd_verify, cmd_connect, cmd_modules, cmd_runs, cmd_estimate
     runs_parser = add_command("runs", "Inspect durable generation/evaluation progress and saved event logs")
     runs_parser.add_argument("--project", "-p", required=True)
     runs_parser.add_argument("--run", metavar="RUN_ID", help="Show one saved run; omit to list runs")
@@ -2308,6 +2308,15 @@ def main(argv: Optional[List[str]] = None):
     report_parser.add_argument("--json", action="store_true", help="Complete machine-readable report, including all failures")
     add_report_exports(report_parser)
     report_parser.set_defaults(func=cmd_report)
+
+    verify_parser = add_command("verify", "Check saved answers, coverage and score offline. Exit nonzero if evidence fails verification.")
+    verify_parser.add_argument("--project", "-p", required=True)
+    verify_parser.add_argument("--run", help="Saved evaluation ID. Defaults to the latest saved report.")
+    verify_parser.add_argument("--json", action="store_true", help="Return the verification result as JSON")
+    verify_parser.set_defaults(func=cmd_verify)
+
+    from chameleon.comparison import register_compare
+    register_compare(add_command)
 
     connect_parser = add_command("connect", "Send one explicit diagnostic request to the configured model")
     connect_parser.add_argument("--project", "-p", required=True)

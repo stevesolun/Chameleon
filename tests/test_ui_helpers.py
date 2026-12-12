@@ -12,6 +12,22 @@ from chameleon.ui import create_benchmark_project, validate_reviewed_variants
 
 
 class TestUIInputs(unittest.TestCase):
+    def test_launch_table_preserves_literal_references_and_asset_paths(self):
+        from chameleon.ui import _launch_questions
+        from chameleon.core.datasets import questions_document
+        frame = pd.DataFrame([
+            {"question_id": "001", "question": "Which value?", "answer_options": {"A": "NA", "B": "1e3"},
+             "correct_answer": "A", "asset_path": "figures/a.png", "invariants": "Preserve the scale."},
+            {"question_id": "002", "question": "What identifier?", "answer_options": {},
+             "correct_answer": "0001", "asset_path": "figures/b.png", "invariants": "Preserve the digits."},
+        ])
+        rows = _launch_questions(questions_document(frame))
+        self.assertEqual(list(rows["Question ID"]), ["001", "002"])
+        self.assertEqual(list(rows["Correct answer"]), ["A. NA", "0001"])
+        self.assertEqual(list(rows["Asset"]), ["figures/a.png", "figures/b.png"])
+        self.assertEqual(list(rows["Answer choices"]), ["A. NA  |  B. 1e3", ""])
+        self.assertEqual(list(rows["Must preserve"]), ["Preserve the scale.", "Preserve the digits."])
+
     def upload(self, name, value):
         stream = io.BytesIO(value)
         stream.name = name
@@ -216,6 +232,8 @@ class TestUIInputs(unittest.TestCase):
             slot.button.return_value = False
             _report_downloads(st, directory, "my/project")
             renderer.assert_not_called()
+            self.assertEqual(markdown.download_button.call_args.kwargs["on_click"], "ignore")
+            self.assertEqual(archive.download_button.call_args.kwargs["on_click"], "ignore")
             self.assertEqual(markdown.download_button.call_args.args[1], "# Chameleon μ".encode())
             self.assertRegex(markdown.download_button.call_args.args[2], r"^[A-Za-z0-9_.-]+\.md$")
             with zipfile.ZipFile(io.BytesIO(archive.download_button.call_args.args[1])) as bundle:
@@ -225,6 +243,7 @@ class TestUIInputs(unittest.TestCase):
             _report_downloads(st, directory, "my/project")
             _report_downloads(st, directory, "my/project")
             renderer.assert_called_once_with(directory)
+            self.assertEqual(slot.download_button.call_args.kwargs["on_click"], "ignore")
             self.assertEqual(slot.download_button.call_args.args[1], b"%PDF-1.7 first")
             with zipfile.ZipFile(io.BytesIO(archive.download_button.call_args.args[1])) as bundle:
                 self.assertEqual(bundle.read("final_report/REPORT.pdf"), b"%PDF-1.7 first")

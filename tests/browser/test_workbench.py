@@ -141,9 +141,9 @@ def capture_top(page, destination):
 
 def expander(page, label, expanded=True):
     settled(page)
-    # The label's nearest details element is unambiguous even when the wizard
-    # contains nested cost/scoring expanders and other tabs hold similar labels.
-    details = page.get_by_text(label, exact=True).filter(visible=True).locator("xpath=ancestor::details[1]")
+    # A rendered Markdown heading can have the same text as an expander.
+    # Only the summary element labels its own details, including nested ones.
+    details = page.locator("summary").filter(has=page.get_by_text(label, exact=True)).filter(visible=True).locator("xpath=parent::details")
     container = details.locator("..")
     if (details.get_attribute("open") is not None) != expanded:
         details.locator(":scope > summary").click()
@@ -217,8 +217,15 @@ def upload(page, label, path):
 def download(page, label, destination, *, scope=None):
     settled(page)
     owner = scope if scope is not None else page
+    button = owner.get_by_role("button", name=label, exact=True)
+    # Finish any pending wizard layout and scroll before the download timer.
+    # Require a real click and the browser's download event on the first try.
+    button.scroll_into_view_if_needed()
+    settled(page)
+    expect(button).to_be_enabled()
     with page.expect_download() as info:
-        owner.get_by_role("button", name=label, exact=True).click()
+        button.click()
+    assert info.value.failure() is None, label
     info.value.save_as(str(destination))
     settled(page)
     assert destination.is_file() and destination.stat().st_size > 0
@@ -297,6 +304,7 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     page.get_by_role("button", name="Continue to review and launch", exact=True).click()
     settled(page)
     expect(page.get_by_text("3 target responses per model.", exact=False)).to_be_visible()
+    expect(page.get_by_role("heading", name="Questions and answers", exact=True)).to_be_visible()
     setup_calculator = expander(page, "Pre-create cost calculator")
     setup_calculator.get_by_role("button", name="Calculate estimate", exact=True).click()
     expect(setup_calculator.get_by_test_id("stMetric").filter(has=page.get_by_text("Estimated experiment cost", exact=True))).to_contain_text("Unavailable")
@@ -372,7 +380,12 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     calculator = expander(page, "Pre-run cost calculator")
     calculator.get_by_role("button", name="Calculate estimate", exact=True).click()
     expect(calculator.get_by_test_id("stMetric").filter(has=page.get_by_text("Estimated experiment cost", exact=True))).to_contain_text("Unavailable")
-    calculator.get_by_role("button", name="Refresh live prices", exact=True).click()
+    # The metric may already be visible while the old widget tree is
+    # being removed. Wait for one usable control after that rerender.
+    settled(page)
+    refresh = calculator.get_by_role("button", name="Refresh live prices", exact=True)
+    expect(refresh).to_have_count(1)
+    refresh.click()
     expect(calculator.get_by_text("Pricing refresh requested.", exact=False)).to_be_visible()
     for role in ("target", "generator"):
         check(page, "checkbox", f"Set {role} rates manually", scope=calculator)
@@ -394,11 +407,19 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     tab(page, "4 · Results")
     expect(page.get_by_test_id("stMetric").filter(visible=True).filter(has=page.get_by_text("Chameleon Score", exact=True))).to_be_visible()
     capture_top(page, evidence / "ui-results.png")
+    page.get_by_role("button", name="Verify saved run", exact=True).click()
+    expect(page.get_by_text("Run evidence verified.", exact=True)).to_be_visible()
     expect(expander(page, "Estimate saved before this run")).to_contain_text("token_assumptions")
     expect(expander(page, "Score details and provenance")).to_contain_text("score_version")
     expect(page.get_by_role("heading", name="Accuracy and score contribution at each μ", exact=True)).to_be_visible()
     expect(expander(page, "Individual trial accuracies").get_by_test_id("stDataFrame")).to_be_visible()
-    expect(expander(page, "Every answer and failure").get_by_test_id("stDataFrame")).to_be_visible()
+    expect(expander(page, "Changes from baseline").get_by_test_id("stDataFrame")).to_be_visible()
+    answers = expander(page, "Every answer and failure")
+    expect(answers.get_by_test_id("stDataFrame")).to_be_visible()
+    select(page, "Filter responses", "Unanswered")
+    expect(answers).to_contain_text("Showing 0 of 3 planned responses")
+    select(page, "Filter responses", "All responses")
+    expect(answers).to_contain_text("Showing 3 of 3 planned responses")
     expander(page, "Complete explanation and report", False)
     expect(expander(page, "Complete explanation and report").get_by_role("heading", name="Chameleon Benchmark Report", exact=True)).to_be_visible()
     markdown = download(page, "Download Markdown", evidence / "ui-report.md")
@@ -421,6 +442,9 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
         assert summary["scoring"] == {"aggregation": "trial_median", "weighting": "uniform", "answer_policy": "choice"}
         assert set(results.loc[results.miu.gt(0), "trial_index"]) == {1, 2}
         assert summary["chameleon_score"] is not None
+        assert summary["confidence_interval_95"] is None
+        assert summary["response_diagnostics"]["finish_reason_reported"] == 3
+        assert summary["response_diagnostics"]["by_mu"][0]["unpaired"] == 0
         assert results.evaluation_status.isin(["completed", "invalid_answer"]).all()
         assert results.target_model_name.eq(MODEL).all()
         assert set(results.miu) == {0, 1}
@@ -471,6 +495,30 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     tab(page, "3 · Evaluate")
     expect(page.get_by_role("checkbox", name=re.compile("Send the reviewed questions"))).not_to_be_checked()
     expect(page.get_by_label("Target API key", exact=True)).to_have_value("")
+    # Create a second real evaluation from the CLI on the same three inputs.
+    # Reopen the dashboard and compare its download with the terminal output.
+    prefix = [sys.executable, "-m", "chameleon", "--projects-dir", str(projects)]
+    again = subprocess.run([*prefix, "evaluate", "-p", "browser-real-model", "--mode", "direct", "--json"],
+                           capture_output=True, text=True, encoding="utf-8", timeout=120)
+    assert again.returncode == 0, again.stderr
+    repeat_id = json.loads(again.stdout)["summary"]["execution"]["run_id"]
+    assert run_id != repeat_id
+    tab(page, "Runs & activity")
+    page.get_by_role("button", name="Refresh run history", exact=True).click()
+    settled(page)
+    tab(page, "4 · Results")
+    expander(page, "Observed wording changes")
+    comparison = expander(page, "Compare saved runs")
+    comparison.get_by_role("button", name="Compare runs", exact=True).click()
+    expect(page.get_by_role("button", name="Download comparison JSON", exact=True)).to_be_visible(timeout=30000)
+    paired = json.loads(download(page, "Download comparison JSON", evidence / "paired-comparison.json").read_text())
+    left, right = paired["reference"]["run_id"], paired["candidate"]["run_id"]
+    assert {left, right} == {run_id, repeat_id} and paired["paired_responses"] == 3
+    terminal = subprocess.run([*prefix, "compare", "-p", "browser-real-model", "--reference", left,
+                               "--candidate", right, "--json"], capture_output=True, text=True,
+                              encoding="utf-8", timeout=90)
+    assert terminal.returncode == 0 and json.loads(terminal.stdout) == paired
+    assert (run / "events.jsonl").read_bytes() == saved_events
     transcript = Path(".release-test/evidence/terminal-report.txt")
     if transcript.is_file():
         transcript_page = page.context.new_page()

@@ -366,6 +366,31 @@ raise RuntimeError("Worker did not commit")
         with self.assertRaisesRegex(ValueError, "reviewed inputs"):
             validate_continuation(self.kernel, self.project, paused["operation_id"])
 
+    def test_damaged_run_fails_before_paid_continuation_probe_and_keeps_original_files(self):
+        def pause_after_response(event):
+            if event["event"] == "row_completed":
+                request_pause(self.project)
+
+        paused = self.finished(start_operation(self.kernel, self.project, stage="evaluation",
+                                               answer_fn=lambda *args: "B", event_callback=pause_after_response))
+        self.assertEqual(paused["progress"]["completed"], 1)
+        directory = self.project.results_dir / "direct" / paused["run_id"]
+        path = directory / "events.jsonl"
+        original = path.read_bytes()
+        manifest = (directory / "run.json").read_bytes()
+        # A partial write *after* the checkpoint is recoverable, but preflight
+        # does not repair it until the operation actually starts.
+        partial = original + b'{"event":'
+        path.write_bytes(partial)
+        validate_continuation(self.kernel, self.project, paused["operation_id"])
+        self.assertEqual(path.read_bytes(), partial)
+        truncated = original.splitlines(keepends=True)[0]
+        path.write_bytes(truncated)
+        with self.assertRaisesRegex(ValueError, "journal is incomplete"):
+            validate_continuation(self.kernel, self.project, paused["operation_id"])
+        self.assertEqual(path.read_bytes(), truncated)
+        self.assertEqual((directory / "run.json").read_bytes(), manifest)
+
 
 class MediaOperationTests(unittest.TestCase):
     setUp = media_fixtures.ReleaseInvariantTests.setUp
