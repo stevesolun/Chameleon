@@ -112,6 +112,32 @@ chameleon settings -p custom --aggregation trial_median \
   --mu-weighting uniform --answer-format choice
 ```
 
+## Why can 28 correct answers score zero?
+
+On the one-question Qwen release fixture, raw accuracy was 28/101 (27.7%).
+The original was wrong. At every positive μ, at most four of the ten variants
+were correct. Sorting the ten binary answers puts zeros in both middle slots,
+so each median is zero. Five correct would yield a median of 0.5 and six would
+yield 1.0. Equal weights across eleven zeros give **0/100**. Repeating one
+question tests software behavior. It cannot measure a model's general accuracy.
+
+### Changes from baseline
+
+Each nonzero trial is paired with the same question at μ=0. A flat curve can
+hide equal numbers of losses and recoveries. For example, two questions can
+both change correctness and still leave accuracy at 50%. The per-μ table counts
+answers that stayed correct, became wrong, recovered, or stayed wrong. Invalid
+replies count as wrong. If either side is missing, that pair is unpaired.
+These are raw counts. They do not affect the headline or represent independent
+questions. In **Results** open **Every answer and failure** to inspect the rows.
+
+The CSV field `finish_reason` records the provider's reported stop condition.
+`length`, `max_tokens` and `max_output_tokens` flag output limits. A blank
+field means the reason was unavailable. Token counts alone cannot establish a
+cutoff. A truncated answer can still parse, and a complete answer can fail the
+format rule. `score.json` keeps counts and paired transitions under
+`response_diagnostics`. No diagnostic triggers a retry or changes correctness.
+
 ## Correctness and answer format are separate
 
 New projects use the `choice` answer policy. A bare label is accepted, as is a
@@ -152,7 +178,10 @@ variants also withhold it. Unreviewed evaluation requires an explicit opt-out an
 is marked provisional. The question-cluster bootstrap resamples whole original
 questions and recomputes the chosen aggregation, keeping their associated
 variants together. It estimates question-sampling uncertainty for this fixed
-experiment, not all randomness from generation or inference.
+experiment. It excludes generation and inference randomness. With one original
+question, resampling cannot estimate variation across questions. New direct runs
+return `confidence_interval_95: null` and use zero bootstrap samples for this case.
+Older saved reports may still contain a degenerate interval.
 
 ## How much did the wording change?
 

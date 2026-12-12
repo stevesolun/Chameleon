@@ -62,7 +62,7 @@ jobs:
 
   small-model-and-browser:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       MPLBACKEND: Agg
       OPENAI_API_KEY: ""
@@ -73,17 +73,32 @@ jobs:
       CHAMELEON_BROWSER_ARTIFACTS: .release-test/browser
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Keep the checkout off sys.path for the CLI, pytest and Streamlit.
+          path: source
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: pyproject.toml
-      - name: Install application and browser test dependencies
+          cache-dependency-path: source/pyproject.toml
+      - name: Build and verify the installed release wheel outside the checkout
+        id: wheel
+        shell: bash
         run: |
-          python -m pip install -e '.[dev,analysis,ui,media]' playwright
-          python -m playwright install --with-deps chromium
+          cp -R source/scripts source/tests .
+          mkdir -p .release-test/evidence
+          python -m pip wheel ./source --no-deps --wheel-dir .release-test/dist
+          wheels=(.release-test/dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python -m pip install "${wheels[0]}[dev,analysis,ui,media]" playwright
+          python -m pip check
+          python -m scripts.check_release wheel "${wheels[0]}" | tee .release-test/evidence/wheel.json
+          python -m pip list --format=json > .release-test/evidence/installed-versions.json
+          chameleon --help
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
       - name: Verify documentation destinations and capture status
-        run: python scripts/check_docs.py --external --output .release-test/evidence/docs-links.json
+        run: python scripts/check_docs.py --root source --external --output .release-test/evidence/docs-links.json
       - name: Verify public pricing catalog refresh and exact model lookups
         run: python scripts/check_pricing.py
       - name: Cache pinned public model and inference runtime
@@ -113,8 +128,17 @@ jobs:
           python scripts/release_model.py probe --root .release-test
           python scripts/release_model.py journey --root .release-test
       - name: Run real browser journeys and retain traces
-        if: ${{ !cancelled() && steps.model-server.outcome == 'success' && hashFiles('tests/browser/test_*.py') != '' }}
-        run: python -m pytest tests/browser -v --junitxml=.release-test/browser-junit.xml
+        if: ${{ !cancelled() && steps.model-server.outcome == 'success' }}
+        run: |
+          python -m pytest tests/browser -v --junitxml=.release-test/browser-junit.xml
+          python -m scripts.check_release browser .release-test/browser-junit.xml
+      - name: Exercise recovery of 10,100 saved response slots with a controlled target
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        env:
+          CHAMELEON_RECOVERY_STRESS: "1"
+        run: |
+          python -m pytest tests/test_release_scale.py::DefaultGridTests::test_recover_10100_responses -v --junitxml=.release-test/recovery-junit.xml
+          python -m scripts.check_release recovery .release-test/recovery-junit.xml
       - name: Export allowlisted public release evidence
         if: always()
         run: python scripts/export_release_evidence.py --root .release-test
@@ -124,6 +148,7 @@ jobs:
         with:
           name: real-model-release-evidence
           path: |
+            .release-test/dist/*.whl
             .release-test/evidence
             .release-test/browser
             .release-test/*junit.xml

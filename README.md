@@ -191,7 +191,7 @@ chameleon report -p first-run --markdown --pdf
 chameleon report -p first-run --json > report.json
 ```
 
-Evaluation prints its report in the terminal. `report` reopens the latest saved run; use `--run RUN_ID` for an earlier one. The terminal report includes the Chameleon Score, confidence interval, baseline accuracy, response/review coverage, per-μ results and paired failures. It reads the same output as the dashboard. JSON output contains `run_directory`, `summary` and `failures`.
+Evaluation prints its report in the terminal. `report` reopens the latest saved run; use `--run RUN_ID` for an earlier one. The terminal report includes the Chameleon Score, its confidence interval when available, baseline accuracy, response and review coverage, per-μ results and paired failures. It reads the same output as the dashboard. JSON output contains `run_directory`, `summary` and `failures`.
 
 Each direct run under `Projects/first-run/results/direct/` contains `results.csv`, `failures.csv` and a `final_report/` folder with `REPORT.md` and `score.json`. The Markdown links to the run's CSV evidence. Keep the complete run folder when sharing those links.
 
@@ -309,6 +309,8 @@ Compare score versions and experiment fingerprints before interpreting score dif
 New projects calculate N trial accuracies at each nonzero μ, each trial containing one variant of every original question. The default performance at that μ is the median of those trial accuracies. The baseline runs once. The headline score is 100 times the equally weighted average of the per-μ performances. Mean aggregation, median outcomes within each question and severity weighting are configurable alternatives.
 
 Reports show each μ's sample counts, trial accuracies, mean, median, selected performance, weight and contribution to the final score. The 95% bootstrap interval resamples whole questions with their variants and recomputes the chosen statistic. See the [complete calculation and worked example](docs/scoring.md).
+
+**A zero score can still include correct answers.** In the [one-question example](docs/scoring.md#why-can-28-correct-answers-score-zero), Qwen answered 28 of 101 requests correctly, yet the median at every μ was zero. One original question gives no confidence interval. Open **Changes from baseline** to see losses and recoveries. In **Every answer and failure**, filter by changed correctness, invalid answers, output cutoffs or unanswered requests. The CSV keeps the raw answer and the provider's finish reason when available.
 
 Read the score with baseline accuracy, response coverage, review coverage and the accuracy curve. A model that answers half of the questions correctly at every level scores 50/100 despite having no degradation. Baseline agreement includes consistently wrong answers; correctness retention describes questions that were answered correctly at baseline.
 

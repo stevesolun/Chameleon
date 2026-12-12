@@ -401,7 +401,13 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     expect(expander(page, "Score details and provenance")).to_contain_text("score_version")
     expect(page.get_by_role("heading", name="Accuracy and score contribution at each μ", exact=True)).to_be_visible()
     expect(expander(page, "Individual trial accuracies").get_by_test_id("stDataFrame")).to_be_visible()
-    expect(expander(page, "Every answer and failure").get_by_test_id("stDataFrame")).to_be_visible()
+    expect(expander(page, "Changes from baseline").get_by_test_id("stDataFrame")).to_be_visible()
+    answers = expander(page, "Every answer and failure")
+    expect(answers.get_by_test_id("stDataFrame")).to_be_visible()
+    select(page, "Filter responses", "Unanswered")
+    expect(answers).to_contain_text("Showing 0 of 3 planned responses")
+    select(page, "Filter responses", "All responses")
+    expect(answers).to_contain_text("Showing 3 of 3 planned responses")
     expander(page, "Complete explanation and report", False)
     expect(expander(page, "Complete explanation and report").get_by_role("heading", name="Chameleon Benchmark Report", exact=True)).to_be_visible()
     markdown = download(page, "Download Markdown", evidence / "ui-report.md")
@@ -424,6 +430,9 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
         assert summary["scoring"] == {"aggregation": "trial_median", "weighting": "uniform", "answer_policy": "choice"}
         assert set(results.loc[results.miu.gt(0), "trial_index"]) == {1, 2}
         assert summary["chameleon_score"] is not None
+        assert summary["confidence_interval_95"] is None
+        assert summary["response_diagnostics"]["finish_reason_reported"] == 3
+        assert summary["response_diagnostics"]["by_mu"][0]["unpaired"] == 0
         assert results.evaluation_status.isin(["completed", "invalid_answer"]).all()
         assert results.target_model_name.eq(MODEL).all()
         assert set(results.miu) == {0, 1}

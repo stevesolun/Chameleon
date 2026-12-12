@@ -123,6 +123,29 @@ def saved_report_paths(directory):
                   key=lambda path: path.stat().st_mtime_ns, reverse=True)
 
 
+def _answer_filters(results):
+    """Build row filters without interpreting identifiers or raw replies as numbers."""
+    import pandas as pd
+    from chameleon.models.usage import OUTPUT_LIMIT_REASONS
+
+    correct = pd.to_numeric(results["is_correct"], errors="coerce")
+    baseline = results["miu"].map(float).eq(0)
+    question = results["question_id"]
+    if question[baseline].duplicated().any():
+        raise ValueError("Duplicate baseline")
+    before = question.map(pd.Series(correct[baseline].values, index=question[baseline]))
+    filters = {
+        "All responses": pd.Series(True, index=results.index),
+        "Correct to wrong": ~baseline & before.eq(1) & correct.eq(0),
+        "Wrong to correct": ~baseline & before.eq(0) & correct.eq(1),
+        "Invalid answers": results.evaluation_status.eq("invalid_answer"),
+        "Unanswered": correct.isna(),
+    }
+    if "finish_reason" in results and results.finish_reason.ne("").any():
+        filters["Output cutoffs"] = results.finish_reason.isin(OUTPUT_LIMIT_REASONS)
+    return filters
+
+
 def _show_run_answers(st, directory):
     """Isolate missing or unreadable CSV evidence from the rest of the report."""
     import pandas as pd
@@ -137,14 +160,23 @@ def _show_run_answers(st, directory):
         results = pd.read_csv(path, keep_default_na=False, dtype={key: str for key in (
             "question_id", "distortion_id", "question_type", "answer", "correct_answer", "expected_answer",
             "raw_model_answer", "target_model_answer", "model_answer", "options_json", "question_text",
-            "distorted_question",
+            "distorted_question", "miu", "mu", "finish_reason",
         )})
         if not {"question_id", "is_correct"}.issubset(results.columns):
             raise ValueError
-    except (OSError, ValueError):
+        filters = _answer_filters(results) if {"miu", "evaluation_status"}.issubset(results) else {}
+    except _RUN_READ_ERRORS:
         st.warning("The answer table could not be read. Check the format of this run's results.csv.")
         return
     with st.expander("Every answer and failure"):
+        if filters:
+            selected = st.selectbox("Filter responses", list(filters), key=f"answer_filter_{directory.name}")
+            rows = results.loc[filters[selected]]
+            st.caption(f"Showing {len(rows):,} of {len(results):,} planned responses. Downloads include the entire run.")
+            first = [key for key in ("question_id", "miu", "trial_index", "is_correct", "evaluation_status",
+                                      "finish_reason", "raw_model_answer", "expected_answer", "question_text",
+                                      "distorted_question") if key in rows]
+            results = rows[first + [key for key in rows if key not in first]]
         st.dataframe(results, hide_index=True, use_container_width=True)
 
 
@@ -204,7 +236,7 @@ def _show_score_metrics(st, summary):
     if breakdown := explain_responses(summary):
         st.write(breakdown)
     interval = summary.get("confidence_interval_95")
-    if interval:
+    if interval and summary.get("question_count") != 1:
         st.caption(f"95% question-bootstrap interval: {interval[0]:.1f}–{interval[1]:.1f}. Conditional on this dataset and these variants.")
     for warning in summary.get("warnings", []):
         st.warning(warning)
@@ -254,6 +286,14 @@ def _show_score_metrics(st, summary):
         if trials:
             with st.expander("Individual trial accuracies"):
                 st.dataframe(pd.DataFrame(trials), hide_index=True, use_container_width=True)
+    pairs = summary.get("response_diagnostics", {}).get("by_mu")
+    if pairs:
+        from chameleon.benchmark import PAIR_LABELS, PAIR_NOTE
+        with st.expander("Changes from baseline"):
+            st.caption(PAIR_NOTE)
+            table = pd.DataFrame(pairs)[list(PAIR_LABELS)]
+            table["miu"] = table.miu.map(format_mu)
+            st.dataframe(table.rename(columns=PAIR_LABELS), hide_index=True, use_container_width=True)
     answer_format = summary.get("answer_format", {})
     if answer_format and has_choices:
         def count_label(value):

@@ -169,6 +169,7 @@ def _check_results(directory, events):
     """Cross-check the release artifact as an outside consumer of the files."""
     score = json.loads((directory / "score.json").read_text(encoding="utf-8"))
     assert score["status"] == "complete" and score["synthetic_demo"] is False
+    assert score["confidence_interval_95"] is None and score["bootstrap"]["samples"] == 0
     assert score["scoring"] == {"aggregation": "trial_median", "weighting": "uniform", "answer_policy": "choice"}
     assert score["semantic_review"] == {"expected": 100, "approved": 100, "rejected": 0}
     assert score["coverage"] == {"expected": 101, "completed": 101, "fraction": 1.0}
@@ -215,6 +216,8 @@ def _check_results(directory, events):
     return {"run_id": directory.name, "model": MODEL_ALIAS, "question_count": 1, "mu": LEVELS,
             "variants_per_question_per_mu": 10, "target_responses": len(completed), "usage": usage,
             "correct": sum(outcomes.values()), "median_accuracy_by_mu": medians, "recomputed_score": calculated,
+            "correct_by_mu": {m: sum(v for (level, _), v in outcomes.items() if level == m) for m in LEVELS},
+            "response_diagnostics": score["response_diagnostics"],
             "cli_exports": exports, "results_sha256": sha256(directory / "results.csv"),
             "authored_fixture_sha256": fixture_fingerprint(),
             "wording": "100 fixed authored rewrites. The assigned levels have no independent difficulty calibration."}

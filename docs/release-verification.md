@@ -6,6 +6,22 @@ real-model workflow downloads pinned public models, runs CPU inference
 and exercises the actual CLI and Chromium dashboard over HTTP. See the
 [support boundaries](general-availability.md) before interpreting the results.
 
+## Release decision
+
+For the [local text scope](general-availability.md), check **both workflows on the
+same revision**. The real model job builds a wheel and installs it outside the
+source checkout. It checks the imported package, version and installed archive
+digest, then runs the CLI, Chromium and disk recovery against that installation.
+The release artifact includes the wheel, its SHA-256 in `evidence/wheel.json`,
+the dependency inventory and separate browser and recovery JUnit results.
+The evidence must show all five named browser journeys and the 10,100-response
+recovery test passed. A skipped required case fails the job. A green optional
+provider job alone says nothing about a live account. Read its route matrix.
+
+Keep the tested artifact with the release. A changed commit, rebuilt package or
+different dependency set needs fresh verification. A release workflow run
+does not publish a package or create a release tag.
+
 ## Reproduce the real model journey
 
 The Linux x64 release runner uses Qwen's official
@@ -62,7 +78,11 @@ The same journey then runs three additional checks.
   wording with two different correct answers at three brightness levels.
   Three separate unscored requests compare a text-only prompt with two
   image-first controls. Inspect response excerpts, parsing and output counts
-  in the vision evidence. Use `python scripts/release_model.py journey --text-only`
+  in the vision evidence. Only invalid responses with a provider-confirmed
+  cutoff are replayed, once per affected image, with the same prompt and a
+  128-token server limit instead of 32. This adds at most six unscored local
+  requests. The evidence separates replies that stop naturally but still fail
+  parsing from usable answers and further cutoffs. Use `python scripts/release_model.py journey --text-only`
   to omit the vision model while retaining the CSV-as-text checks.
 
 The script independently recomputes each trial's accuracy, the median at each
@@ -125,7 +145,7 @@ the release gate; the linked CI outcome determines whether they passed.
 
 ## Rehearse a large recovery without credentials
 
-The opt-in disk test runs the kernel with a controlled Python answer function.
+CI requires this test on the installed wheel. Locally, the opt-in disk test runs the kernel with a controlled Python answer function.
 It builds 100 indexed copies of a known question, creates 10,100 response slots,
 interrupts after 2,500 durable completions, verifies the partial evidence and
 resumes through a new kernel. It checks each distinct prompt was submitted once,

@@ -16,6 +16,7 @@ import pandas as pd
 
 from chameleon.evaluation.direct import validate_benchmark_data
 from chameleon.models.answers import parse_answer, answer_is_correct, REFERENCE_MATCH_RULE
+from chameleon.models.usage import FINISH_REASONS, OUTPUT_LIMIT_REASONS
 from chameleon.wording import audit_note, wording_audit
 
 SCORE_VERSION = "chameleon-balanced-v1"
@@ -293,6 +294,30 @@ def _format_summary(data):
             "scored_correct_noncompliant": noncompliant_correct}
 
 
+def _response_diagnostics(data):
+    """Count paired observations, independently of the selected score reducer."""
+    baseline = data.loc[data.miu.eq(0)].set_index("question_id")["is_correct"]
+    pairs = []
+    for level, rows in data[data.miu.gt(0)].groupby("miu", sort=True):
+        before = rows.question_id.map(baseline).astype("boolean")
+        after = rows.is_correct
+        pairs.append({
+            "miu": float(level),
+            "retained": int((before & after).sum()),
+            "lost": int((before & ~after).sum()),
+            "recovered": int((~before & after).sum()),
+            "both_incorrect": int((~before & ~after).sum()),
+            "unpaired": int((before.isna() | after.isna()).sum()),
+        })
+    limited = data.finish_reason.isin(OUTPUT_LIMIT_REASONS)
+    return {
+        "finish_reason_reported": int(data.finish_reason.ne("").sum()),
+        "output_limited": int(limited.sum()),
+        "invalid_output_limited": int((limited & data.evaluation_status.eq("invalid_answer")).sum()),
+        "by_mu": pairs,
+    }
+
+
 def _correctness(value):
     if value is None or value is pd.NA:
         return None
@@ -335,6 +360,11 @@ def _results(df):
     scored = data["evaluation_status"].isin(["completed", "invalid_answer"])
     # Explicit error statuses override stale correctness columns from earlier runs.
     data.loc[~scored, "is_correct"] = pd.NA
+    if "finish_reason" not in data:
+        data["finish_reason"] = ""
+    else:
+        data["finish_reason"] = data.finish_reason.where(
+            data.is_correct.notna() & data.finish_reason.isin(FINISH_REASONS), "")
     if "answer_format_valid" in data and _scoring_settings(data)[0]["answer_policy"] == "strict":
         format_valid = data.answer_format_valid.map(_correctness)
         if (data.question_type.eq("multiple_choice") & data.evaluation_status.eq("completed") & format_valid.eq(False)).any():
@@ -382,6 +412,7 @@ def _failure_rows(data):
             "distortion_id": row["distortion_id"],
             "is_correct": row["is_correct"],
             "evaluation_status": row["evaluation_status"],
+            "finish_reason": row["finish_reason"],
             "failure_type": kind,
             "original_question": row["question_text"],
             "distorted_question": row["distorted_question"],
@@ -403,7 +434,7 @@ def _failure_rows(data):
     columns = [
         "question_id", "question_type", "subject", "miu", "mu", "distortion_id", "is_correct", "evaluation_status", "failure_type",
         "original_question", "distorted_question", "options_json", "correct_answer", "expected_answer",
-        "baseline_model_answer", "model_answer", "raw_model_answer", "evaluation_error",
+        "baseline_model_answer", "model_answer", "raw_model_answer", "evaluation_error", "finish_reason",
         "semantic_review", "modality", "axis", "question_mu", "media_mu",
     ]
     columns += [column for column in MEDIA_COLUMNS + ["trial_index", "answer_policy", "answer_format_valid", "answer_parse_status", "answer_parser_version"] if column in data]
@@ -503,7 +534,9 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
         ]
     if approved != len(variants):
         warnings.append("Some variants lack semantic review approval; treat the score as provisional.")
-    if len(question_ids) < 30:
+    if len(question_ids) == 1:
+        warnings.append("One original question cannot measure variation across questions. Use this run to check the workflow.")
+    elif len(question_ids) < 30:
         warnings.append("This is a small question sample; confidence intervals may be unstable or degenerate.")
     if completed != count:
         warnings.append("No headline score: failed or missing target requests leave incomplete coverage.")
@@ -551,6 +584,7 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
         "coverage": {"completed": completed, "expected": count, "fraction": completed / count},
         "semantic_review": {"approved": approved, "expected": len(variants), "rejected": rejected},
         "answer_format": _format_summary(data),
+        "response_diagnostics": _response_diagnostics(data),
         "question_types": {str(kind): int(rows.question_id.nunique()) for kind, rows in data.groupby("question_type")},
         "answer_rules": {"multiple_choice": scoring["answer_policy"], "reference_answer": REFERENCE_MATCH_RULE},
         "status": "incomplete" if completed != count else ("rejected_paraphrases" if rejected else "complete"),
@@ -576,6 +610,10 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
         raise ValueError("Every original question must have evaluated results at every level.")
     score = float(sum(item["weighted_contribution"] for item in level_details))
     rng = np.random.default_rng(seed)
+    if q == 1:
+        # Resampling one cluster always reproduces the point estimate.
+        bootstrap_samples = 0
+        summary["bootstrap"].update(samples=0, reason="Only one original question.")
     if scoring["aggregation"] == "trial_median":
         # Bound temporary storage: resample counts, not a bootstrap×Q×M×N tensor.
         bootstrap_scores = []
@@ -588,9 +626,10 @@ def summarize_results(df: pd.DataFrame, bootstrap_samples: int = 1000, seed: int
         balanced = values.groupby(["question_id", "miu"])["_correct"].agg(reducer).unstack().reindex(index=question_ids, columns=levels)
         question_scores = balanced.to_numpy(dtype=float).dot(weights) * 100
         bootstrap_scores = [rng.choice(question_scores, size=q, replace=True).mean() for _ in range(bootstrap_samples)]
-    interval = np.quantile(bootstrap_scores, [0.025, 0.975])
     summary["chameleon_score"] = _score_percent(score)
-    summary["confidence_interval_95"] = [_score_percent(interval[0]), _score_percent(interval[1])]
+    if bootstrap_scores:
+        interval = np.quantile(bootstrap_scores, [0.025, 0.975])
+        summary["confidence_interval_95"] = [_score_percent(interval[0]), _score_percent(interval[1])]
     correct_at_baseline = mean_matrix[0.0].eq(1)
     if correct_at_baseline.any():
         summary["answer_retention_on_baseline_correct"] = float(
@@ -658,9 +697,17 @@ def explain_responses(summary):
         return "No completed responses to score."
     parts = [f"Raw accuracy across completed responses is {correct}/{completed} ({correct / completed:.1%})."]
     invalid = sum(row.get("invalid_answers", 0) for row in levels)
+    diagnostics = summary.get("response_diagnostics") or {}
     if invalid:
         parts.append(f"{invalid} of {completed} responses could not be parsed and counted as incorrect. "
-                     "Check the raw answers and the model output limit.")
+                     f"Other incorrect answers: {completed - correct - invalid}.")
+    reported = diagnostics.get("finish_reason_reported", 0)
+    if diagnostics.get("output_limited"):
+        parts.append(f"The provider reported {diagnostics['output_limited']} output cutoffs "
+                     f"among {reported} replies with a finish reason. "
+                     f"Unparseable replies among those cutoffs: {diagnostics['invalid_output_limited']}.")
+    if invalid and reported < completed:
+        parts.append(f"Finish reasons are missing for {completed - reported} replies. Token counts alone cannot confirm truncation.")
     score = summary.get("chameleon_score")
     if score is not None and abs(score - 100 * correct / completed) > 0.005:
         method = summary.get("scoring", {}).get("aggregation")
@@ -671,7 +718,17 @@ def explain_responses(summary):
             reducer = {"trial_median": "trial medians", "question_median": "means of question medians",
                        "mean": "mean accuracies"}.get(method, "accuracies")
             parts.append(f"The Chameleon Score weights the per-μ {reducer}. Raw accuracy counts each response equally.")
+    if score is not None and summary.get("question_count") == 1:
+        parts.append("A 95% confidence interval is unavailable with one original question.")
     return " ".join(parts)
+
+
+PAIR_LABELS = {
+    "miu": "μ", "retained": "Stayed correct", "lost": "Correct to wrong",
+    "recovered": "Wrong to correct", "both_incorrect": "Both wrong", "unpaired": "Unpaired",
+}
+PAIR_NOTE = ("Each variant is paired with its original answer. Invalid replies count as wrong. "
+             "A missing response on either side leaves the pair unpaired. These counts do not change the score.")
 
 
 def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
@@ -793,6 +850,10 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         lines.append(f"| {item['miu']} | {item['trial_count'] if item['trial_count'] is not None else 'varies'} | "
                      f"{item['correct']} / {item['expected']} | {item['completed']} | {percentage(item['mean_accuracy'])} | "
                      f"{percentage(item['median_accuracy'])} | {percentage(item['accuracy'])} | {item['weight']:.8g} | {contribution} |")
+    lines += ["", "## Changes from baseline", "", PAIR_NOTE, "",
+              "| " + " | ".join(PAIR_LABELS.values()) + " |", "|---|---:|---:|---:|---:|---:|"]
+    for item in summary["response_diagnostics"]["by_mu"]:
+        lines.append("| " + " | ".join(str(item[key]) for key in PAIR_LABELS) + " |")
     if formats["fraction"] is not None:
         lines += ["", "## Answer format by distortion", "",
                   "| μ | Strict label-format compliant / measured | Compliance | Correct despite extra answer text |",
@@ -813,8 +874,9 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         lines.append(f"- μ={item['miu']}: " + "; ".join(parts))
     lines += [""]
     if score is not None:
-        low, high = summary["confidence_interval_95"]
-        lines += [f"95% question-bootstrap interval: **{low:.2f} to {high:.2f}**.", ""]
+        if summary["confidence_interval_95"]:
+            low, high = summary["confidence_interval_95"]
+            lines += [f"95% question-bootstrap interval: **{low:.2f} to {high:.2f}**.", ""]
         lines += [f"Baseline accuracy: {summary['baseline_accuracy']:.1%}."]
         retention = summary["answer_retention_on_baseline_correct"]
         lines += [
@@ -836,7 +898,7 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         "Every original question receives equal weight within a trial. Every configured μ, including the baseline, "
         "contributes its selected accuracy using the stated normalized weight. "
         "Each report covers one model, modality and perturbation axis; different experiments are not pooled.", "",
-        "The 95% interval uses 1,000 bootstrap samples of original questions (seed 42). "
+        "When available, the 95% interval uses 1,000 bootstrap samples of original questions (seed 42). "
         "All variants belonging to a question stay together, and the configured mean or median is recomputed in each resample. It measures question-sampling "
         "uncertainty for this fixed test set, not variability across repeated model or generator runs.", "",
         "## Failure evidence", "",
@@ -886,7 +948,7 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         "`expected_answer` is the fixed answer key; `model_answer` is the parsed response. "
         "`is_correct` is **1 for correct**, **0 for incorrect**, and **blank for unanswered or failed requests**. "
         "Always inspect `evaluation_status` and `evaluation_error` alongside correctness. "
-        "The full response is retained as `raw_model_answer`.", "",
+        "The full response is retained as `raw_model_answer`. A blank `finish_reason` means unavailable.", "",
     ]
     output_dir = Path(output_dir)
     from chameleon.runs import _safe_report_paths

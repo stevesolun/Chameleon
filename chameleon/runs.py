@@ -14,6 +14,8 @@ from uuid import uuid4
 
 import pandas as pd
 
+from chameleon.models.usage import call_telemetry, finish_reason
+
 
 SUCCESS_STATUSES = {"completed", "invalid_answer"}
 
@@ -275,6 +277,7 @@ class RunJournal:
         self.resume, self.kind, self.callback = resume, kind, event_callback
         self.estimate = _public(cost_estimate) if cost_estimate is not None else None
         self.records, self.active = {}, set()
+        self.finish_reasons = {}
         self.committed = set()
         self._event_digest = hashlib.sha256()
         self._event_count = 0
@@ -484,6 +487,8 @@ class RunJournal:
                     if not isinstance(event.get("result"), dict):
                         raise ValueError("Missing response in the run journal; refusing unsafe resume.")
                     self.records[row_id] = event["result"]
+                    if event["event"] == "row_completed":
+                        self.finish_reasons[row_id] = finish_reason(event.get("telemetry"))
                     self.committed.add(row_id)
                     self.metrics.complete(row_id, event["result"], event.get("telemetry"))
                     self.active.discard(row_id)
@@ -591,6 +596,8 @@ class RunJournal:
     def _commit_row(self, row_id, result, telemetry, event):
         result, telemetry = _public(result), _public(telemetry)
         self.records[row_id] = result
+        if event == "row_completed":
+            self.finish_reasons[row_id] = finish_reason(telemetry)
         self.active.discard(row_id)
         self.metrics.complete(row_id, result, telemetry)
         self.event(event, row_id=row_id, result=result, telemetry=telemetry)
@@ -691,6 +698,9 @@ def evaluate_rows(data, adapter, model, answer_policy, invoke, *, journal=None, 
     from chameleon.models.providers import PROMPT_VERSION
     result = data.copy()
     records, current, interrupted, paused, pause_reason = {}, None, False, False, None
+    # Track only the final, completed attempt. Keep the journal result schema
+    # stable so older checkpoints can be resumed without rewriting their hashes.
+    reasons = dict(journal.finish_reasons) if journal is not None else {}
     if journal is not None:
         records.update(journal.records)
     try:
@@ -717,8 +727,9 @@ def evaluate_rows(data, adapter, model, answer_policy, invoke, *, journal=None, 
                                   answer_format_valid=parsed.format_compliant, answer_parse_status=parsed.status)
                 except Exception as error:
                     record["evaluation_error"] = type(error).__name__
-                from chameleon.models.usage import call_telemetry
                 telemetry = call_telemetry(adapter)
+                if record["evaluation_status"] in SUCCESS_STATUSES:
+                    reasons[row_id] = finish_reason(telemetry)
                 telemetry.setdefault("latency_seconds", time.monotonic() - started)
                 if journal is not None and journal.estimate is not None:
                     from chameleon.models.pricing import estimate_measured_usage
@@ -760,15 +771,17 @@ def evaluate_rows(data, adapter, model, answer_policy, invoke, *, journal=None, 
         elif current is not None:
             current = None
         interrupted = True
-    complete = []
+    complete, saved_reasons = [], []
     for _, row in result.iterrows():
         key = row_identity(row)
+        saved_reasons.append(reasons.get(key, "") if key in records else "")
         complete.append(records.get(key, {"target_model_name": model, "target_model_answer": "", "raw_model_answer": "",
                                          "is_correct": None, "evaluation_status": "indeterminate" if key == current else "not_started",
                                          "evaluation_error": "InterruptedBeforeCommit" if key == current else "",
                                          "answer_format_valid": None, "answer_parse_status": "not_evaluated"}))
     for field in complete[0]:
         result[field] = [record.get(field) for record in complete]
+    result["finish_reason"] = saved_reasons
     result["is_correct"] = pd.array(result.is_correct, dtype="boolean")
     result["answer_format_valid"] = pd.array(result.answer_format_valid, dtype="boolean")
     metadata = dict(adapter.metadata)

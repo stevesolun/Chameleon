@@ -80,6 +80,11 @@ def verify_report_exports(markdown, pdf, summary):
     pdf_text = " ".join(" ".join(pages).split())
     expected_score = f"{summary['chameleon_score']:.2f} / 100"
     for label, content in (("Markdown", document), ("PDF", pdf_text)):
+        if "response_diagnostics" in summary:
+            assert "Changes from baseline" in content and "Raw accuracy" in content, label
+            if summary["question_count"] == 1:
+                assert summary["confidence_interval_95"] is None
+                assert "unavailable with one original question" in content, label
         for section in ("Chameleon Score", "How the score works", "Accuracy by distortion",
                         "Failure evidence", summary["model"], expected_score):
             assert section.casefold() in content.casefold(), f"Missing {section!r} in {label}"

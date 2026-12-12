@@ -54,6 +54,7 @@ class VerificationTests(unittest.TestCase):
     def invalid(self, folder):
         result = verify_run(folder)
         self.assertFalse(result["ok"], result)
+        self.assertIsNone(result["score"])
         self.assertTrue(result["errors"])
         self.assertNotIn("DO_NOT_LEAK", json.dumps(result, allow_nan=False))
 
@@ -127,6 +128,11 @@ class VerificationTests(unittest.TestCase):
             ("results.csv", {"experiment_settings_json": "{}"}),
             ("failures.csv", {"raw_model_answer": "DO_NOT_LEAK"}),
             ("failures.csv", {"correct_answer": "A"}),
+            ("failures.csv", {"baseline_model_answer": "B"}),
+            ("failures.csv", {"answer_parse_status": "DO_NOT_LEAK"}),
+            ("failures.csv", {"evaluation_error": "DO_NOT_LEAK"}),
+            ("failures.csv", {"finish_reason": "length"}),
+            ("failures.csv", {"subject": "DO_NOT_LEAK"}),
         ):
             path = folder / source
             saved = path.read_bytes()
@@ -179,6 +185,16 @@ class VerificationTests(unittest.TestCase):
             lambda score: score["accuracy_by_miu"][1].update(accuracy=.5),
             lambda score: score["accuracy_by_miu"][1]["trials"][0].update(correct=0),
             lambda score: score["scoring"].update(aggregation="mean"),
+            lambda score: score.update(score_version="unsupported"),
+            lambda score: score["sample_plan"].update(total_requests=0),
+            lambda score: score["answer_format"].update(compliant=99999),
+            lambda score: score["accuracy_by_miu"][0].update(format_fraction=0.0),
+            lambda score: score["accuracy_by_condition"][0].update(accuracy=0.0),
+            lambda score: score.update(answer_agreement_with_baseline=0.5),
+            lambda score: score.update(answer_retention_on_baseline_correct=0.5),
+            lambda score: score.update(confidence_interval_95=[50.0, 60.0]),
+            lambda score: score["bootstrap"].update(samples=9999999999),
+            lambda score: score["score_by_subject"][0].update(chameleon_score=0.0),
         ):
             saved = (folder / "score.json").read_bytes()
             for path in (folder / "score.json", folder / "final_report" / "score.json"):
@@ -187,6 +203,67 @@ class VerificationTests(unittest.TestCase):
             for path in (folder / "score.json", folder / "final_report" / "score.json"):
                 path.write_bytes(saved)
         (folder / "final_report" / "score.json").write_text("{}")
+        self.invalid(folder)
+
+    def test_failure_categories_cannot_be_swapped_while_preserving_counts(self):
+        folder = self.run_folder("A")
+
+        def swap_categories(rows):
+            rows[0]["failure_type"], rows[1]["failure_type"] = rows[1]["failure_type"], rows[0]["failure_type"]
+
+        change_csv(folder / "failures.csv", swap_categories)
+        self.invalid(folder)
+
+    def test_legacy_single_question_interval_and_missing_finish_telemetry(self):
+        from chameleon.models.providers import TargetAdapter
+        adapter = TargetAdapter({"provider": "python"}, answer_fn=lambda *args: "B",
+                                telemetry_fn=lambda: {"finish_reason": "stop"})
+        with patch("chameleon.evaluation.direct.create_target_adapter", return_value=adapter):
+            folder = self.run_folder()
+        # Older direct reports contain a degenerate interval and no provider finish column.
+        def strip_reasons(rows):
+            for row in rows:
+                row.pop("finish_reason", None)
+
+        change_csv(folder / "results.csv", strip_reasons)
+        for path in (folder / "score.json", folder / "final_report" / "score.json"):
+            score = read(path)
+            score.pop("response_diagnostics", None)
+            score["bootstrap"]["samples"] = 1000
+            score["confidence_interval_95"] = [100.0, 100.0]
+            path.write_text(json.dumps(score), encoding="utf-8")
+        self.verified(folder)
+        for path in (folder / "score.json", folder / "final_report" / "score.json"):
+            change_json(path, lambda score: score.update(confidence_interval_95=[99.0, 100.0]))
+        self.invalid(folder)
+
+    def test_provider_finish_reasons_and_paired_diagnostics_must_match_journal(self):
+        from chameleon.models.providers import TargetAdapter
+        replies = iter(["B: 4", "unparsed"])
+        reasons = iter(["stop", "length"])
+        adapter = TargetAdapter({"provider": "python"}, answer_fn=lambda *args: next(replies),
+                                telemetry_fn=lambda: {"finish_reason": next(reasons)})
+        with patch("chameleon.evaluation.direct.create_target_adapter", return_value=adapter):
+            folder = self.run_folder()
+        self.assertEqual(self.verified(folder)["score"], 50.0)
+        paths = [folder / "score.json", folder / "final_report" / "score.json"]
+        original = paths[0].read_bytes()
+        info = read(paths[0])["response_diagnostics"]
+        self.assertEqual((info["finish_reason_reported"], info["output_limited"],
+                          info["invalid_output_limited"], info["by_mu"][0]["lost"]), (2, 1, 1, 1))
+        for edit in (lambda s: s["response_diagnostics"].update(output_limited=0),
+                     lambda s: s["response_diagnostics"]["by_mu"][0].update(lost=0, retained=1),
+                     lambda s: s.pop("response_diagnostics")):
+            for path in paths:
+                change_json(path, edit)
+            self.invalid(folder)
+            for path in paths:
+                path.write_bytes(original)
+        # Preserve total cutoffs while swapping their origin.
+        def swap_reasons(rows):
+            rows[0]["finish_reason"], rows[1]["finish_reason"] = "length", "stop"
+
+        change_csv(folder / "results.csv", swap_reasons)
         self.invalid(folder)
 
     def test_missing_or_changed_markdown_score_and_estimate(self):
@@ -234,7 +311,8 @@ class VerificationTests(unittest.TestCase):
     def test_all_aggregations_and_weighting_methods(self):
         # The three trial accuracies are 1, 1/3 and 1/3. Only two questions
         # pass a majority of trials. All baselines are correct.
-        q = pd.concat([questions().assign(question_id=str(i)) for i in range(3)])
+        q = pd.concat([questions().assign(question_id=str(i), subject="Math" if i else "Logic")
+                       for i in range(3)])
         data = []
         for index in range(3):
             first, second = variants().to_dict("records")
@@ -255,6 +333,10 @@ class VerificationTests(unittest.TestCase):
                 level = {"trial_median": 1/3, "question_median": 2/3, "mean": 5/9}[method]
                 multiplier = math.exp(2) if weight == "severity" else 1
                 self.assertAlmostEqual(result["score"], (1 + multiplier * level) / (1 + multiplier) * 100)
+                directory = output["score"].parent
+                for path in (output["score"], directory / "final_report" / "score.json"):
+                    change_json(path, lambda s: s.update(confidence_interval_95=[55.0, 99.0]))
+                self.invalid(directory)
 
     def test_reference_answers_remain_literal(self):
         q = pd.DataFrame([{"question_id": "001", "question_type": "reference_answer", "question": "Code?",

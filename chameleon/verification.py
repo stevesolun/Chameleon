@@ -13,10 +13,12 @@ from pathlib import Path
 import re
 from statistics import mean, median
 
+import numpy as np
 import pandas as pd
 
 from chameleon.core.experiment import INPUT_FIELDS, REVIEW_FIELDS, variant_fingerprint
 from chameleon.models.answers import ANSWER_PARSER_VERSION, answer_is_correct, parse_answer
+from chameleon.models.usage import OUTPUT_LIMIT_REASONS, finish_reason
 from chameleon.runs import SUCCESS_STATUSES, _dump, _input_records, _safe_artifacts, row_identity
 
 
@@ -118,7 +120,8 @@ def _events(directory, manifest, inputs):
                 _require((kind == "row_completed" and status in SUCCESS_STATUSES)
                          or (kind == "row_failed" and status == "api_error"),
                          "Journal status conflicts with its response.")
-                state[key], committed[key] = status, _digest(result)
+                reason = finish_reason(event.get("telemetry")) if status in SUCCESS_STATUSES else ""
+                state[key], committed[key] = status, (_digest(result), reason)
                 attempts += 1
             elif kind == "row_deferred":
                 state.pop(key)
@@ -211,6 +214,73 @@ def _check_provenance(manifest, summary):
         _matches(metadata, recorded, "Recorded adapter")
 
 
+class _Diagnostics:
+    """Accumulate diagnostics independently of row order, keeping only answer hashes."""
+
+    def __init__(self):
+        self.baselines = {}
+        self.replies = Counter()
+        self.formats = defaultdict(Counter)
+        self.subjects = defaultdict(list)
+        self.types = Counter()
+        self.failures = {}
+        self.finish = Counter(finish_reason_reported=0, output_limited=0, invalid_output_limited=0)
+
+    def add(self, row, identity, level, result):
+        key = row["question_id"]
+        answer = _digest(result["target_model_answer"])
+        if not level:
+            self.baselines[key] = answer, result["is_correct"]
+            self.subjects[row["subject"]].append(key)
+            self.types[row["question_type"]] += 1
+        elif result["evaluation_status"] == "completed":
+            self.replies[key, answer] += 1
+        compliant = result["answer_format_valid"]
+        if compliant is not None:
+            counts = self.formats[level]
+            counts["completed"] += 1
+            counts["compliant"] += int(compliant)
+            counts["scored_correct_noncompliant"] += int(not compliant and result["is_correct"])
+        if row.get("finish_reason"):
+            self.finish["finish_reason_reported"] += 1
+            if row["finish_reason"] in OUTPUT_LIMIT_REASONS:
+                self.finish["output_limited"] += 1
+                self.finish["invalid_output_limited"] += int(result["evaluation_status"] == "invalid_answer")
+        if not result["is_correct"]:
+            self.failures[identity] = _failure_digest(row)
+
+    def check_answers(self, summary, levels, scored):
+        if "response_diagnostics" in summary:
+            labels = {(True, True): "retained", (True, False): "lost",
+                      (False, True): "recovered", (False, False): "both_incorrect"}
+            pairs = []
+            for mu in sorted(levels)[1:]:
+                counts = Counter(labels.get((self.baselines[key][1], correct), "unpaired")
+                                 for key, rows in levels[mu].items() for correct in rows.values())
+                pairs.append({"miu": mu, **{k: counts[k] for k in (*labels.values(), "unpaired")}})
+            _require(_digest(summary["response_diagnostics"]) == _digest({**self.finish, "by_mu": pairs}),
+                     "Response diagnostics disagree with saved completions or baseline pairs.")
+        _require(summary["question_types"] == dict(self.types), "Question type counts changed.")
+        totals = sum(self.formats.values(), Counter())
+        completed = totals["completed"]
+        _matches(summary["answer_format"], {
+            "completed": completed, "compliant": totals["compliant"],
+            "fraction": totals["compliant"] / completed if completed else None,
+            "scored_correct_noncompliant": totals["scored_correct_noncompliant"],
+        }, "Answer format")
+        agreement = retention = None
+        if scored:
+            # The rectangular Q × M × N plan has already been checked.
+            variants = summary["row_count"] - len(self.baselines)
+            agreement = sum(self.replies[k, value] for k, (value, _) in self.baselines.items()) / variants
+            correct = [k for k, (_, right) in self.baselines.items() if right]
+            if correct:
+                retention = float(mean(value for mu, rows in levels.items() if mu
+                                       for key in correct for value in rows[key].values()))
+        _matches(summary, {"answer_retention_on_baseline_correct": retention,
+                           "answer_agreement_with_baseline": agreement}, "Baseline diagnostics")
+
+
 def _results(directory, manifest, inputs, fields, states, committed, summary):
     config = manifest["configuration"]
     design, metadata = summary["experimental_design"], summary["run_metadata"]
@@ -220,8 +290,10 @@ def _results(directory, manifest, inputs, fields, states, committed, summary):
     provenance.update(target_provider=metadata["provider"], modality=design["modality"])
     data = []
     levels = defaultdict(lambda: defaultdict(dict))
-    statuses, reviews, failures = Counter(), Counter(), {}
+    statuses, reviews, diagnostics = Counter(), Counter(), _Diagnostics()
     for chunk in _chunks(directory / "results.csv"):
+        _require(("finish_reason" in chunk) == ("response_diagnostics" in summary),
+                 "Response diagnostics and finish reasons must be saved together.")
         for row in chunk.to_dict("records"):
             identity = row_identity(row)
             _require(inputs.pop(identity, None) == _digest([row[key] for key in fields]),
@@ -238,8 +310,12 @@ def _results(directory, manifest, inputs, fields, states, committed, summary):
             data.append(_dataset_record(row, design["modality"] != "text"))
             status = states.get(identity, "not_started")
             result = _response(row, config, status)
-            if identity in committed:
-                _require(_digest(result) == committed[identity], "A results.csv answer differs from its journal.")
+            saved, reason = committed.get(identity, (None, ""))
+            if saved is not None:
+                _require(_digest(result) == saved, "A results.csv answer differs from its journal.")
+            # Some older journals recorded finish reasons before the CSV and summary exposed them.
+            if "finish_reason" in row:
+                _require(row["finish_reason"] == reason, "A finish reason differs from its journal.")
             question = levels[level][row["question_id"]]
             trial = int(row.get("trial_index", len(question) + 1 if level else 0))
             _require(trial not in question, "Duplicate question, μ and trial in results.csv.")
@@ -251,8 +327,7 @@ def _results(directory, manifest, inputs, fields, states, committed, summary):
                 reviews[row["semantic_review"]] += 1
                 if row["semantic_review"] == "rejected":
                     reviews["rejected", level] += 1
-            if not result["is_correct"]:
-                failures[identity] = _failure_digest(row)
+            diagnostics.add(row, identity, level, result)
     _require(not inputs, "Missing request rows in results.csv.")
     data.sort()
     dataset = _array_digest(record[-1] for record in data)
@@ -261,27 +336,103 @@ def _results(directory, manifest, inputs, fields, states, committed, summary):
                             ensure_ascii=False, allow_nan=False)
     _require(hashlib.sha256(experiment.encode()).hexdigest() == summary["experiment_sha256"],
              "Experiment fingerprint does not match the saved design.")
-    return levels, statuses, reviews, failures
+    return levels, statuses, reviews, diagnostics
 
 
 def _failure_digest(row):
-    fields = ("question_type", "miu", "mu", "distorted_question", "options_json", "expected_answer",
-              "model_answer", "raw_model_answer", "evaluation_status", "is_correct", "semantic_review")
-    return _digest([row[key] for key in fields] + [row.get("original_question", row.get("question_text")),
-                                                   row.get("correct_answer", row.get("answer"))])
+    fields = ("question_type", "subject", "miu", "mu", "distorted_question", "options_json",
+              "expected_answer", "model_answer", "raw_model_answer", "evaluation_status", "evaluation_error",
+              "is_correct", "semantic_review", "modality", "axis", "question_mu", "media_mu", "answer_policy",
+              "answer_format_valid", "answer_parse_status", "answer_parser_version", "finish_reason", "asset_path",
+              "asset_sha256", "original_asset_path", "original_asset_sha256", "invariants", "transform",
+              "provenance_json", "generator_provider", "generator_model", "question_origin")
+    return _digest([row.get(key) for key in fields] + [row.get("original_question", row.get("question_text")),
+                                                      row.get("correct_answer", row.get("answer"))])
 
 
-def _failures(directory, failures, summary):
+def _failure_type(row, baseline_correct):
+    if not row["is_correct"]:
+        return "request_failed_or_missing"
+    if row["evaluation_status"] == "invalid_answer":
+        return "invalid_answer_format" if row["question_type"] == "multiple_choice" else "empty_reference_response"
+    if not float(row["miu"]):
+        return "baseline_wrong"
+    change = "rewrite" if row["modality"] == "text" else "perturbation"
+    if baseline_correct is None:
+        return f"{change}_wrong_baseline_unavailable"
+    if baseline_correct:
+        return f"correct_at_baseline_wrong_after_{change}"
+    return f"wrong_at_baseline_and_{change}"
+
+
+def _failures(directory, diagnostics, summary):
     counts = Counter()
     for chunk in _chunks(directory / "failures.csv"):
         for row in chunk.to_dict("records"):
-            _require(failures.pop(row_identity(row), None) == _failure_digest(row),
+            _require(diagnostics.failures.pop(row_identity(row), None) == _failure_digest(row),
                      "A failures.csv row disagrees with results.csv.")
+            answer, correct = diagnostics.baselines[row["question_id"]]
+            _require(_digest(row["baseline_model_answer"]) == answer
+                     and row["failure_type"] == _failure_type(row, correct),
+                     "A failure classification or baseline answer disagrees with results.csv.")
             counts[row["failure_type"]] += 1
-    _require(not failures and dict(counts) == summary["failure_counts"], "Failure counts do not match.")
+    _require(not diagnostics.failures and dict(counts) == summary["failure_counts"], "Failure counts do not match.")
 
 
-def _score(summary, config, levels, statuses, reviews, output, has_trials):
+def _check_distributions(summary, levels, subjects, aggregate, scored):
+    """Reproduce direct reports' fixed question bootstrap without the production reducer."""
+    # Prior releases emitted a degenerate [score, score] interval for Q=1.
+    single = len(levels[0]) == 1
+    samples = 0 if single and scored and summary["bootstrap"]["samples"] == 0 else 1000
+    seed = 42
+    _matches(summary["bootstrap"], {"samples": samples, "seed": seed}, "Bootstrap")
+    if not scored:
+        _matches(summary, {"confidence_interval_95": None, "score_by_subject": []}, "Withheld score")
+        return
+
+    def reduce_rows(rows):
+        # Last two axes are original questions and trials, respectively.
+        if aggregate == "trial_median":
+            return np.median(rows.mean(axis=-2), axis=-1)
+        if aggregate == "question_median":
+            return np.median(rows, axis=-1).mean(axis=-1)
+        return rows.mean(axis=(-2, -1))
+
+    indices = {key: i for i, key in enumerate(sorted(levels[0]))}
+    groups = {name: [indices[key] for key in keys] for name, keys in subjects.items()}
+    totals, draws = Counter(), np.zeros(samples)
+    for item in summary["weights"]:
+        cells = levels[item["miu"]]
+        matrix = np.array([[cells[k][i] for i in sorted(cells[k])] for k in indices], dtype=np.uint8)
+        weight = 100 * item["weight"]
+        for name, rows in groups.items():
+            totals[name] += weight * float(reduce_rows(matrix[rows]))
+        if single:
+            draws += weight * reduce_rows(matrix)
+            continue
+        # Replay identical draws at every μ. Limit the temporary selection
+        # to roughly a million cells (or one resample for a larger matrix).
+        rng = np.random.default_rng(seed)
+        batch = max(1, 1_000_000 // matrix.size)
+        for start in range(0, samples, batch):
+            part = draws[start:start + batch]
+            sampled = rng.integers(len(matrix), size=(len(part), len(matrix)))
+            part += weight * reduce_rows(matrix[sampled])
+    interval = summary["confidence_interval_95"]
+    if not samples:
+        _require(interval is None, "An unsampled run cannot have a question-bootstrap interval.")
+    else:
+        _require(isinstance(interval, list) and len(interval) == 2, "Missing question-bootstrap interval.")
+        for bound, expected in zip(interval, np.quantile(draws, [0.025, 0.975])):
+            _require(type(bound) in (int, float) and math.isclose(bound, expected, rel_tol=1e-12, abs_tol=1e-12),
+                     "The question-bootstrap interval disagrees with the saved responses.")
+    _require(len(summary["score_by_subject"]) == len(groups), "Subject counts do not match.")
+    for name, item in zip(sorted(groups), summary["score_by_subject"]):
+        _matches(item, {"subject": name, "question_count": len(groups[name]),
+                        "chameleon_score": totals[name]}, "Subject score")
+
+
+def _score(summary, config, levels, statuses, reviews, diagnostics, output, has_trials):
     """Recompute on fixed trial slots without the kernel's matrix reducers."""
     aggregate, weighting = config["scoring"]["aggregation"], config["scoring"]["weighting"]
     _require(aggregate in ("mean", "trial_median", "question_median") and weighting in ("uniform", "severity"),
@@ -289,20 +440,28 @@ def _score(summary, config, levels, statuses, reviews, output, has_trials):
     ordered = sorted(levels)
     _require(ordered == config["experiment"]["levels"] == summary["miu_levels"] and ordered[0] == 0,
              "The μ grid differs from the saved plan.")
-    _require(len(summary["accuracy_by_miu"]) == len(summary["weights"]) == len(ordered),
+    _require(len(summary["accuracy_by_miu"]) == len(summary["accuracy_by_condition"])
+             == len(summary["weights"]) == len(ordered),
              "Wrong number of μ calculations.")
     q = len(levels[0.0])
     n = config["experiment"]["variants"]
     total = sum(count for key, count in statuses.items() if isinstance(key, str))
     completed = sum(statuses[s] for s in SUCCESS_STATUSES)
     output.update(rows=total, completed=completed)
+    legacy = (aggregate, weighting, config["answer_policy"]) == ("mean", "severity", "strict")
+    _matches(summary, {"score_version": "chameleon-balanced-v1" if legacy else "chameleon-repeated-v2"},
+             "Scoring version")
+    _matches(summary["sample_plan"], {"questions": q, "nonzero_mu_count": len(ordered) - 1,
+                                      "variants_per_nonzero_mu": n, "baseline_requests": q,
+                                      "distorted_requests": total - q, "total_requests": total}, "Sample plan")
     _matches(summary["coverage"], {"expected": total, "completed": completed, "fraction": completed / total}, "Coverage")
     _matches(summary["semantic_review"], {"expected": total - q, "approved": reviews["approved"],
                                           "rejected": reviews["rejected"]}, "Review counts")
     raw = [math.exp(2 * level) if weighting == "severity" else 1.0 for level in ordered]
     denominator = math.fsum(raw)
     score, correct = 0.0, 0
-    for mu, weight, item, saved_weight in zip(ordered, raw, summary["accuracy_by_miu"], summary["weights"]):
+    for mu, weight, item, saved_weight, condition in zip(
+            ordered, raw, summary["accuracy_by_miu"], summary["weights"], summary["accuracy_by_condition"]):
         weight /= denominator
         cells = levels[mu]
         slots = range(1, n + 1) if mu else range(1)
@@ -336,10 +495,20 @@ def _score(summary, config, levels, statuses, reviews, output, has_trials):
             accuracy = {"mean": average, "trial_median": trial_median, "question_median": question_median}[aggregate]
             points = 100 * weight * accuracy
             score += points
+        formatting = diagnostics.formats[mu]
+        available = formatting["completed"]
+        axis = config["experiment"]["axis"] if mu else "baseline"
+        _matches(condition, {"miu": mu, "axis": axis, "question_mu": mu if axis in ("question", "joint") else 0.0,
+                            "media_mu": mu if axis in ("media", "joint") else 0.0, "accuracy": accuracy,
+                            "question_count": q, "completed": done, "expected": size,
+                            "mean_accuracy": average, "median_accuracy": trial_median}, "Condition " + context)
         _matches(item, {"miu": mu, "weight": weight, "accuracy": accuracy, "weighted_contribution": points,
                         "question_count": q, "trial_count": len(slots), "expected": size, "completed": done,
                         "variants_per_question": len(slots), "invalid_answers": statuses["invalid_answer", mu],
                         "correct": hits, "incorrect": done - hits, "request_errors": size - done,
+                        "format_completed": available, "format_compliant": formatting["compliant"],
+                        "format_fraction": formatting["compliant"] / available if available else None,
+                        "correct_noncompliant": formatting["scored_correct_noncompliant"],
                         "mean_accuracy": average, "median_accuracy": trial_median,
                         "question_median_accuracy": question_median}, context)
         if not mu:
@@ -357,6 +526,9 @@ def _score(summary, config, levels, statuses, reviews, output, has_trials):
                                     "incorrect": completed - correct, "failed": statuses["api_error"],
                                     "invalid": statuses["invalid_answer"], "pending": statuses["not_started"],
                                     "indeterminate": statuses["indeterminate"]}, "Execution totals")
+    scored = output["score"] is not None
+    diagnostics.check_answers(summary, levels, scored)
+    _check_distributions(summary, levels, diagnostics.subjects, aggregate, scored)
 
 
 def verify_run(directory):
@@ -407,14 +579,15 @@ def verify_run(directory):
         checks.append("Request journal and checksum" if "journal_sha256" in manifest
                       else "Request journal replay (legacy journal without a checksum)")
         stage = "results.csv"
-        levels, statuses, reviews, failures = _results(root, manifest, inputs, fields, states, commits, summary)
+        levels, statuses, reviews, diagnostics = _results(root, manifest, inputs, fields, states, commits, summary)
         checks.append("Answers and binary results")
         stage = "score calculations"
-        _score(summary, config, levels, statuses, reviews, result, "trial_index" in fields)
+        _score(summary, config, levels, statuses, reviews, diagnostics, result, "trial_index" in fields)
         checks.append("Coverage, trial accuracies, μ weights and score")
+        checks.append("Answer format, baseline diagnostics, subject scores and question-bootstrap interval")
         stage = "failures.csv"
-        _failures(root, failures, summary)
-        checks.append("Failure rows")
+        _failures(root, diagnostics, summary)
+        checks.append("Failure rows, categories and baseline pairs")
         stage = "final_report/score.json"
         _require((root / stage).read_bytes() == (root / "score.json").read_bytes(),
                  "The final report score differs from score.json.")
@@ -429,4 +602,6 @@ def verify_run(directory):
         result["errors"].append(str(exc))
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, ArithmeticError, RecursionError):
         result["errors"].append(f"Cannot verify {stage}. Check for missing, unsafe or malformed evidence.")
+    if not result["ok"]:
+        result["score"] = None
     return result

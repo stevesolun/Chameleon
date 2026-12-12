@@ -1,4 +1,4 @@
-"""Run a six-request CPU vision check after release_model.py download.
+"""Run six scored CPU vision requests and separate diagnostic controls.
 
 The same words and choices have opposite answers on two images. Brightness
 changes, but each answer is checked directly against all decoded pixels before
@@ -39,6 +39,8 @@ OPTIONS = {"A": "Red", "B": "Blue"}
 KEYS = {"tile1": "A", "tile2": "B"}
 LEVELS = (0.0, 0.5, 1.0)
 OUTPUT_LIMIT = 32
+CONTROL_LIMIT = 128
+LIMIT_REASONS = {"length", "max_output_tokens", "max_tokens"}
 
 
 def download(root):
@@ -53,7 +55,7 @@ def download(root):
 
 
 @contextmanager
-def serve(root, log):
+def serve(root, log, *, output_limit=OUTPUT_LIMIT):
     # Reuse the CPU runtime verified and extracted by the text release check.
     runtime = root / "llama"
     executable = next((p for name in ("llama-server", "llama-app", "llama")
@@ -69,7 +71,7 @@ def serve(root, log):
         "--model", str(root / "models" / WEIGHTS), "--mmproj", str(root / "models" / PROJECTOR),
         "--alias", MODEL, "--host", "127.0.0.1", "--port", str(port), "--n-gpu-layers", "0",
         "--ctx-size", "4096", "--threads", "2", "--parallel", "1", "--seed", "42",
-        "--temp", "0", "--n-predict", str(OUTPUT_LIMIT),
+        "--temp", "0", "--n-predict", str(output_limit),
     ]
     libraries = {str(path.parent) for path in runtime.rglob("libllama.so*")}
     env = dict(os.environ, LD_LIBRARY_PATH=":".join(sorted(libraries)))
@@ -166,16 +168,60 @@ def response_audit(rows, completed):
             raise ValueError("Only the public release swatches may be logged.")
         metadata = completed[row_identity(row)]
         tokens = metadata["usage"]["output_tokens"]
+        reason = metadata.get("finish_reason")
+        # A provider may stop exactly at the cap or apply a lower internal limit.
+        # Keep missing finish reasons unknown even when the counters look obvious.
+        limited = reason in LIMIT_REASONS if reason else None
+        mentions = sorted(set(re.findall(r"\b(?:red|blue)\b", row["raw_model_answer"].casefold())))
         outcome = ("invalid_answer" if row["evaluation_status"] == "invalid_answer" else
                    "correct" if row["is_correct"] == "1" else "wrong_choice")
         counts[outcome] += 1
         details.append({"id": qid, "mu": float(row["mu"]), "outcome": outcome,
                         "parse_status": row["answer_parse_status"], "output_tokens": tokens,
-                        "at_cap": tokens >= OUTPUT_LIMIT, "finish_reason": metadata.get("finish_reason"),
+                        "at_cap": tokens >= OUTPUT_LIMIT, "finish_reason": reason,
+                        "output_limited": limited, "color_mentions": mentions,
                         "excerpt": row["raw_model_answer"][:120]})
     return {"outcomes": counts, "parse_counts": dict(Counter(r["parse_status"] for r in details)),
             "output_limit": OUTPUT_LIMIT, "at_cap": sum(r["at_cap"] for r in details), "responses": details,
-            "note": "A cap hit alone does not confirm truncation. Check each recorded finish reason."}
+            "finish_counts": dict(Counter(r["finish_reason"] or "unknown" for r in details)),
+            "invalid_at_output_limit": sum(r["outcome"] == "invalid_answer" and r["output_limited"] is True
+                                           for r in details),
+            "note": "Only a reported limit finish reason confirms a cutoff. Color mentions never affect the score."}
+
+
+def longer_control(root, directory, project, rows, audit):
+    """Replay cut-off, invalid replies with just the server's token budget changed."""
+    from chameleon.models.answers import parse_choice
+    from chameleon.models.multimodal import create_multimodal_adapter
+    from chameleon.media.assets import project_asset
+
+    selected = {(r["id"], r["mu"]) for r in audit["responses"]
+                if r["outcome"] == "invalid_answer" and r["output_limited"] is True}
+    pending = [r for r in rows if (r["question_id"], float(r["mu"])) in selected]
+    assert len(pending) == len(selected)
+    observations = []
+    if pending:
+        # The pinned server caps client overrides. Use a separate server and leave
+        # the six scored responses, their journal and the score completely intact.
+        with serve(root, directory / "longer-control.log", output_limit=CONTROL_LIMIT) as endpoint, \
+                create_multimodal_adapter(MODEL, provider="openai-compatible", modality="image",
+                                          base_url=endpoint, max_output_tokens=CONTROL_LIMIT) as adapter:
+            for row in pending:
+                path = project_asset(project, row["asset_path"], row["asset_sha256"])
+                text = adapter(QUESTION, OPTIONS, [{"path": str(path), "sha256": row["asset_sha256"]}])
+                parsed = parse_choice(text, OPTIONS, policy=row["answer_policy"])
+                reason = adapter.last_call["finish_reason"]
+                tokens = adapter.last_call["usage"]["output_tokens"]
+                assert 0 < tokens <= CONTROL_LIMIT and reason in LIMIT_REASONS | {"stop"}
+                observations.append({
+                    "id": row["question_id"], "mu": float(row["mu"]), "output_tokens": tokens,
+                    "finish_reason": reason, "parse_status": parsed.status, "valid": bool(parsed.label),
+                    "prefix_preserved": text.startswith(row["raw_model_answer"]), "end_excerpt": text[-120:],
+                })
+    return {"scored": False, "requests": len(observations), "output_limit": CONTROL_LIMIT,
+            "valid_replies": sum(o["valid"] for o in observations),
+            "stopped_but_invalid": sum(o["finish_reason"] == "stop" and not o["valid"] for o in observations),
+            "responses": observations}
 
 
 def color_control(directory, endpoint):
@@ -200,9 +246,13 @@ def color_control(directory, endpoint):
             observations[qid] = {"excerpt": text[:100], "finish_reason": choice.finish_reason,
                                  "input_tokens": reply.usage.prompt_tokens, "output_tokens": reply.usage.completion_tokens}
             if qid in KEYS:
-                colors = set(re.findall(r"\b(?:red|blue)\b", text.casefold()))
-                observations[qid]["unique_color_matches"] = colors == {OPTIONS[KEYS[qid]].casefold()}
+                # A mention in "not red" or a cut-off description is insufficient.
+                color = re.fullmatch(r"(red|blue)[.!]?", text.strip().casefold())
+                observations[qid]["unique_color_matches"] = bool(
+                    color and color[1] == OPTIONS[KEYS[qid]].casefold() and choice.finish_reason == "stop"
+                )
     extra = {q: observations[q]["input_tokens"] - observations["text_only"]["input_tokens"] for q in KEYS}
+    assert all(amount > 0 for amount in extra.values()), "No extra image tokens reported by the pinned vision server"
     return {"scored": False, "requests": 3, "prompt": prompt, "responses": observations,
             "additional_input_tokens_with_image": extra,
             "both_colors_identified": all(observations[q]["unique_color_matches"] for q in KEYS)}
@@ -238,9 +288,11 @@ def check_report(project, directory):
     exports = release.verify_report_exports(files["markdown"], files["pdf"], score)
     with (directory / "events.jsonl").open(encoding="utf-8") as stream:
         completed = {e["row_id"]: e["telemetry"] for e in map(json.loads, stream) if e["event"] == "row_completed"}
+    audit = response_audit(rows, completed)
+    assert all(r["finish_reason"] in LIMIT_REASONS | {"stop"} and 0 < r["output_tokens"] <= OUTPUT_LIMIT
+               for r in audit["responses"]), "Missing or unexpected vision server completion telemetry"
     return {"target_responses": expected, "mu": LEVELS, "accuracy_by_mu": accuracy,
-            "response_audit": response_audit(rows, completed),
-            "usage": score["usage"], "exports": exports, "run_id": directory.name}
+            "response_audit": audit, "usage": score["usage"], "exports": exports, "run_id": directory.name}, rows
 
 
 def journey(root):
@@ -256,8 +308,10 @@ def journey(root):
         kernel = BenchmarkKernel(directory / "projects")
         project = prepare(kernel, directory, endpoint)
         output = kernel.evaluate(project)
-        metadata.update(check_report(project, output["report"].parent))
+        report, rows = check_report(project, output["report"].parent)
+        metadata.update(report)
         metadata["unscored_color_control"] = color_control(directory, endpoint)
+    metadata["unscored_longer_control"] = longer_control(root, directory, project, rows, report["response_audit"])
     (directory / "journey.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     print("REAL_VISION_JOURNEY=" + json.dumps(metadata), flush=True)
 
