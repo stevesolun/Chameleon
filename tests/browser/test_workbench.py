@@ -380,7 +380,12 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     calculator = expander(page, "Pre-run cost calculator")
     calculator.get_by_role("button", name="Calculate estimate", exact=True).click()
     expect(calculator.get_by_test_id("stMetric").filter(has=page.get_by_text("Estimated experiment cost", exact=True))).to_contain_text("Unavailable")
-    calculator.get_by_role("button", name="Refresh live prices", exact=True).click()
+    # The metric may already be visible while the old widget tree is
+    # being removed. Wait for one usable control after that rerender.
+    settled(page)
+    refresh = calculator.get_by_role("button", name="Refresh live prices", exact=True)
+    expect(refresh).to_have_count(1)
+    refresh.click()
     expect(calculator.get_by_text("Pricing refresh requested.", exact=False)).to_be_visible()
     for role in ("target", "generator"):
         check(page, "checkbox", f"Set {role} rates manually", scope=calculator)

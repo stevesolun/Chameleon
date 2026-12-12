@@ -168,7 +168,7 @@ def _show_run_answers(st, directory):
     except _RUN_READ_ERRORS:
         st.warning("The answer table could not be read. Check the format of this run's results.csv.")
         return
-    with st.expander("Every answer and failure"):
+    with st.expander("Every answer and failure", expanded=True):
         if filters:
             selected = st.selectbox("Filter responses", list(filters), key=f"answer_filter_{directory.name}")
             rows = results.loc[filters[selected]]
@@ -2104,7 +2104,14 @@ def main():
                         st.markdown(chosen.read_text(encoding="utf-8"))
                     except (OSError, UnicodeDecodeError):
                         st.warning("The Markdown report could not be read. Check REPORT.md with Verify saved run.")
-                _show_run_answers(st, chosen.parent)
+                # Filter interactions should only redraw the answer table. A full
+                # rerun can remove transient verification results, shift the
+                # widget tree and collapse the table the operator is reading.
+                @st.fragment
+                def answer_explorer():
+                    _show_run_answers(st, chosen.parent)
+
+                answer_explorer()
                 from chameleon.comparison import comparison_panel
                 comparison_panel(st, chosen, reports)
 

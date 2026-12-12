@@ -160,3 +160,10 @@ def test_report_table_uses_saved_trial_median_instead_of_recomputing_mean(tmp_pa
     assert distorted.mean_accuracy == pytest.approx(2 / 3)
     assert any("Saved method: trial_median" in item.value for item in app.caption)
     assert any("Response-format adherence" in item.value for item in app.caption)
+    answer_filter = next(item for item in app.selectbox if item.label == "Filter responses")
+    answer_filter.select("Correct to wrong").run(timeout=30)
+    assert not app.exception
+    assert any("Showing 1 of 4 planned responses" in item.value for item in app.caption)
+    matches = next(item.value for item in app.dataframe if "raw_model_answer" in item.value.columns
+                   and "finish_reason" in item.value.columns)
+    assert matches.distorted_question.tolist() == ["Add 2 and 2."]
