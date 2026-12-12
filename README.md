@@ -4,7 +4,9 @@ Chameleon benchmarks whether a model keeps answering correctly when the presenta
 
 The same kernel powers the **browser dashboard, CLI and Python API**. Executable modules cover **text, images, audio, video, time series and sensor tables**. Model connections reuse OpenAI and LiteLLM clients or an existing local server. Chameleon does not download or run a local model for you.
 
-See a [real local-model report](docs/example-report.md), the [score calculation](docs/scoring.md), and [saved runs, resume and costs](docs/run-management.md). The release fixture uses an actual 0.49B Qwen model with a 676 MB download. Its [source and verification record](docs/example-evidence.json) records the successful CLI run and four passing Chromium journeys. Three inspected model rewrites were retained and nine slots were explicitly repaired before review; this small fixture checks integration, not model rankings.
+**Inspect a real run** · [Markdown report](docs/example-report.md) · [PDF report](docs/example-report.pdf) · [All 15 responses](docs/example-results.csv) · [Score JSON](docs/example-score.json) · [Verification record](docs/example-evidence.json)
+
+Qwen2.5-0.5B-Instruct ran locally through llama.cpp with 676 MB of weights. It answered the capital and planet questions correctly every time and missed all five versions of the arithmetic question. The result was **66.67/100** at each μ and overall. Three questions are enough to check the software but too few to rank models. The CSV identifies which rewrites came from the generator and which a reviewer supplied. Read [how the score works](docs/scoring.md) and [how to resume a run or estimate costs](docs/run-management.md).
 
 ## Start the dashboard
 
@@ -52,7 +54,7 @@ In **Distortion & review**, generate variants or import prepared ones, compare e
 
 ![Actual Chameleon dashboard showing the saved score, coverage, usage and cost](docs/images/dashboard-results.png)
 
-Actual browser fixture: **one question, μ = 0 and 1, N = 2, three responses**, observed score **0.0 / 100**. This fixture differs from the three-question CLI run below. Model mistakes are benchmark findings; complete, correctly recorded requests are the software check.
+The browser test used a two-choice arithmetic question with **μ = 0 and 1, N = 2**. In this run Qwen missed the original and got one of two rewrites right. The level accuracies were 0% and 50%, so equal weighting gave **25.0/100**. Reopening that exact run in the CLI returned the same score and identical Markdown without sending any new model requests. The three-question example above uses different inputs.
 
 ## Install the CLI
 
@@ -197,7 +199,7 @@ The CSV records one row per question and variation, including `mu`, `question_id
 
 ![Actual captured Chameleon CLI report showing score calculations and failures](docs/images/cli-report.png)
 
-Actual CLI fixture: **three questions, μ = 0, 0.5 and 1, N = 2, fifteen responses**, observed score **66.67 / 100**. This screenshot renders the captured terminal transcript. Its larger, different dataset explains why its score differs from the browser fixture above; both interfaces use the same kernel and scoring rules.
+This captured CLI transcript covers **three questions, μ = 0, 0.5 and 1, N = 2**. That makes 3 baseline requests and 12 variants. The [CSV](docs/example-results.csv) lets you check each 0 or 1 against the model's raw answer and the fixed answer key.
 
 ### 5. Inspect saved runs, resume and estimate costs
 

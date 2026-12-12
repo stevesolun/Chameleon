@@ -1,0 +1,5 @@
+# Keep the release evidence byte-identical to the exported artifacts on Windows.
+docs/example-report.md text eol=lf
+docs/example-results.csv text eol=lf
+docs/example-score.json text eol=lf
+docs/example-report.pdf binary

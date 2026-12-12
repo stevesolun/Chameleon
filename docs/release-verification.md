@@ -141,8 +141,13 @@ base64 chunk includes a byte count and SHA-256 digest. It does not export genera
 logs, user project paths or credentials. The [checked example](example-report.md)
 is a durable snapshot of real inference evidence.
 
-The [verification record](example-evidence.json) identifies the exact passing
-workflow, commit and SHA256 values for the repository report and screenshots.
+The [verification record](example-evidence.json) identifies the passing
+model and browser workflow, commit and SHA-256 values for the [Markdown](example-report.md),
+[PDF](example-report.pdf), [response CSV](example-results.csv), [score JSON](example-score.json)
+and screenshots. The CLI run includes a separate test with one reviewed rewrite
+copied verbatim from the model's own output. That test runs the original and
+rewrite through the review gate and checks both responses without any authored
+replacement. The larger 15-response example records the origin of each rewrite.
 The [guided setup](images/setup-wizard.png) and [saved settings](images/dashboard-settings.png)
 captures come from that real Chromium journey; the README shows its results and
 the separate CLI fixture's captured terminal report.
