@@ -48,7 +48,7 @@ Setup drafts and uploads survive browser and server restarts. The sidebar's opti
 | Transport settings | Media byte limits, numeric-table character limits, unit metadata, and optional Gemini video sampling rate. Oversized inputs are rejected rather than truncated. |
 | Scoring | Median trial accuracy, mean, or median outcomes per question; uniform or severity weighting; choice-aware or strict answer parsing. Every run records its settings. |
 
-In **Distortion & review**, generate variants or import prepared ones, compare each question and asset with its original, then record a named review decision. In **Evaluate**, check the model connection and run the reviewed benchmark. In **Results**, inspect the score, accuracy by μ, coverage and failure pairs, or download the report bundle.
+In **Distortion & review**, generate variants or import prepared ones, compare each question and asset with its original, then record a named review decision. In **Evaluate**, check the model connection and run the reviewed benchmark. In **Results**, choose a saved run to inspect its score, accuracy by μ, coverage and failure pairs. Choose **Download Markdown** or **Prepare PDF** followed by **Download PDF**. **Download complete run** includes the CSVs, journals, Markdown and any PDF prepared for that revision.
 
 ![Actual Chameleon dashboard showing the saved score, coverage, usage and cost](docs/images/dashboard-results.png)
 
@@ -183,12 +183,15 @@ Use `--question-id ID` instead of `--all` to select questions, or `--reject` to 
 chameleon connect -p first-run --role target
 chameleon evaluate -p first-run
 chameleon report -p first-run --failures 10
+chameleon report -p first-run --markdown --pdf
 chameleon report -p first-run --json > report.json
 ```
 
 Evaluation prints its report in the terminal. `report` reopens the latest saved run; use `--run RUN_ID` for an earlier one. The terminal report includes the Chameleon Score, confidence interval, baseline accuracy, response/review coverage, per-μ results and paired failures. It reads the same output as the dashboard. JSON output contains `run_directory`, `summary` and `failures`.
 
-Each run under `Projects/first-run/results/direct/` contains `results.csv`, `failures.csv` and a `final_report/` folder with `REPORT.md` and `score.json`. The report links to its run's CSV evidence; root-level report and score files remain available for compatibility. Keep the complete run folder when sharing it.
+Each direct run under `Projects/first-run/results/direct/` contains `results.csv`, `failures.csv` and a `final_report/` folder with `REPORT.md` and `score.json`. The Markdown links to the run's CSV evidence. Keep the complete run folder when sharing those links.
+
+**Export without another model call.** The `report` command reads saved results locally. Add `--pdf` to write `final_report/REPORT.pdf`. Add `--markdown` to print the path to the automatic Markdown report. To make standalone copies, use `chameleon report -p first-run --markdown review.md --pdf review.pdf` with new filenames. Direct `evaluate` accepts the same flags. The PDF includes the per-μ calculation, usage and a selection of failures. The CSVs retain every response. Docker and dashboard installs include PDF support. For a minimal CLI checkout, install it with `python -m pip install -e '.[pdf]'`.
 
 The CSV records one row per question and variation, including `mu`, `question_id`, `distortion_id`, `trial_index`, `expected_answer` and `model_answer`. `is_correct` is **1** for correct, **0** for incorrect, and **blank** for failed or unanswered requests; inspect `evaluation_status` alongside it. Incomplete evaluations withhold the headline score. An explicit `--allow-unreviewed` run is exploratory and reports its provisional status.
 

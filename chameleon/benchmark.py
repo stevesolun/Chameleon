@@ -6,6 +6,7 @@ It measures performance on the supplied rewrites, not proof of understanding.
 
 import hashlib
 import json
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict
@@ -620,6 +621,28 @@ def _md(value) -> str:
     return text
 
 
+def _accounting_table(summary):
+    """Distinguish partial provider telemetry from a measured zero charge."""
+    usage = summary.get("usage") or {}
+    coverage = summary.get("usage_coverage") or {}
+    cost = summary.get("cost") or {}
+    attempts = coverage.get("requests", "unknown")
+    lines = ["| Target evaluation | Amount | Attempts with data |", "|---|---:|---:|"]
+    for key, label in (("input_tokens", "Input tokens"), ("output_tokens", "Output tokens"),
+                       ("total_tokens", "Total tokens"), ("cache_read_tokens", "Cache reads"),
+                       ("cache_write_tokens", "Cache writes"), ("reasoning_tokens", "Reasoning tokens")):
+        value = usage.get(key)
+        if value is None and key not in ("input_tokens", "output_tokens", "total_tokens"):
+            continue
+        amount = "Unknown" if value is None else f"{value:,}"
+        lines.append(f"| {label} | {amount} | {coverage.get(key, 'unknown')} / {attempts} |")
+    for kind, label in (("reported", "Provider charge"), ("estimated", "Estimated cost")):
+        value = cost.get(kind + "_usd")
+        amount = "Unknown" if value is None else f"USD {value:,.8f}"
+        lines.append(f"| {label} | {amount} | {cost.get(kind + '_requests', 'unknown')} / {attempts} |")
+    return lines
+
+
 def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
     """Write a portable, auditable report without storing runtime credentials."""
     data = _results(df)
@@ -653,6 +676,10 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
     lines = [
         "# Chameleon Benchmark Report", "",
         f"**Chameleon Score: {label}**", "",
+        "| Original questions | Completed requests | Correct | Incorrect | Unanswered |",
+        "|---:|---:|---:|---:|---:|",
+        f"| {summary['question_count']:,} | {summary['coverage']['completed']:,} / {summary['coverage']['expected']:,} "
+        f"| {int(data.is_correct.sum()):,} | {int(data.is_correct.eq(False).sum()):,} | {int(data.is_correct.isna().sum()):,} |", "",
         f"Model: {_md(summary['model'])}  ",
         f"Provider: {_md(summary['run_metadata'].get('provider', 'not recorded'))}  ",
         f"Modality: {_md(summary['experimental_design']['modality'])}. Perturbation axis: {_md(summary['experimental_design']['axis'])}.  ",
@@ -665,15 +692,14 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
     ]
     if execution:
         lines += ["## Execution and request accounting", "",
-                  f"Run: `{execution['run_id']}`. Status: `{execution['status']}`. Resume count: {execution['resume_count']}.",
-                  f"Responses reused on this invocation: {execution['skipped_completed']}.",
-                  f"Request time (sum across attempts): {execution.get('request_seconds', 0):.3f} seconds.",
-                  "Per-request events and responses are saved in `events.jsonl`; the immutable input snapshot is `inputs.csv`.",
-                  "An interrupted in-flight request may have reached the provider without a committed response; explicit resume can repeat that request.",
-                  f"Usage: {_md(json.dumps(summary.get('usage'), sort_keys=True))}.",
-                  f"Usage coverage: {_md(json.dumps(summary.get('usage_coverage'), sort_keys=True))}.",
-                  f"Cost: {_md(json.dumps(summary.get('cost'), sort_keys=True))}.",
-                  "Missing usage or charges are unknown. Estimated cost is separate from provider-reported cost; catalog/manual estimates use measured tokens at base rates without cache discounts.", ""]
+                  f"Run `{execution['run_id']}` · **{execution['status']}** · {execution['resume_count']} resumes · "
+                  f"{execution['skipped_completed']} reused responses · {execution.get('request_seconds', 0):.3f} seconds across attempts.", "",
+                  *_accounting_table(summary), "",
+                  "The table covers target requests, including retries. Generation and connection probes are recorded separately. "
+                  "Totals cover only attempts with data. Price estimates use measured tokens at base rates without cache discounts. "
+                  "Keep estimates separate from provider charges.", "",
+                  "See `events.jsonl` for request history and `inputs.csv` for the fixed inputs. "
+                  "If a request reached the provider before its response was saved, resuming can repeat that request.", ""]
     plan = summary["sample_plan"]
     lines += ["## Sample counts", "",
         f"Target requests per model: `{plan['substitution']}` using `{plan['formula']}`.",
@@ -822,6 +848,8 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
         "The full response is retained as `raw_model_answer`.", "",
     ]
     output_dir = Path(output_dir)
+    from chameleon.runs import _safe_report_paths
+    _safe_report_paths(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     paths = {"results": output_dir / "results.csv", "score": output_dir / "score.json",
              "report": output_dir / "REPORT.md", "failures": output_dir / "failures.csv"}
@@ -832,20 +860,28 @@ def write_benchmark_report(df: pd.DataFrame, output_dir) -> Dict[str, Path]:
     exported["model_answer"] = exported["target_model_answer"]
     exported["is_correct"] = pd.array(exported["is_correct"], dtype="Int64")
     failures["is_correct"] = pd.array(failures["is_correct"], dtype="Int64")
-    exported.to_csv(paths["results"], index=False, encoding="utf-8")
-    failures.to_csv(paths["failures"], index=False, encoding="utf-8")
     score_json = json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False)
-    paths["score"].write_text(score_json, encoding="utf-8")
-    paths["report"].write_text("\n".join(lines) + "\n", encoding="utf-8")
     final_report = output_dir / "final_report"
     final_report.mkdir(exist_ok=True)
     paths["final_report"] = final_report / "REPORT.md"
     paths["final_score"] = final_report / "score.json"
     # Relative links work when the complete run folder is moved or downloaded.
-    report_text = "\n".join(lines) + "\n"
+    markdown = "\n".join(lines) + "\n"
+    report_text = markdown
     for name in ("results.csv", "failures.csv", "events.jsonl", "inputs.csv"):
         report_text = report_text.replace(f"`{name}`", f"[{name}](../{name})")
     report_text = report_text.replace("`score.json`", "[score.json](score.json)")
-    paths["final_report"].write_text(report_text, encoding="utf-8")
-    paths["final_score"].write_text(score_json, encoding="utf-8")
+    # Prepare full files before replacing a prior (possibly interrupted) run.
+    # A PDF is an optional snapshot. Never serve it with a later revision.
+    with tempfile.TemporaryDirectory(dir=output_dir, prefix=".report-") as scratch:
+        staging = Path(scratch)
+        exported.to_csv(staging / "results", index=False, encoding="utf-8")
+        failures.to_csv(staging / "failures", index=False, encoding="utf-8")
+        for key, content in (("score", score_json), ("report", markdown),
+                             ("final_report", report_text), ("final_score", score_json)):
+            (staging / key).write_text(content, encoding="utf-8")
+        _safe_report_paths(output_dir)
+        (final_report / "REPORT.pdf").unlink(missing_ok=True)
+        for key in ("results", "failures", "report", "final_report", "final_score", "score"):
+            (staging / key).replace(paths[key])
     return paths

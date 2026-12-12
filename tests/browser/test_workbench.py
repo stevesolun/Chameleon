@@ -8,6 +8,7 @@ Ordinary regression runs neither launch a server nor download a model/browser.
 import io
 import html
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -145,7 +146,7 @@ def expander(page, label, expanded=True):
     details = page.get_by_text(label, exact=True).filter(visible=True).locator("xpath=ancestor::details[1]")
     container = details.locator("..")
     if (details.get_attribute("open") is not None) != expanded:
-        container.locator("summary").click()
+        details.locator(":scope > summary").click()
     if expanded:
         expect(details).to_have_attribute("open", "")
     else:
@@ -153,12 +154,13 @@ def expander(page, label, expanded=True):
     return container
 
 
-def check(page, role, label):
+def check(page, role, label, *, scope=None):
     # Streamlit uses visually hidden native inputs inside React Aria labels.
     # Click the label a person sees, then verify the native checked state.
-    control = page.get_by_role(role, name=label, exact=isinstance(label, str))
+    owner = scope if scope is not None else page
+    control = owner.get_by_role(role, name=label, exact=isinstance(label, str))
     if not control.is_checked():
-        page.get_by_text(label, exact=isinstance(label, str)).filter(visible=True).click()
+        owner.get_by_text(label, exact=isinstance(label, str)).filter(visible=True).click()
     settled(page)
     expect(control).to_be_checked()
 
@@ -196,9 +198,10 @@ def select(page, label, option):
     expect(control).to_have_value(option)
 
 
-def enter(page, label, value):
+def enter(page, label, value, *, scope=None):
     settled(page)
-    control = page.get_by_label(label, exact=True).filter(visible=True)
+    owner = scope if scope is not None else page
+    control = owner.get_by_label(label, exact=True).filter(visible=True)
     control.fill(value)
     control.press("Tab")
     settled(page)
@@ -211,10 +214,11 @@ def upload(page, label, path):
     settled(page)
 
 
-def download(page, label, destination):
+def download(page, label, destination, *, scope=None):
     settled(page)
+    owner = scope if scope is not None else page
     with page.expect_download() as info:
-        page.get_by_role("button", name=label, exact=True).click()
+        owner.get_by_role("button", name=label, exact=True).click()
     info.value.save_as(str(destination))
     settled(page)
     assert destination.is_file() and destination.stat().st_size > 0
@@ -250,6 +254,8 @@ def wait_for_operation(page, statuses, timeout=240000):
 
 
 def test_text_upload_generation_review_real_inference_and_downloads(workbench):
+    from scripts.release_model import verify_binary_results, verify_report_exports
+
     page, evidence, scratch, _ = workbench
     source = pd.DataFrame([{
         "question_id": "q1", "subject": "Arithmetic", "question": "What is 2 plus 2?",
@@ -291,10 +297,10 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     page.get_by_role("button", name="Continue to review and launch", exact=True).click()
     settled(page)
     expect(page.get_by_text("3 target responses per model.", exact=False)).to_be_visible()
-    expander(page, "Pre-create cost calculator")
-    page.get_by_role("button", name="Calculate estimate", exact=True).click()
-    expect(page.get_by_test_id("stMetric").filter(visible=True).filter(has=page.get_by_text("Estimated experiment cost", exact=True))).to_contain_text("Unavailable")
-    download(page, "Download cost estimate", evidence / "pre-create-estimate.json")
+    setup_calculator = expander(page, "Pre-create cost calculator")
+    setup_calculator.get_by_role("button", name="Calculate estimate", exact=True).click()
+    expect(setup_calculator.get_by_test_id("stMetric").filter(has=page.get_by_text("Estimated experiment cost", exact=True))).to_contain_text("Unavailable")
+    download(page, "Download cost estimate", evidence / "pre-create-estimate.json", scope=setup_calculator)
     capture_top(page, evidence / "ui-setup-wizard.png")
     page.get_by_role("button", name="Create project", exact=True).click()
     expect(page.get_by_text("browser-real-model is selected.", exact=False)).to_be_visible()
@@ -363,19 +369,19 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     tab(page, "3 · Evaluate")
     page.get_by_role("button", name="Test model connection", exact=True).click()
     expect(page.get_by_text("Connection verified: the selected model returned a text response.", exact=True)).to_be_visible(timeout=120000)
-    expander(page, "Pre-run cost calculator")
-    page.get_by_role("button", name="Calculate estimate", exact=True).click()
-    expect(page.get_by_test_id("stMetric").filter(visible=True).filter(has=page.get_by_text("Estimated experiment cost", exact=True))).to_contain_text("Unavailable")
-    page.get_by_role("button", name="Refresh live prices", exact=True).click()
-    expect(page.get_by_text("Pricing refresh requested.", exact=False)).to_be_visible()
+    calculator = expander(page, "Pre-run cost calculator")
+    calculator.get_by_role("button", name="Calculate estimate", exact=True).click()
+    expect(calculator.get_by_test_id("stMetric").filter(has=page.get_by_text("Estimated experiment cost", exact=True))).to_contain_text("Unavailable")
+    calculator.get_by_role("button", name="Refresh live prices", exact=True).click()
+    expect(calculator.get_by_text("Pricing refresh requested.", exact=False)).to_be_visible()
     for role in ("target", "generator"):
-        check(page, "checkbox", f"Set {role} rates manually")
-        enter(page, f"{role.title()} input rate (USD per million tokens)", "NaN")
-        expect(page.get_by_role("button", name="Calculate estimate", exact=True)).to_be_disabled()
-        enter(page, f"{role.title()} input rate (USD per million tokens)", "0.2")
-        enter(page, f"{role.title()} output rate (USD per million tokens)", "0.8")
-    page.get_by_role("button", name="Calculate estimate", exact=True).click()
-    estimate_file = download(page, "Download cost estimate", evidence / "cost-estimate.json")
+        check(page, "checkbox", f"Set {role} rates manually", scope=calculator)
+        enter(page, f"{role.title()} input rate (USD per million tokens)", "NaN", scope=calculator)
+        expect(calculator.get_by_role("button", name="Calculate estimate", exact=True)).to_be_disabled()
+        enter(page, f"{role.title()} input rate (USD per million tokens)", "0.2", scope=calculator)
+        enter(page, f"{role.title()} output rate (USD per million tokens)", "0.8", scope=calculator)
+    calculator.get_by_role("button", name="Calculate estimate", exact=True).click()
+    estimate_file = download(page, "Download cost estimate", evidence / "cost-estimate.json", scope=calculator)
     assert json.loads(estimate_file.read_text())["total_estimated_cost"] > 0
     capture_top(page, evidence / "ui-cost-calculator.png")
     expander(page, "Pre-run cost calculator", False)
@@ -395,12 +401,21 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     expect(expander(page, "Every answer and failure").get_by_test_id("stDataFrame")).to_be_visible()
     expander(page, "Complete explanation and report", False)
     expect(expander(page, "Complete explanation and report").get_by_role("heading", name="Chameleon Benchmark Report", exact=True)).to_be_visible()
+    markdown = download(page, "Download Markdown", evidence / "ui-report.md")
+    page.get_by_role("button", name="Prepare PDF", exact=True).click()
+    expect(page.get_by_role("button", name="Download PDF", exact=True)).to_be_enabled(timeout=60000)
+    pdf = download(page, "Download PDF", evidence / "ui-report.pdf")
     bundle = download(page, "Download complete run", evidence / "ui-report.zip")
     with zipfile.ZipFile(bundle) as archive:
         assert {"REPORT.md", "score.json", "results.csv", "failures.csv", "run.json", "inputs.csv", "events.jsonl", "estimate.json",
-                "connection_checks.json", "final_report/REPORT.md", "final_report/score.json"} <= set(archive.namelist())
+                "connection_checks.json", "final_report/REPORT.md", "final_report/score.json",
+                "final_report/REPORT.pdf"} <= set(archive.namelist())
         assert archive.read("final_report/score.json") == archive.read("score.json")
+        assert archive.read("REPORT.md") == markdown.read_bytes()
+        assert archive.read("final_report/REPORT.pdf") == pdf.read_bytes()
         summary = json.loads(archive.read("score.json"))
+        ui_exports = verify_report_exports(markdown, pdf, summary)
+        verify_binary_results(archive.read("results.csv").decode("utf-8"), expected=3, completed=3)
         results = pd.read_csv(io.BytesIO(archive.read("results.csv")))
         assert summary["coverage"]["expected"] == summary["coverage"]["completed"] == 3
         assert summary["scoring"] == {"aggregation": "trial_median", "weighting": "uniform", "answer_policy": "choice"}
@@ -409,7 +424,39 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
         assert results.evaluation_status.isin(["completed", "invalid_answer"]).all()
         assert results.target_model_name.eq(MODEL).all()
         assert set(results.miu) == {0, 1}
+        # One original, one μ=0 response and two equally weighted μ=1 trials.
+        # Recompute from the exported binary rows, independently of the kernel.
+        baseline = results.loc[results.miu.eq(0), "is_correct"].item()
+        distorted = results.loc[results.miu.eq(1), "is_correct"].median()
+        assert math.isclose(summary["chameleon_score"], 100 * (baseline + distorted) / 2, abs_tol=1e-12)
+        assert [level["accuracy"] for level in summary["accuracy_by_miu"]] == [baseline, distorted]
         (evidence / "score.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    # Reopen this same UI-created run through the installed CLI, with no model
+    # calls. Fixture scores from different questions are not a parity test.
+    run_id = summary["execution"]["run_id"]
+    projects = scratch / "Projects"
+    run = projects / "browser-real-model" / "results" / "direct" / run_id
+    saved_events = (run / "events.jsonl").read_bytes()
+    cli_markdown, cli_pdf = scratch / "cli-report.md", scratch / "cli-report.pdf"
+    command = [sys.executable, "-m", "chameleon", "--projects-dir", str(projects),
+               "report", "-p", "browser-real-model", "--run", run_id, "--json",
+               "--markdown", str(cli_markdown), "--pdf", str(cli_pdf)]
+    exported = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=90)
+    assert exported.returncode == 0, exported.stderr
+    cli_report = json.loads(exported.stdout)
+    assert cli_report["summary"] == summary
+    assert Path(cli_report["exports"]["markdown"]).resolve() == cli_markdown
+    assert Path(cli_report["exports"]["pdf"]).resolve() == cli_pdf
+    cli_exports = verify_report_exports(cli_markdown, cli_pdf, summary)
+    assert (run / "events.jsonl").read_bytes() == saved_events
+    assert cli_markdown.read_bytes() == markdown.read_bytes()
+    assert cli_exports["pdf_pages"] == ui_exports["pdf_pages"]
+    (evidence / "cli-export-of-ui-run.pdf").write_bytes(cli_pdf.read_bytes())
+    (evidence / "cli-export-of-ui-run.md").write_bytes(cli_markdown.read_bytes())
+    (evidence / "report-parity.json").write_text(json.dumps({
+        "run_id": run_id, "ui": ui_exports, "cli": cli_exports,
+        "identical_score_summary": True, "inference_journal_unchanged": True,
+    }, indent=2), encoding="utf-8")
     tab(page, "Runs & activity")
     select(page, "Run history", re.compile(" · evaluation · "))
     expect(page.get_by_role("button", name="Resume unfinished requests", exact=True)).to_be_disabled()
@@ -434,7 +481,9 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
         transcript_page.close()
     # Do not require a high score: poor model answers are legitimate benchmark
     # findings. The release gate is complete, real, attributed requests/reporting.
-    print("REAL_UI_MODEL_RESULT", json.dumps({"model": MODEL, "score": summary["chameleon_score"], "coverage": summary["coverage"]}))
+    print("REAL_UI_MODEL_RESULT", json.dumps({"model": MODEL, "score": summary["chameleon_score"],
+          "coverage": summary["coverage"], "ui_exports": ui_exports, "cli_exports": cli_exports,
+          "same_run_parity": True, "run_id": run_id}))
 
 
 def test_image_upload_transform_preview_review_and_archive(workbench):

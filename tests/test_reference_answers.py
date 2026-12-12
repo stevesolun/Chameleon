@@ -165,7 +165,8 @@ class ReferenceAnswerTests(unittest.TestCase):
                     encoded = messages[1]["content"][1]["image_url"]["url"].split(",", 1)[1]
                     self.assertEqual(base64.b64decode(encoded), image.read_bytes())
                 else:
-                    self.assertIn(table.read_text(), messages[1]["content"])
+                    # Text-mode reads would collapse Windows CRLF into LF.
+                    self.assertIn(table.read_bytes().decode("utf-8"), messages[1]["content"])
 
     def test_multiple_choice_prompt_stays_identical(self):
         complete = Mock(return_value="A")

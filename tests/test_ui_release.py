@@ -218,8 +218,19 @@ def test_ui_connection_failure_is_recoverable_without_starting_benchmark(workspa
     monkeypatch.setattr(chameleon.models.providers, "create_target_adapter", fail)
     app.button(key="test_connection").click().run(timeout=30)
     assert not app.exception
-    assert any("Connection failed" in item.value for item in app.error)
+    assert any("connection check failed" in item.value.lower() for item in app.error)
     assert not any("private-provider-diagnostic" in item.value for item in app.error)
+    assert not list(project.results_dir.rglob("score.json"))
+    assert not list((project.project_dir / "connection_checks").glob("*.json"))
+    monkeypatch.setattr(chameleon.models.providers, "create_target_adapter", lambda **kwargs:
+                        TargetAdapter({}, complete_fn=lambda messages: "OK, fixture connection recovered"))
+    app.button(key="test_connection").click().run(timeout=30)
+    assert not app.exception
+    assert any("Connection verified" in item.value for item in app.success)
+    assert any(item.value == "OK, fixture connection recovered" for item in app.code)
+    receipts = list((project.project_dir / "connection_checks").glob("*.json"))
+    assert len(receipts) == 1
+    assert json.loads(receipts[0].read_text())["response"] == "OK, fixture connection recovered"
     assert not list(project.results_dir.rglob("score.json"))
 
 

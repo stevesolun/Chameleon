@@ -59,8 +59,12 @@ providers = [
 # Portable passphrase-encrypted credential storage
 storage = ["cryptography>=46"]
 
+# Direct benchmark reports, rendered offline without a browser or TeX.
+pdf = ["reportlab>=4.4.9,<5"]
+
 # Local browser UI and direct hosted/local endpoint evaluation
 ui = [
+    "chameleon-eval[pdf]",
     "streamlit>=1.46.0",
     "cryptography>=46",
     "openai>=1.66,<3",
@@ -119,11 +123,13 @@ media = [
 ]
 
 all = [
-    "chameleon-eval[analysis,openai,mistral,anthropic,media,providers,storage]",
+    "chameleon-eval[analysis,openai,mistral,anthropic,media,providers,storage,pdf]",
 ]
 
 # Development dependencies
 dev = [
+    "chameleon-eval[pdf]",
+    "pypdf>=6.1,<7",
     "build>=1.0.0",
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",

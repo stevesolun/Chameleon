@@ -109,22 +109,23 @@ class TextModule:
         self, project, *, model, api_key=None, provider="mistral", base_url=None, progress_callback=None, event_callback=None
     ):
         """Generate through the shared, journaled provider adapter path."""
+        from chameleon.core.experiment import get_experiment_settings, normalize_connection
         from chameleon.distortion.generator import generate_project_variants
-        from chameleon.models.providers import PROVIDER_SPECS, normalize_provider, validate_endpoint
-        base_url = validate_endpoint(base_url)
-        provider = normalize_provider(provider, base_url)
+        generator = normalize_connection({
+            "provider": provider, "model": model, "base_url": base_url,
+        }, get_experiment_settings(project)["generator"], generator=True)
+        provider, model, base_url = generator["provider"], generator["model"], generator["base_url"]
         result = generate_project_variants(
             project, model=model, provider=provider, api_key=api_key, base_url=base_url,
             progress_callback=progress_callback, event_callback=event_callback,
         )
         # Persist connection choices only after source/checkpoint validation.
-        engine = {"vendor": provider, "provider": provider, "model_name": model.strip(),
+        engine = {"vendor": provider, "provider": provider, "model_name": model,
                   "api_base_url": base_url, "base_url": base_url,
-                  "api_key_env_var": PROVIDER_SPECS[provider]["api_key_env"],
-                  "api_key_env": PROVIDER_SPECS[provider]["api_key_env"]}
+                  "api_key_env_var": generator["api_key_env"], "api_key_env": generator["api_key_env"]}
         project.update_user_config({"distortion": {"engine": engine}})
         project.config.distortion_config.engine.vendor = provider
-        project.config.distortion_config.engine.model_name = model.strip()
+        project.config.distortion_config.engine.model_name = model
         project.config.distortion_config.engine.api_base_url = base_url
         project.config.distortion_config.engine.api_key_env_var = engine["api_key_env_var"]
         project._save_config()

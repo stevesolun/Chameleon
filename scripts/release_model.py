@@ -65,6 +65,51 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def verify_report_exports(markdown, pdf, summary):
+    """Inspect the actual downloaded files, including selectable text on every PDF page."""
+    from pypdf import PdfReader
+
+    markdown, pdf = Path(markdown), Path(pdf)
+    document = markdown.read_text(encoding="utf-8")
+    assert document.startswith("# Chameleon Benchmark Report")
+    assert pdf.read_bytes().startswith(b"%PDF-"), "Expected a PDF download"
+    reader = PdfReader(str(pdf))
+    assert len(reader.pages) > 0 and not reader.is_encrypted
+    pages = [page.extract_text() for page in reader.pages]
+    assert all(page.strip() for page in pages), "Empty or image-only PDF page"
+    pdf_text = " ".join(" ".join(pages).split())
+    expected_score = f"{summary['chameleon_score']:.2f} / 100"
+    for label, content in (("Markdown", document), ("PDF", pdf_text)):
+        for section in ("Chameleon Score", "How the score works", "Accuracy by distortion",
+                        "Failure evidence", summary["model"], expected_score):
+            assert section.casefold() in content.casefold(), f"Missing {section!r} in {label}"
+    return {"markdown_sha256": sha256(markdown), "pdf_sha256": sha256(pdf),
+            "pdf_pages": len(pages), "score": summary["chameleon_score"], "model": summary["model"]}
+
+
+def verify_binary_results(csv_text, *, expected, completed):
+    """Check the portable CSV at the byte-to-text boundary, before pandas inference."""
+    from io import StringIO
+
+    rows = list(csv.DictReader(StringIO(csv_text, newline="")))
+    assert len(rows) == expected
+    assert sum(row["is_correct"] != "" for row in rows) == completed
+    assert len({(row["mu"], row["question_id"], row["distortion_id"]) for row in rows}) == expected
+    assert len({(row["mu"], row["question_id"], row["trial_index"]) for row in rows}) == expected
+    for row in rows:
+        assert row["question_id"] and row["distortion_id"] and row["distorted_question"].strip()
+        assert float(row["mu"]) == float(row["miu"])
+        assert (float(row["mu"]) == 0) == (int(row["trial_index"]) == 0)
+        assert row["expected_answer"] == row["answer"] and row["model_answer"] == row["target_model_answer"]
+        if row["evaluation_status"] in ("completed", "invalid_answer"):
+            assert row["is_correct"] in ("0", "1")
+            if row["question_type"] == "multiple_choice":
+                assert int(row["is_correct"]) == int(row["model_answer"] == row["expected_answer"])
+        else:
+            assert row["is_correct"] == "", "Unanswered requests must remain unscored"
+    return rows
+
+
 def download_verified(url, path, expected_hash, max_bytes, expected_size=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and sha256(path) == expected_hash:
@@ -146,11 +191,11 @@ def serve(root):
     return subprocess.call(command, env=environment)
 
 
-def write_questions(path):
+def write_questions(path, questions=QUESTIONS):
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=["question_id", "subject", "question", "answer_options", "correct_answer"])
         writer.writeheader()
-        for question_id, subject, question, choices, answer in QUESTIONS:
+        for question_id, subject, question, choices, answer in questions:
             writer.writerow(dict(question_id=question_id, subject=subject, question=question,
                                  answer_options=json.dumps(choices), correct_answer=answer))
 
@@ -320,8 +365,13 @@ def journey(root, reviewed=None):
     cli("distort", "-p", "real-generated", "--yes")
     cli("review", "-p", "real-generated", "--export", reviewed_path)
     assert reviewed_path.read_bytes() == before, "Complete reviewed generation must remain unchanged on resume"
-    cli("evaluate", "-p", "real-generated")
+    cli("evaluate", "-p", "real-generated", "--mode", "direct", "--markdown", "--pdf")
     verify_report(kernel, project, evidence / "reviewed-report", approved=True)
+    reviewed_report = evidence / "reviewed-report"
+    reviewed_score = json.loads((reviewed_report / "score.json").read_text(encoding="utf-8"))
+    exports = verify_report_exports(reviewed_report / "final_report" / "REPORT.md",
+                                    reviewed_report / "final_report" / "REPORT.pdf", reviewed_score)
+    print("REAL_CLI_EXPORTS=" + json.dumps(exports), flush=True)
     terminal = cli("report", "-p", "real-generated")
     (evidence / "terminal-report.txt").write_text(terminal.stdout, encoding="utf-8")
     cli("report", "-p", "real-generated", "--json")
@@ -331,17 +381,75 @@ def journey(root, reviewed=None):
     estimates = verify_cost_estimates(cli)
     (evidence / "cost-estimates.json").write_text(json.dumps(estimates, indent=2, ensure_ascii=False), encoding="utf-8")
     reference_evidence = verify_reference_answer_journey(kernel, evidence, cli)
+    assert retained > 0, "The generator produced no exact reviewed paraphrase. Inspect generated-variants.json."
+    model_only = verify_model_wording_launch(kernel, evidence, cli, records, ledger)
     summary = {"generation_complete": bool(complete), "generated_semantics_reviewed": True,
                "review_repair_run": True, "retained_model_variants": retained, "reviewer_authored_repairs": repairs,
+               "review_method": "explicit reviewer file" if reviewed else "exact previously inspected fixture wording",
+               "generated_wording_only_launch": model_only,
                "model": MODEL_ALIAS, "question_count": len(QUESTIONS),
                "mu": list(LEVELS), "variants_per_question_per_mu": VARIANTS,
                "expected_target_requests": len(QUESTIONS) * (1 + (len(LEVELS) - 1) * VARIANTS),
                "live_requests": True, "mocked": False,
-               "durable_resume": resume_evidence, "cost_estimates_verified": True,
+               "durable_resume": resume_evidence, "cost_estimates_verified": True, "cli_exports": exports,
                "reference_answer_journey": reference_evidence}
     (evidence / "journey.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print("REAL_MODEL_JOURNEY=" + json.dumps(summary), flush=True)
-    assert retained > 0, "This journey must retain at least one inspected actual model paraphrase"
+
+
+def verify_model_wording_launch(kernel, evidence, cli, records, ledger):
+    """Re-evaluate an original and one exact reviewed Qwen rewrite, without repairs."""
+    from chameleon.core.datasets import load_project_questions
+    from chameleon.distortion.generator import _new_rows
+
+    decision = next(item for item in ledger if item["question_origin"] == "model_generated_reviewed")
+    raw = next(row for row in records if row["distortion_id"] == decision["distortion_id"])
+    assert raw["generator_model"] == MODEL_ALIAS and raw["generator_provider"] == "openai-compatible"
+    assert raw["distorted_question"] == decision["approved_question"] and raw["distorted_question"].strip()
+    question = next(item for item in QUESTIONS if item[0] == raw["question_id"])
+    assert question[2] == raw["question_text"] and question[-1] == raw["answer"]
+    name = "real-model-wording"
+    source = evidence / "model-wording-question.csv"
+    write_questions(source, [question])
+    cli("init", "--name", name, "--data", source, "--model", MODEL_ALIAS,
+        "--provider", "openai-compatible", "--base-url", BASE_URL,
+        "--mu", f"0,{raw['miu']}", "--distortions-per-question", "1", "--yes")
+    project = kernel.load_project(name)
+    variants = _new_rows(load_project_questions(project), [0.0, float(raw["miu"])], 1)
+    for field in ("distorted_question", "generator_provider", "generator_model"):
+        variants.loc[variants.miu.ne(0), field] = raw[field]
+    variants.loc[variants.miu.ne(0), "question_origin"] = "model_generated_reviewed"
+    candidates = evidence / "model-wording-variants.csv"
+    variants.to_csv(candidates, index=False)
+    cli("review", "-p", name, "--import", candidates)
+    plan = json.loads(cli("plan", "-p", name, "--json").stdout)
+    assert plan["request_plan"]["target_requests"] == 2
+    launched = json.loads(cli("launch", "-p", name, "--yes", "--json").stdout)
+    assert launched["operation"]["status"] == "needs_review"
+    assert not kernel.list_runs(project), "Preloaded wording should require no new generation or evaluation"
+    operation = launched["operation"]["operation_id"]
+    cli("continue", "-p", name, "--operation", operation, "--yes", "--json", expected=1)
+    cli("review", "-p", name, "--approve", "--all", "--reviewer", decision["reviewer"],
+        "--reason", f"Exact raw model rewrite from {raw['distortion_id']} retained after review. No authored correction.")
+    finished = json.loads(cli("continue", "-p", name, "--operation", operation, "--yes", "--json").stdout)
+    assert finished["operation"]["operation_id"] == operation
+    assert finished["operation"]["status"] == "completed"
+    assert finished["operation"]["cost_estimate"] == launched["operation"]["cost_estimate"]
+    report = kernel.latest_report(project, run=finished["operation"]["run_id"])
+    destination = evidence / "model-wording-report"
+    shutil.copytree(report, destination, dirs_exist_ok=True)
+    rows = verify_binary_results((destination / "results.csv").read_text(encoding="utf-8"), expected=2, completed=2)
+    assert {row["distorted_question"] for row in rows} == {question[2], raw["distorted_question"]}
+    assert all(row["response_source"] == "target_evaluation" and row["target_model_name"] == MODEL_ALIAS for row in rows)
+    score = finished["report"]["summary"]
+    assert score["usage_coverage"]["reported_requests"] == 2
+    assert math.isclose(score["chameleon_score"], 50 * sum(int(row["is_correct"]) for row in rows), abs_tol=1e-12)
+    result = {"source": "generated-variants.json", "source_distortion_id": raw["distortion_id"],
+              "source_mu": raw["miu"], "original_question": question[2], "model_rewrite": raw["distorted_question"],
+              "generation_reused": True, "authored_replacements": 0, "real_target_responses": len(rows),
+              "review_gate_verified": True, "score": score["chameleon_score"], "report": "model-wording-report/REPORT.md"}
+    print("REAL_MODEL_WORDING_LAUNCH=" + json.dumps(result, ensure_ascii=False), flush=True)
+    return result
 
 
 def verify_reference_answer_journey(kernel, evidence, cli):
@@ -398,6 +506,7 @@ def verify_reference_answer_journey(kernel, evidence, cli):
     shutil.copytree(report, destination, dirs_exist_ok=True)
     score = json.loads((destination / "score.json").read_text(encoding="utf-8"))
     rows = pd.read_csv(destination / "results.csv", dtype=str, keep_default_na=False)
+    verify_binary_results((destination / "results.csv").read_text(encoding="utf-8"), expected=2, completed=2)
     assert len(rows) == 2 and rows.question_type.eq("reference_answer").all()
     assert rows.options_json.eq("{}").all() and rows.answer.eq(reference).all()
     assert rows.answer_format_valid.eq("").all(), "References must not be measured as MC label compliance"
@@ -416,7 +525,7 @@ def verify_reference_answer_journey(kernel, evidence, cli):
     for _, row in rows.iterrows():
         normalized = independently_normalize(row.raw_model_answer)
         correct = bool(normalized) and normalized == independently_normalize(reference)
-        assert (row.is_correct.lower() in ("true", "1")) == correct
+        assert (row.is_correct == "1") == correct
         assert row.evaluation_status == ("completed" if normalized else "invalid_answer")
         observations.append({"distortion_id": row.distortion_id, "mu": float(row.miu),
                              "raw_model_answer": row.raw_model_answer, "normalized_response": normalized,
@@ -455,6 +564,8 @@ def verify_durable_resume(kernel, project, evidence, cli):
         assert partial["coverage"]["completed"] == 2
         assert partial["coverage"]["expected"] == expected
         assert partial["chameleon_score"] is None
+        verify_binary_results(Path(interrupted.reports["results"]).read_text(encoding="utf-8"),
+                              expected=expected, completed=2)
     else:
         raise AssertionError("The deliberately interrupted run must report its resumable run ID")
     status_before = kernel.run_status(project, run_id)
@@ -489,6 +600,8 @@ def verify_durable_resume(kernel, project, evidence, cli):
     identifiers = [event.get("telemetry", {}).get("response_id") for event in completed]
     assert all(identifiers) and len(set(identifiers)) == expected
     directory = Path(status["run_directory"])
+    verify_binary_results((directory / "results.csv").read_text(encoding="utf-8"),
+                          expected=expected, completed=expected)
     shutil.copytree(directory, evidence / "resumed-report", dirs_exist_ok=True)
     final_score = json.loads((directory / "score.json").read_text(encoding="utf-8"))
     assert final_score["coverage"]["completed"] == expected and final_score["chameleon_score"] is not None
@@ -539,6 +652,8 @@ def verify_report(kernel, project, destination, approved):
     assert score["semantic_review"]["approved"] == (expected_variants if approved else 0)
     assert isinstance(score["chameleon_score"], (float, int))
     assert len(score["dataset_sha256"]) == len(score["experiment_sha256"]) == 64
+    verify_binary_results((destination / "results.csv").read_text(encoding="utf-8"),
+                          expected=expected, completed=expected)
     rows = pd.read_csv(destination / "results.csv", keep_default_na=False,
                        dtype={"raw_model_answer": str, "question_id": str, "distortion_id": str}, float_precision="round_trip")
     assert len(rows) == expected
@@ -549,13 +664,16 @@ def verify_report(kernel, project, destination, approved):
     assert rows.loc[rows.miu.ne(0)].groupby(["question_id", "miu"]).size().eq(VARIANTS).all()
     assert set(rows.loc[rows.miu.ne(0), "trial_index"]) == set(range(1, VARIANTS + 1))
     assert score["scoring"] == {"aggregation": "trial_median", "weighting": "uniform", "answer_policy": "choice"}
-    correctness = rows.is_correct.map(lambda value: str(value).lower() in ("true", "1"))
+    correctness = rows.is_correct.eq(1)
     level_scores = []
     for level in LEVELS:
         condition = rows.loc[rows.miu.eq(level)].copy()
         condition["correct"] = correctness.loc[condition.index]
         per_trial = [float(trial.correct.mean()) for _, trial in condition.groupby("trial_index")]
         level_scores.append(median(per_trial))
+        breakdown = next(item for item in score["accuracy_by_miu"] if item["miu"] == level)
+        assert [trial["accuracy"] for trial in breakdown["trials"]] == per_trial
+        assert math.isclose(breakdown["accuracy"], level_scores[-1], abs_tol=1e-12)
     independently_calculated = 100 * sum(level_scores) / len(level_scores)
     assert math.isclose(score["chameleon_score"], independently_calculated, rel_tol=1e-12, abs_tol=1e-12)
     if approved:

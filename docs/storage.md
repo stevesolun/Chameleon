@@ -38,6 +38,13 @@ The run's `final_report/REPORT.md` links to its CSV evidence and accompanies
 existing integrations. Keep the complete run directory to preserve relative
 links, input snapshots, journals and report evidence when copying or sharing it.
 
+Markdown is saved automatically. Running
+`chameleon report -p first-run --run RUN_ID --markdown --pdf` also saves
+`final_report/REPORT.pdf`. Resuming the run clears any older generated PDF when
+the report changes. Export it again for the new score. In the dashboard, choose
+**Prepare PDF** in **Results** to include the current PDF in the ZIP or
+download it separately. Exports use saved data and make no model requests.
+
 ## Save keys in the dashboard
 
 1. Open **Encrypted API key storage** in the sidebar.

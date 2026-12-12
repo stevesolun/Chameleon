@@ -161,6 +161,73 @@ class TestUIInputs(unittest.TestCase):
                 self.assertEqual(set(archive.namelist()), names)
                 self.assertNotIn(b"private", b"".join(archive.read(name) for name in archive.namelist()))
 
+    def test_pdf_download_is_on_demand_bound_to_run_and_matches_zip(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, Mock, patch
+        from chameleon.ui import _report_downloads
+        renderer = Mock(side_effect=[b"%PDF-1.7 first", b"%PDF-1.7 resumed"])
+        st = MagicMock(session_state={})
+        markdown, pdf, archive = st.columns.return_value = [MagicMock() for _ in range(3)]
+        slot = pdf.empty.return_value
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+                "sys.modules", {"chameleon.pdf_report": SimpleNamespace(render_pdf=renderer)}):
+            directory = Path(folder) / "run ?"
+            directory.mkdir()
+            (directory / "score.json").write_text('{"chameleon_score": null}')
+            (directory / "REPORT.md").write_bytes("# Chameleon μ".encode())
+            (directory / "final_report").mkdir()
+            (directory / "final_report" / "REPORT.pdf").write_bytes(b"stale")
+            slot.button.return_value = False
+            _report_downloads(st, directory, "my/project")
+            renderer.assert_not_called()
+            self.assertEqual(markdown.download_button.call_args.args[1], "# Chameleon μ".encode())
+            self.assertRegex(markdown.download_button.call_args.args[2], r"^[A-Za-z0-9_.-]+\.md$")
+            with zipfile.ZipFile(io.BytesIO(archive.download_button.call_args.args[1])) as bundle:
+                self.assertNotIn("final_report/REPORT.pdf", bundle.namelist())
+
+            slot.button.return_value = True
+            _report_downloads(st, directory, "my/project")
+            _report_downloads(st, directory, "my/project")
+            renderer.assert_called_once_with(directory)
+            self.assertEqual(slot.download_button.call_args.args[1], b"%PDF-1.7 first")
+            with zipfile.ZipFile(io.BytesIO(archive.download_button.call_args.args[1])) as bundle:
+                self.assertEqual(bundle.read("final_report/REPORT.pdf"), b"%PDF-1.7 first")
+
+            (directory / "score.json").write_text('{"chameleon_score": 100}')
+            _report_downloads(st, directory, "my/project")
+            self.assertEqual(slot.download_button.call_args.args[1], b"%PDF-1.7 resumed")
+            other = Path(folder) / "second-run"
+            other.mkdir()
+            (other / "REPORT.md").write_bytes(b"Another report")
+            (other / "score.json").write_bytes(b"{}")
+            slot.button.return_value = False
+            slot.download_button.reset_mock()
+            _report_downloads(st, other, "my/project")
+            slot.download_button.assert_not_called()
+            self.assertNotIn("_prepared_report_pdf", st.session_state)
+
+    def test_pdf_failure_keeps_markdown_and_archive_available_without_leaking_errors(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, Mock, patch
+        from chameleon.ui import _report_downloads
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            (directory / "score.json").write_text("{}")
+            (directory / "REPORT.md").write_text("Report")
+            for error in (ImportError("private-library-detail"), ValueError("private-report-detail")):
+                with self.subTest(error=error), patch.dict("sys.modules", {
+                        "chameleon.pdf_report": SimpleNamespace(render_pdf=Mock(side_effect=error))}):
+                    st = MagicMock(session_state={})
+                    markdown, pdf, archive = st.columns.return_value = [MagicMock() for _ in range(3)]
+                    pdf.empty.return_value.button.return_value = True
+                    _report_downloads(st, directory, "project")
+                    st.error.assert_called_once()
+                    self.assertNotIn("private", st.error.call_args.args[0])
+                    markdown.download_button.assert_called_once()
+                    archive.download_button.assert_called_once()
+                    pdf.empty.return_value.download_button.assert_not_called()
+                    self.assertEqual(st.session_state, {})
+
     def test_archive_rejects_linked_final_report_parent_and_report_picker_uses_root(self):
         from chameleon.ui import report_archive, saved_report_paths
         with tempfile.TemporaryDirectory() as directory:

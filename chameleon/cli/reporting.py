@@ -2,7 +2,9 @@
 
 import csv
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
 
@@ -152,6 +154,89 @@ def execution_observer(*, quiet=False):
     return observe, state
 
 
+def prepare_exports(args):
+    """Check optional dependencies and explicit destinations before inference."""
+    requested = {}
+    for kind, suffixes in (("markdown", (".md", ".markdown")), ("pdf", (".pdf",))):
+        option = getattr(args, kind, None)
+        if option is None:
+            continue
+        path = None if option is True else Path(option).expanduser()
+        if path is not None:
+            if path.suffix.lower() not in suffixes:
+                raise ValueError(f"--{kind} needs a {suffixes[0]} filename.")
+            if path.exists() or path.is_symlink():
+                raise ValueError(f"Choose a new --{kind} file. Refusing to overwrite {_safe(path)}.")
+            path.parent.mkdir(parents=True, exist_ok=True)
+        requested[kind] = path
+    if "pdf" in requested:
+        from chameleon.pdf_report import check_pdf_support
+        check_pdf_support()
+    return requested
+
+
+def _save_pdf(path, data):
+    """Atomically refresh only the managed PDF, without following a linked destination."""
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+        raise ValueError("The managed PDF destination must be an ordinary, unlinked file.")
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def export_reports(project, directory, requested):
+    """Export an existing run under the same lock as evaluation and resume."""
+    if not requested:
+        return {}
+    from chameleon.operations import project_mutation
+    directory = Path(directory)
+    if directory.is_file():
+        directory = directory.parent
+    saved = {}
+    with project_mutation(project):
+        directory.resolve().relative_to(project.results_dir.resolve())
+        final = directory / "final_report"
+        if final.is_symlink():
+            raise ValueError("The final report directory cannot be a symbolic link.")
+        if "pdf" in requested:
+            from chameleon.pdf_report import render_pdf
+            try:
+                pdf = render_pdf(directory)
+            except (ImportError, ValueError, OSError):
+                raise
+            except Exception as exc:
+                raise ValueError("PDF rendering failed. Check the saved report and PDF installation.") from exc
+        if "markdown" in requested:
+            # A standalone copy uses the root version without relative evidence
+            # links, which would break when moved outside the run directory.
+            source = directory / "REPORT.md"
+            destination = requested["markdown"]
+            if destination is None and (final / "REPORT.md").is_file():
+                source = final / "REPORT.md"
+            if source.is_symlink() or not source.is_file() or source.stat().st_nlink != 1:
+                raise ValueError("The saved Markdown report must be an ordinary, unlinked file.")
+            if destination is not None:
+                with destination.open("xb") as stream:
+                    stream.write(source.read_bytes())
+            saved["markdown"] = str(destination or source)
+        if "pdf" in requested:
+            destination = requested["pdf"]
+            if destination is None:
+                final.mkdir(exist_ok=True)
+                destination = final / "REPORT.pdf"
+                _save_pdf(destination, pdf)
+            else:
+                with destination.open("xb") as stream:
+                    stream.write(pdf)
+            saved["pdf"] = str(destination)
+    return saved
+
+
 def read_report(directory):
     directory = Path(directory)
     if directory.is_file():
@@ -168,7 +253,7 @@ def read_report(directory):
     return summary, failures
 
 
-def render_report(directory, *, json_output=False, failure_limit=10):
+def render_report(directory, *, json_output=False, failure_limit=10, exports=None):
     """Return a terminal report without requiring Rich or a graphical display."""
     if failure_limit < 0:
         raise ValueError("--failures must be zero or greater.")
@@ -177,7 +262,10 @@ def render_report(directory, *, json_output=False, failure_limit=10):
         directory = directory.parent
     summary, failures = read_report(directory)
     if json_output:
-        return json.dumps({"run_directory": str(directory), "summary": summary, "failures": failures}, indent=2, ensure_ascii=False, allow_nan=False)
+        document = {"run_directory": str(directory), "summary": summary, "failures": failures}
+        if exports:
+            document["exports"] = exports
+        return json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False)
     score = summary.get("chameleon_score")
     interval = summary.get("confidence_interval_95")
     coverage = summary.get("coverage", {})
@@ -287,4 +375,6 @@ def render_report(directory, *, json_output=False, failure_limit=10):
     journals = [name for name in ("run.json", "events.jsonl", "inputs.csv", "estimate.json") if (directory / name).is_file()]
     if journals:
         lines.append("  " + " | ".join(journals))
+    for kind, path in (exports or {}).items():
+        lines.append(f"{'PDF' if kind == 'pdf' else 'Markdown'} report: {_safe(path)}")
     return "\n".join(lines)

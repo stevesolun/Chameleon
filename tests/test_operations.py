@@ -12,7 +12,7 @@ from unittest.mock import patch
 from chameleon.kernel import BenchmarkKernel
 from chameleon.models.providers import TargetAdapter
 from chameleon.operations import (continue_operation, list_operations, operation_events,
-                                  operation_status, request_pause, start_operation, wait_operation,
+                                  operation_status, project_mutation, request_pause, start_operation, wait_operation,
                                   validate_continuation)
 from chameleon.runs import RunBusyError
 from tests.test_kernel import questions, variants
@@ -32,6 +32,64 @@ class OperationTests(unittest.TestCase):
         state = wait_operation(self.project, operation["operation_id"], timeout=10)
         self.assertFalse(state["active_lock"], state)
         return state
+
+    def test_polling_during_manifest_replacement_waits_for_matching_event(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from chameleon.runs import _atomic_json
+
+        allow_answer, replaced, publish = threading.Event(), threading.Event(), threading.Event()
+        reading, returned = threading.Event(), threading.Event()
+
+        def answer(*args):
+            self.assertTrue(allow_answer.wait(5))
+            return "B"
+
+        def hold_publication(path, manifest):
+            _atomic_json(path, manifest)
+            if manifest["status"] == "completed":
+                replaced.set()
+                self.assertTrue(publish.wait(5))
+
+        def poll(operation_id):
+            reading.set()
+            snapshot = operation_status(self.project, operation_id)
+            returned.set()
+            return snapshot, operation_events(self.project, operation_id)
+
+        with patch("chameleon.operations._atomic_json", side_effect=hold_publication), ThreadPoolExecutor(1) as pool:
+            launched = start_operation(self.kernel, self.project, stage="evaluation", answer_fn=answer)
+            allow_answer.set()
+            try:
+                self.assertTrue(replaced.wait(5))
+                polling = pool.submit(poll, launched["operation_id"])
+                self.assertTrue(reading.wait(5))
+                self.assertFalse(returned.wait(.1), "Exposed a state before its journal entry was durable")
+            finally:
+                publish.set()
+            snapshot, events = polling.result(timeout=5)
+            self.assertEqual(snapshot["status"], "completed")
+            self.assertEqual(events[-1]["event"], snapshot["status"])
+            self.assertEqual(self.finished(launched)["status"], "completed")
+
+    def test_launch_status_error_does_not_release_a_running_workers_lock(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def answer(*args):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return "B"
+
+        with patch("chameleon.operations.operation_status", side_effect=OSError("Status temporarily unavailable")):
+            with self.assertRaisesRegex(OSError, "Status temporarily unavailable"):
+                start_operation(self.kernel, self.project, stage="evaluation", answer_fn=answer)
+        try:
+            self.assertTrue(entered.wait(5))
+            with self.assertRaises(RunBusyError), project_mutation(self.project):
+                self.fail("Another writer entered during inference")
+        finally:
+            release.set()
+            finished = self.finished(operation_status(self.project))
+        self.assertEqual(finished["status"], "completed")
 
     def test_pause_waits_inflight_commit_continue_skips_saved_invalid_response(self):
         entered, release = threading.Event(), threading.Event()
@@ -276,25 +334,26 @@ raise RuntimeError("Worker did not commit")
         with self.assertRaisesRegex(ValueError, "manifest is invalid"):
             operation_status(self.project, ready["operation_id"])
 
-    def test_operation_manifest_and_events_hardlinks_are_rejected(self):
+    def test_operation_manifest_and_events_links_are_rejected(self):
+        import os
         ready = self.finished(start_operation(self.kernel, self.project))
         directory = Path(ready["operation_directory"])
         for filename in ("operation.json", "events.jsonl"):
-            with self.subTest(filename=filename):
-                path = directory / filename
-                backup = path.read_bytes()
-                outside = Path(self.temporary.name) / (filename + ".external")
-                outside.write_bytes(backup)
-                path.unlink()
-                import os
-                os.link(outside, path)
-                with self.assertRaisesRegex(ValueError, "hard links"):
-                    operation_status(self.project, ready["operation_id"])
-                with self.assertRaisesRegex(ValueError, "hard links"):
-                    operation_events(self.project, ready["operation_id"])
-                self.assertEqual(outside.read_bytes(), backup)
-                path.unlink()
-                path.write_bytes(backup)
+            path = directory / filename
+            backup = path.read_bytes()
+            outside = Path(self.temporary.name) / (filename + ".external")
+            outside.write_bytes(backup)
+            for link in (os.link, os.symlink):
+                with self.subTest(filename=filename, link=link.__name__):
+                    path.unlink()
+                    link(outside, path)
+                    with self.assertRaisesRegex(ValueError, "symbolic or hard links"):
+                        operation_status(self.project, ready["operation_id"])
+                    with self.assertRaisesRegex(ValueError, "symbolic or hard links"):
+                        operation_events(self.project, ready["operation_id"])
+                    self.assertEqual(outside.read_bytes(), backup)
+                    path.unlink()
+                    path.write_bytes(backup)
 
     def test_changed_reviewed_inputs_fail_readonly_continuation_before_any_diagnostic(self):
         def failed(*args):

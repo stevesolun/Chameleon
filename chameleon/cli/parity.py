@@ -131,14 +131,15 @@ def cmd_review(args):
 
 
 def cmd_report(args):
-    from chameleon.cli.reporting import render_report
+    from chameleon.cli.reporting import export_reports, prepare_exports, render_report
     try:
         kernel, project = _project(args)
         report = kernel.latest_report(project, run=args.run)
         directory = report.get("score", report.get("report")) if isinstance(report, dict) else report
-        print(render_report(directory, json_output=args.json, failure_limit=args.failures))
+        saved = export_reports(project, directory, prepare_exports(args))
+        print(render_report(directory, json_output=args.json, failure_limit=args.failures, exports=saved))
         return 0
-    except (ValueError, TypeError, OSError, NotImplementedError, ValidationError) as exc:
+    except (ImportError, ValueError, TypeError, OSError, RuntimeError, ValidationError) as exc:
         print(f"Could not show report. {exc}", file=sys.stderr)
         return 1
 

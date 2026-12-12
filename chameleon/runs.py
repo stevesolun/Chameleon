@@ -162,14 +162,33 @@ def run_directory(project, run_id=None, *, kind="evaluation"):
     return path
 
 
+def _safe_report_paths(directory):
+    """Validate both the run-level exports and the portable report folder."""
+    final = directory / "final_report"
+    if directory.is_symlink() or final.is_symlink() or (final.exists() and not final.is_dir()):
+        raise ValueError("Report directories must be ordinary directories, not symbolic links.")
+    for name in ("score.json", "results.csv", "REPORT.md", "failures.csv",
+                 "final_report/REPORT.md", "final_report/score.json", "final_report/REPORT.pdf"):
+        try:
+            info = (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        if info.st_nlink > 1 or not stat.S_ISREG(info.st_mode):
+            raise ValueError("Report artifacts cannot be symbolic links, hard links or special files.")
+
+
 def _safe_artifacts(directory):
     if directory.is_symlink() or directory.parent.is_symlink() or directory.parent.parent.is_symlink():
         raise ValueError("A run directory cannot be a symbolic link.")
+    _safe_report_paths(directory)
     for name in ("run.json", "inputs.csv", "events.jsonl", "estimate.json", ".writer.lock",
-                 "score.json", "results.csv", "REPORT.md", "failures.csv",
                  "generation_run.json", "generation_events.jsonl", "generation_estimate.json", "connection_checks.json"):
         path = directory / name
-        if path.is_symlink() or (path.exists() and (path.stat().st_nlink != 1 or not stat.S_ISREG(path.stat().st_mode))):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if info.st_nlink > 1 or not stat.S_ISREG(info.st_mode):
             raise ValueError("Run artifacts cannot be symbolic links, hard links or special files.")
 
 

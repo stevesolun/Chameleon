@@ -89,7 +89,11 @@ def _paths(project, operation_id=None):
         raise ValueError("Operation storage cannot use symbolic links.")
     for name in ("operation.json", "events.jsonl"):
         path = directory / name
-        if path.is_symlink() or (path.exists() and (path.stat().st_nlink != 1 or not stat.S_ISREG(path.stat().st_mode))):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
             raise ValueError("Operation artifacts cannot use symbolic or hard links.")
     return directory
 
@@ -113,6 +117,7 @@ def _state_lock(project):
 
 
 def _read(project, operation_id):
+    """Read while holding the state lock, including the link-count checks."""
     path = _paths(project, operation_id) / "operation.json"
     if not path.is_file():
         raise FileNotFoundError("No saved operation exists with that ID.")
@@ -181,7 +186,12 @@ def operation_status(project, operation_id=None):
     operation_id = operation_id or _latest_id(project)
     if operation_id is None:
         return None
-    manifest = _read(project, operation_id)
+    # Atomic replacement can unlink the old inode between open and fstat.
+    # Read under the same lock as publication so a legitimate snapshot always
+    # has exactly one link, and its matching event is already durable.
+    with _state_lock(project):
+        manifest = _read(project, operation_id)
+        directory = _paths(project) / operation_id
     lock = _RunLock(_paths(project) / ".writer.lock")
     try:
         lock.acquire()
@@ -216,7 +226,7 @@ def operation_status(project, operation_id=None):
             lock.close()
     return {**manifest, "active_worker": active, "active_lock": locked,
             "can_continue": not active and manifest["status"] in {"paused", "failed", "needs_review"},
-            "operation_directory": str(_paths(project, operation_id))}
+            "operation_directory": str(directory)}
 
 
 def list_operations(project):
@@ -227,7 +237,8 @@ def list_operations(project):
 def operation_events(project, operation_id, limit=100):
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError("Event limit must be a positive integer.")
-    path = _paths(project, operation_id) / "events.jsonl"
+    with _state_lock(project):
+        path = _paths(project, operation_id) / "events.jsonl"
     if not path.is_file():
         return []
     # Tail reading keeps a polling dashboard independent of the total run size.
@@ -269,13 +280,15 @@ class _Control:
         self.project, self.operation_id = project, operation_id
 
     def checkpoint(self):
-        if _read(self.project, self.operation_id).get("pause_requested"):
-            raise PauseRequested()
+        with _state_lock(self.project):
+            if _read(self.project, self.operation_id).get("pause_requested"):
+                raise PauseRequested()
 
     @property
     def cost_estimate(self):
         """Return a detached copy of the accepted quote for generation journals."""
-        return _read(self.project, self.operation_id).get("cost_estimate")
+        with _state_lock(self.project):
+            return _read(self.project, self.operation_id).get("cost_estimate")
 
     def observe(self, event):
         with _state_lock(self.project):
@@ -346,7 +359,8 @@ This read-only preflight does not unlock credentials or call a provider.
 """
     kwargs = _runtime_kwargs(runtime_kwargs)
     with project_mutation(project):
-        previous = _read(project, operation_id)
+        with _state_lock(project):
+            previous = _read(project, operation_id)
         stage = stage or ("evaluation" if previous["status"] == "needs_review" else previous["stage"])
         advancing = previous["status"] == "needs_review" and stage == "evaluation"
         if stage not in {"generation", "evaluation"} or previous["status"] == "completed" or (stage != previous["stage"] and not advancing):
@@ -455,10 +469,12 @@ def _begin(kernel, project, operation_id, stage, kwargs):
         worker = threading.Thread(target=_work, args=(kernel, project, operation_id, stage, kwargs, writer),
                                   name="chameleon-" + operation_id, daemon=True)
         worker.start()
-        return operation_status(project, operation_id)
     except BaseException:
         writer.close()
         raise
+    # Once started, only the worker may release its lock. A transient read
+    # error in the caller must not allow another worker to start concurrently.
+    return operation_status(project, operation_id)
 
 
 def _work(kernel, project, operation_id, stage, kwargs, writer):

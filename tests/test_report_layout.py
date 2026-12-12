@@ -2,6 +2,7 @@
 
 import csv
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +16,47 @@ from tests.test_scoring_v2 import results
 
 
 class ReportLayoutTests(unittest.TestCase):
+    def test_resuming_invalidates_only_the_generated_pdf(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            partial = results()
+            partial.loc[1, "evaluation_status"] = "request_failed"
+            paths = write_benchmark_report(partial, root)
+            previous = paths["final_report"].parent / "REPORT.pdf"
+            previous.write_bytes(b"old provisional PDF")
+            notes = previous.with_name("notes.pdf")
+            notes.write_bytes(b"user notes")
+            write_benchmark_report(results(), root)
+            self.assertFalse(previous.exists())
+            self.assertEqual(notes.read_bytes(), b"user notes")
+            self.assertIsNotNone(json.loads(paths["final_score"].read_text())["chameleon_score"])
+
+    def test_linked_report_destination_cannot_overwrite_another_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = root / "protected"
+            outside.mkdir()
+            protected = outside / "REPORT.md"
+            protected.write_text("original")
+            run = root / "run"
+            run.mkdir()
+            final = run / "final_report"
+            final.mkdir()
+            os.link(protected, final / "REPORT.md")
+            with self.assertRaisesRegex(ValueError, "hard links"):
+                write_benchmark_report(results(), run)
+            self.assertEqual(protected.read_text(), "original")
+            (final / "REPORT.md").unlink()
+            final.rmdir()
+            try:
+                final.symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"Directory symlinks unavailable: {exc}")
+            with self.assertRaisesRegex(ValueError, "symbolic"):
+                write_benchmark_report(results(), run)
+            self.assertEqual(protected.read_text(), "original")
+            self.assertFalse((run / "results.csv").exists())
+
     def test_binary_rows_preserve_coordinates_and_missing_requests(self):
         data = results()
         data.loc[1, "evaluation_status"] = "request_failed"

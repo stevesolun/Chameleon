@@ -97,6 +97,45 @@ def test_local_presets_are_editable_and_docker_substitution_is_explicit(launch_w
     assert not app.exception
 
 
+def test_operation_transition_cleans_unmounted_keys_without_stale_widget_tree(tmp_path, monkeypatch):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+    import chameleon.operations
+
+    connection = {"provider": "openai-compatible", "model": "fixture", "base_url": "http://localhost:8080/v1", "api_key_env": None}
+    record = {"operation_id": "generation", "status": "needs_review", "stage": "generation",
+              "configuration": connection, "progress": {}}
+    monkeypatch.setattr(chameleon.operations, "operation_status", lambda *args, **kwargs: dict(record))
+    script = '''
+from pathlib import Path
+from types import SimpleNamespace
+import streamlit as st
+from chameleon.ui import _operation_panel
+
+class Kernel:
+    def get_settings(self, project):
+        return {"target": {"provider": "openai-compatible", "model": "fixture", "base_url": "http://localhost:8080/v1", "api_key_env": None}}
+    def load_variants(self, project):
+        raise ValueError("review pending")
+
+project = SimpleNamespace(config=SimpleNamespace(project_name="transition"), project_dir=Path(PROJECT_DIRECTORY))
+_operation_panel(st, Kernel(), project)
+st.text_input("Outside operation", key="outside")
+'''.replace("PROJECT_DIRECTORY", repr(str(tmp_path)))
+    app = AppTest.from_string(script).run(timeout=30)
+    key_field = next(item for item in app.text_input if item.label == "Operation API key")
+    key_field.set_value("fixture-transient-secret").run(timeout=30)
+    # A fast worker can finish between complete app renders, skipping the active
+    # UI state. The old fragment must not retain a now-cleaned password widget.
+    record.update(operation_id="evaluation", status="completed", stage="evaluation")
+    app.run(timeout=30)
+    app.run(timeout=30)
+    assert not app.exception
+    assert not any(item.label == "Operation API key" for item in app.text_input)
+    assert not any(value == "fixture-transient-secret" for value in app.session_state.filtered_state.values())
+    assert app.text_input(key="outside").value == ""
+
+
 def test_launch_requires_current_probe_estimate_and_reviewed_configuration(launch_wizard, monkeypatch):
     app, directory = launch_wizard
     probes, launches = [], []

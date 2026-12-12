@@ -103,7 +103,7 @@ class CliJourneyTests(unittest.TestCase):
         self.assertEqual(probes.call_count, 2)
         self.assertEqual(generator.call_count, 2)
         target.assert_not_called()
-        self.assertIn(str(self.projects), launched["continue_command"])
+        self.assertIn(str(self.projects.resolve()), launched["continue_command"])
         self.assertIsNotNone(launched["operation"]["cost_estimate"])
         with patch("chameleon.preflight.check_connection") as probes:
             code, output, error = self.invoke("continue", "-p", "run", "--yes", "--json")
@@ -185,7 +185,7 @@ class CliJourneyTests(unittest.TestCase):
              patch("chameleon.distortion.generator.create_target_adapter", return_value=TargetAdapter({}, complete_fn=lambda _: "What is the sum of two and two?")):
             output = self.ok("workflow", "-p", "run")
         self.assertIn("Review the variants", output)
-        self.assertIn(str(self.projects), output)
+        self.assertIn(str(self.projects.resolve()), output)
         self.approve()
         self.ok("settings", "-p", "run", "--answer-format", "strict")
         with patch("chameleon.preflight.check_connection") as probes:

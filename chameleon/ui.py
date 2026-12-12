@@ -80,7 +80,19 @@ def validate_reviewed_variants(project, data, question_ids=None):
     return BenchmarkKernel(project.project_dir.parent).validate_variants(project, data, question_ids)
 
 
-def report_archive(directory):
+def _run_file(directory, name):
+    """Only offer regular files belonging to this run, including nested reports."""
+    path = directory / name
+    parents = list(path.parents)[:len(Path(name).parts)]
+    if any(parent.is_symlink() for parent in parents) or path.is_symlink() or not path.is_file():
+        return None
+    try:
+        return path if path.stat().st_nlink == 1 else None
+    except FileNotFoundError:
+        return None
+
+
+def report_archive(directory, *, pdf=None):
     """Make a download of one run's public result files, never project credentials."""
     directory = Path(directory)
     archive = io.BytesIO()
@@ -89,18 +101,77 @@ def report_archive(directory):
                      "run.json", "inputs.csv", "events.jsonl", "estimate.json",
                      "generation_run.json", "generation_events.jsonl", "generation_estimate.json",
                      "connection_checks.json", "final_report/REPORT.md", "final_report/score.json"):
-            path = directory / name
-            # A nested allowlisted filename must not traverse a linked parent.
-            parents = [path, *list(path.parents)[:len(Path(name).parts) - 1]]
-            if path.is_file() and not any(part.is_symlink() for part in parents):
+            path = _run_file(directory, name)
+            if path is not None:
                 bundle.writestr(name, path.read_bytes())
+        # Only include bytes prepared for this revision. A PDF left on disk by
+        # an earlier, interrupted evaluation can describe an obsolete score.
+        if pdf is not None:
+            bundle.writestr("final_report/REPORT.pdf", pdf)
     return archive.getvalue()
 
 
 def saved_report_paths(directory):
     """Select each run root once, keeping its sibling data and evidence files."""
-    return sorted((path for path in Path(directory).rglob("REPORT.md") if path.parent.name != "final_report"),
+    return sorted((path for path in Path(directory).rglob("REPORT.md")
+                   if path.parent.name != "final_report" and _run_file(path.parent, path.name) is not None),
                   key=lambda path: path.stat().st_mtime_ns, reverse=True)
+
+
+def _pdf_revision(directory):
+    """Invalidate prepared bytes if a prospective resume changes the report."""
+    revision = [str(directory.resolve())]
+    for name in ("score.json", "failures.csv", "REPORT.md"):
+        path = _run_file(directory, name)
+        if path is None:
+            if name == "failures.csv" and not (directory / name).exists() and not (directory / name).is_symlink():
+                revision.append(None)
+                continue
+            return None
+        info = path.stat()
+        revision.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+    return tuple(revision)
+
+
+def _report_downloads(st, directory, project_name):
+    """Prepare a PDF on demand and keep only the active report in this session."""
+    stem = re.sub(r"[^A-Za-z0-9_.-]", "_", f"chameleon_{project_name}_{directory.name}")[:180]
+    revision = _pdf_revision(directory)
+    cache_key = "_prepared_report_pdf"
+    cached = st.session_state.get(cache_key)
+    if cached and cached[0] != revision:
+        st.session_state.pop(cache_key, None)
+        cached = None
+    pdf = cached[1] if cached else None
+    markdown_column, pdf_column, archive_column = st.columns(3)
+    markdown = _run_file(directory, "REPORT.md")
+    if markdown is not None:
+        markdown_column.download_button("Download Markdown", markdown.read_bytes(), f"{stem}.md", "text/markdown")
+    slot = pdf_column.empty()
+    if pdf is None and slot.button("Prepare PDF", disabled=revision is None,
+                                   help="Build a printable report locally from this run's saved score and failures."):
+        try:
+            from chameleon.pdf_report import render_pdf
+            with st.spinner("Preparing PDF…"):
+                rendered = render_pdf(directory)
+            if _pdf_revision(directory) != revision:
+                st.warning("This run changed while the PDF was being prepared. Prepare it again for the updated results.")
+            else:
+                pdf = rendered
+                st.session_state[cache_key] = (revision, pdf)
+        except ImportError:
+            st.error("PDF support is unavailable. Install chameleon-eval[pdf] and restart the dashboard.")
+        except Exception:
+            # Avoid exposing local paths, document contents or library diagnostics.
+            st.error("Could not prepare the PDF. Check that the saved score and failures are readable. Markdown and the run archive are still available.")
+    if pdf is not None:
+        slot.download_button("Download PDF", pdf, f"{stem}.pdf", "application/pdf")
+    archive_column.download_button("Download complete run", report_archive(directory, pdf=pdf),
+                                   f"{stem}.zip", "application/zip")
+    if revision is None:
+        st.caption("A saved score is required for PDF export.")
+    elif pdf is not None:
+        st.caption("The complete run ZIP includes this PDF, the Markdown report and the underlying data.")
 
 
 def display_money(value, currency="USD"):
@@ -913,6 +984,12 @@ def _operation_panel(st, kernel, project):
     from chameleon.operations import operation_status, request_pause, continue_operation
     from dotenv import dotenv_values
 
+    # The first call belongs to an already-full script render. Only later
+    # timer/widget fragment calls need to refresh the rest of the page.
+    # Interrupting the first call with another full rerun can leave a stale
+    # fragment widget tree after Streamlit cleans its unmounted secret inputs.
+    initial_render = True
+
     @st.fragment(run_every=2)
     def render():
         try:
@@ -927,7 +1004,7 @@ def _operation_panel(st, kernel, project):
         marker = f"operation_seen_{project.config.project_name}"
         previous = st.session_state.get(marker)
         st.session_state[marker] = (operation_id, status)
-        if previous and previous != (operation_id, status) and status not in ("active", "pausing"):
+        if not initial_render and previous and previous != (operation_id, status) and status not in ("active", "pausing"):
             st.rerun()
         st.subheader("Live benchmark operation")
         st.write(f"Operation status: **{status}** · Stage: **{stage}**")
@@ -991,6 +1068,7 @@ def _operation_panel(st, kernel, project):
         if status == "completed":
             st.success("Run saved. Open Results for the score, coverage, and failures.")
     render()
+    initial_render = False
 
 
 def main():
@@ -1759,10 +1837,18 @@ def main():
                     st.markdown(legacy.read_text(encoding="utf-8"))
             else:
                 chosen = st.selectbox("Saved run", reports, format_func=lambda p: str(p.parent.relative_to(project.results_dir)))
-                st.download_button("Download complete run", report_archive(chosen.parent), f"{project.config.project_name}_{chosen.parent.name}.zip", "application/zip")
-                score = chosen.parent / "score.json"
-                if score.is_file():
-                    summary = json.loads(score.read_text(encoding="utf-8"))
+                _report_downloads(st, chosen.parent, project.config.project_name)
+                score = _run_file(chosen.parent, "score.json")
+                summary = None
+                if score is not None:
+                    try:
+                        summary = json.loads(score.read_text(encoding="utf-8"))
+                        if not isinstance(summary, dict):
+                            raise ValueError
+                    except (OSError, ValueError):
+                        summary = None
+                        st.error("The saved score could not be read. The Markdown report and run archive are still available.")
+                if summary is not None:
                     metric_columns = st.columns(4)
                     headline = summary.get("chameleon_score")
                     baseline = summary.get("baseline_accuracy")
@@ -1789,10 +1875,18 @@ def main():
                         st.json(summary["experimental_design"], expanded=False)
                     if summary.get("accuracy_by_condition"):
                         st.dataframe(pd.DataFrame(summary["accuracy_by_condition"]), hide_index=True, use_container_width=True)
+                    question_types = summary.get("question_types", {})
+                    has_choices = not question_types or question_types.get("multiple_choice", 0) > 0
                     if summary.get("accuracy_by_miu"):
                         st.subheader("Accuracy and score contribution at each μ")
                         reported_scoring = summary.get("scoring", {})
-                        st.caption(f"Saved method: {reported_scoring.get('aggregation', 'legacy mean')} · μ weighting: {reported_scoring.get('weighting', 'legacy severity')} · answer matching: {reported_scoring.get('answer_policy', 'legacy strict')}.")
+                        method = f"Saved method: {reported_scoring.get('aggregation', 'legacy mean')} · μ weighting: {reported_scoring.get('weighting', 'legacy severity')}"
+                        if has_choices:
+                            method += f" · Multiple-choice matching: {reported_scoring.get('answer_policy', 'legacy strict')}"
+                        st.caption(method)
+                        if question_types.get("reference_answer"):
+                            rule = summary.get("answer_rules", {}).get("reference_answer", "Normalized exact match.")
+                            st.caption(f"Reference-answer matching: {rule}")
                         st.latex(r"\mathrm{Chameleon\ Score}=100\,\frac{\sum_{\mu}w_{\mu}A_{\mu}}{\sum_{\mu}w_{\mu}}")
                         st.caption("Aμ is the saved aggregation at that μ. The baseline uses one answer per question. Each weighted contribution is in score points; their sum is the reported score.")
                         by_mu = pd.DataFrame(summary["accuracy_by_miu"])
@@ -1814,10 +1908,10 @@ def main():
                             with st.expander("Individual trial accuracies"):
                                 st.dataframe(pd.DataFrame(trials), hide_index=True, use_container_width=True)
                     answer_format = summary.get("answer_format", {})
-                    if answer_format:
+                    if answer_format and has_choices:
                         def count_label(value):
                             return "unavailable" if value is None else f"{value:,}"
-                        st.caption(f"Response-format adherence: {count_label(answer_format.get('compliant'))} / {count_label(answer_format.get('completed'))} completed responses. "
+                        st.caption(f"Response-format adherence: {count_label(answer_format.get('compliant'))} / {count_label(answer_format.get('completed'))} multiple-choice responses. "
                                    f"Correct answers outside the requested format: {count_label(answer_format.get('scored_correct_noncompliant'))}.")
                     with st.expander("Score details and provenance"):
                         st.json(summary)

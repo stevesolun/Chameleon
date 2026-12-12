@@ -1415,7 +1415,7 @@ def cmd_distort(args):
 
 def _cmd_evaluate_direct(args, project_path, target):
     """Run or resume an evaluation, keeping machine-readable output separate."""
-    from chameleon.cli.reporting import execution_observer, render_report
+    from chameleon.cli.reporting import execution_observer, export_reports, prepare_exports, render_report
     quiet = getattr(args, "json", False)
     if not (project_path / "distorted_data" / "distortions_complete.csv").is_file():
         print("Generate and review the paraphrases before direct evaluation.", file=sys.stderr)
@@ -1423,6 +1423,11 @@ def _cmd_evaluate_direct(args, project_path, target):
         return 1
     observer, state = execution_observer(quiet=quiet)
     provider = "openai"
+    try:
+        exports = prepare_exports(args)
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        print(f"Cannot export the requested report. {error}", file=sys.stderr)
+        return 1
     try:
         from chameleon.kernel import BenchmarkKernel
         from chameleon.models.providers import PROVIDER_SPECS
@@ -1482,6 +1487,10 @@ def _cmd_evaluate_direct(args, project_path, target):
                 resume_options.append("--allow-unreviewed")
             if getattr(args, "vault", False):
                 resume_options.append("--vault")
+            for kind, destination in exports.items():
+                resume_options.append(f"--{kind}")
+                if destination is not None:
+                    resume_options.append(str(destination))
             resume_command += " " + (subprocess.list2cmdline(resume_options) if os.name == "nt" else shlex.join(resume_options))
         payload = {"status": "interrupted", "run_id": run_id, "resume_command": resume_command if run_id else None}
         if quiet:
@@ -1500,7 +1509,16 @@ def _cmd_evaluate_direct(args, project_path, target):
     except (OSError, ValueError, TypeError, NotImplementedError, ValidationError) as error:
         print(f"Could not run direct evaluation. {error}", file=sys.stderr)
         return 1
-    print(render_report(paths["score"], json_output=quiet, failure_limit=getattr(args, "failures", 10)))
+    directory = paths["score"].parent
+    try:
+        saved = export_reports(project, directory, exports)
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        retry = project_command("report", project_path.name, project_path.parent)
+        print(f"Evaluation saved in {directory}. Report export failed. {error}\n"
+              f"Retry without running the model again with {retry} --run {directory.name} and the export flags.",
+              file=sys.stderr)
+        return 1
+    print(render_report(directory, json_output=quiet, failure_limit=getattr(args, "failures", 10), exports=saved))
     return 0 if summary.get("chameleon_score") is not None else 1
 
 
@@ -1541,6 +1559,9 @@ def cmd_evaluate(args):
     )
     if mode == "direct":
         return _cmd_evaluate_direct(args, project_path, target)
+    if getattr(args, "markdown", None) or getattr(args, "pdf", None):
+        print("--markdown and --pdf require direct evaluation. Use --mode direct.", file=sys.stderr)
+        return 1
     if getattr(args, "resume", None) or getattr(args, "json", False) or getattr(args, "estimate_file", None) or getattr(args, "vault", False):
         print("--resume, --estimate-file, --vault and --json require direct evaluation. Use --mode direct.", file=sys.stderr)
         return 1
@@ -2034,6 +2055,12 @@ def main(argv: Optional[List[str]] = None):
         command.add_argument("--projects-dir", default=argparse.SUPPRESS, help=projects_dir_help)
         return command
 
+    def add_report_exports(command):
+        command.add_argument("--markdown", nargs="?", const=True, type=Path, metavar="FILE",
+                             help="Show the saved Markdown path or copy the standalone report to a new .md file")
+        command.add_argument("--pdf", nargs="?", const=True, type=Path, metavar="FILE",
+                             help="Export a PDF to final_report/REPORT.pdf or a new .pdf file (requires the pdf extra)")
+
     demo_parser = add_command("demo", "Run a synthetic benchmark offline")
     demo_parser.add_argument("--name", "-n", "--project", "-p", default="demo", help="New project name (default: demo)")
     demo_parser.set_defaults(func=cmd_demo)
@@ -2143,6 +2170,7 @@ def main(argv: Optional[List[str]] = None):
     evaluate_parser.add_argument("--estimate-file", type=Path, help="Use a matching quote saved from estimate --json; otherwise read cached prices without refreshing")
     evaluate_parser.add_argument("--json", action="store_true", help="Machine-readable report without terminal progress")
     evaluate_parser.add_argument("--vault", action="store_true", help="Unlock the encrypted vault for this exact provider/endpoint in direct mode")
+    add_report_exports(evaluate_parser)
     evaluate_parser.set_defaults(func=cmd_evaluate)
     
     # workflow command
@@ -2278,6 +2306,7 @@ def main(argv: Optional[List[str]] = None):
     report_parser.add_argument("--run", help="Saved run name; defaults to latest")
     report_parser.add_argument("--failures", type=int, default=10, help="Number of failure pairs to print")
     report_parser.add_argument("--json", action="store_true", help="Complete machine-readable report, including all failures")
+    add_report_exports(report_parser)
     report_parser.set_defaults(func=cmd_report)
 
     connect_parser = add_command("connect", "Send one explicit diagnostic request to the configured model")

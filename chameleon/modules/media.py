@@ -263,8 +263,9 @@ class MediaModule:
     def generate_variants(self, project, *, model, api_key=None, provider="openai", base_url=None,
                           progress_callback=None, event_callback=None):
         from chameleon.core.design import ensure_trial_indices
+        from chameleon.core.experiment import get_experiment_settings, normalize_connection
         from chameleon.distortion.generator import MAX_ATTEMPTS, _checkpoint_version, _rewrite, _write_checkpoint
-        from chameleon.models.providers import create_target_adapter, normalize_provider, PROVIDER_SPECS
+        from chameleon.models.providers import create_target_adapter
         from chameleon.models.pricing import estimate_measured_usage, estimate_project
         from chameleon.runs import RunJournal, row_identity
         originals = self._originals(project)
@@ -298,8 +299,14 @@ class MediaModule:
         # The editable CSV is authoritative. A user can repair a failed rewrite
         # without invoking a model again; discard the stale failure in that case.
         data.loc[~pending, "generation_error"] = ""
-        if questions_needed.any():
-            provider = normalize_provider(provider, base_url)
+        needs_generator = questions_needed.any()
+        env_name = None
+        if needs_generator:
+            generator = normalize_connection({
+                "provider": provider, "model": model, "base_url": base_url,
+            }, get_experiment_settings(project)["generator"], generator=True)
+            provider, model, base_url = generator["provider"], generator["model"], generator["base_url"]
+            env_name = generator["api_key_env"]
             connection = create_target_adapter(model=model, provider=provider, base_url=base_url, api_key=api_key)
         else:
             connection = nullcontext(None)
@@ -315,14 +322,16 @@ class MediaModule:
         if total:
             run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]
             generation_run = project.results_dir / "generation" / run_id
-            configuration = {"provider": provider if questions_needed.any() else "local",
-                             "model": model if questions_needed.any() else None, "base_url": base_url,
+            configuration = {"provider": provider if needs_generator else "local",
+                             "model": model if needs_generator else None,
+                             "base_url": base_url if needs_generator else None,
+                             "api_key_env": env_name,
                              "modality": self.module_id, "experiment": settings,
                              "prompt_version": "chameleon-paraphrase-v2", "max_attempts": MAX_ATTEMPTS,
                              "max_transform_attempts": MAX_MEDIA_ATTEMPTS,
                              "resumed_from_checkpoint": resumed_from_checkpoint,
                              "skipped_completed_variants": int((data.miu.ne(0) & ~pending).sum())}
-            if questions_needed.any() and quote is None:
+            if needs_generator and quote is None:
                 quote = estimate_project(project, connection_overrides={"generator": {
                     "provider": provider, "model": model, "base_url": base_url}})
             journal_context = RunJournal(generation_run, kind="generation", inputs=data.loc[pending],
@@ -456,8 +465,7 @@ class MediaModule:
                             progress_callback(done, total)
             if journal is not None:
                 journal.finish("incomplete" if errors else "complete")
-        if questions_needed.any():
-            env_name = PROVIDER_SPECS[provider]["api_key_env"]
+        if needs_generator:
             project.update_user_config({"distortion": {"engine": {"vendor": provider, "provider": provider, "model_name": model,
                                                                  "api_base_url": base_url, "base_url": base_url, "api_key_env_var": env_name, "api_key_env": env_name}}})
         incomplete = int((data.distorted_question.astype(str).str.strip().eq("") | data.asset_path.astype(str).str.strip().eq("") | data.generation_error.astype(str).str.strip().ne("")).sum())

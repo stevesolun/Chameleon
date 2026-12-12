@@ -52,6 +52,18 @@ identical raw responses, with no additional inference. Formatting failures stay
 visible even when a verbose but unambiguous choice receives correctness credit.
 See [the score calculation](scoring.md) for formulas and a worked example.
 
+The direct CLI run requests both Markdown and PDF. The release check reads
+the generated documents, extracts the text from each PDF page, and compares
+the model name and score with the saved JSON. The browser journey downloads
+both documents, checks the ZIP contents and opens that same run by ID in the
+CLI. The CSV checks verify one row per question, level and trial, with blank
+correctness for interrupted requests.
+
+A separate reference-answer run uses a known equivalent rewrite. It compares
+two real model replies with the literal answer after Unicode, case and
+whitespace normalization. The test checks that the target prompt omits the
+answer key and independently calculates the score from the raw responses.
+
 The journey also interrupts another real evaluation after two responses have
 been durably saved, then resumes it through a separate CLI process. It verifies
 that each of the fifteen planned row identities was requested once, that the
@@ -106,6 +118,11 @@ the release gate; the linked CI outcome determines whether they passed.
 | Installation | Wheel in a clean environment outside the checkout; Docker build, launcher health check, persistence and installed media tests |
 | Platforms | Linux Python 3.9/3.11/3.12, macOS Python 3.12 and Windows Python 3.12 regression jobs; Linux x64 Docker and browser/model jobs |
 
+A fifth browser journey uses a controlled HTTP server to exercise manual
+reference-answer entry, connection verification, launch consent, mid-request
+pause, review, quota exhaustion and continuation. Its simulated answers test
+recovery and are excluded from the real model results.
+
 The exact browser action inventory is in
 [`tests/browser/README.md`](../tests/browser/README.md). Run the ordinary suite
 with `python -m pytest tests`. Real-browser tests are opt-in and do not download
@@ -115,11 +132,11 @@ the Docker release job includes it and runs these tests without that omission.
 GitHub Actions retains the `real-model-release-evidence` artifact for 30 days:
 model identity and hashes, original/generated/reviewed CSVs, command transcript,
 raw target responses, score JSON, answer-policy comparison, durable resume journal,
-reported token usage, cost estimates, Markdown reports, `restart-result.json`, browser screenshots and
+reported token usage, cost estimates, Markdown and PDF reports, `restart-result.json`, browser screenshots and
 Playwright traces. Keep or download these artifacts when publishing a release.
 
 For repository documentation, `scripts/export_release_evidence.py` emits only an
-allowlist of the public fixture's report, score JSON and named screenshots. Each
+allowlist of the public fixture's Markdown, PDF, results CSV, score JSON and named screenshots. Each
 base64 chunk includes a byte count and SHA-256 digest. It does not export general
 logs, user project paths or credentials. The [checked example](example-report.md)
 is a durable snapshot of real inference evidence.

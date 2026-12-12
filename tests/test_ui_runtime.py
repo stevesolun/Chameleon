@@ -145,7 +145,9 @@ def test_failed_request_resumes_once_and_loading_destination_clears_credentials(
     after = kernel.run_status(project, run_id)
     assert after["completed"] == 2 and after["failed"] == 0
     assert app.button(key="history_resume_runtime").disabled
-    assert any("Resume finished" in item.value for item in app.success)
+    assert any("Run saved" in item.value for item in app.success)
+    from chameleon.operations import operation_status
+    assert operation_status(project)["status"] == "completed"
     summary = json.loads((directory / "score.json").read_text(encoding="utf-8"))
     assert summary["chameleon_score"] == 100
     app.button(key="history_refresh_runtime").click().run(timeout=30)
