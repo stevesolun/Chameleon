@@ -358,7 +358,7 @@ def _report_downloads(st, directory, project_name):
     markdown_column, pdf_column, archive_column = st.columns(3)
     markdown = _run_file(directory, "REPORT.md")
     if markdown is not None:
-        markdown_column.download_button("Download Markdown", markdown.read_bytes(), f"{stem}.md", "text/markdown")
+        markdown_column.download_button("Download Markdown", markdown.read_bytes(), f"{stem}.md", "text/markdown", on_click="ignore")
     slot = pdf_column.empty()
     if pdf is None and slot.button("Prepare PDF", disabled=revision is None,
                                    help="Build a printable report locally from this run's saved score and failures."):
@@ -377,9 +377,9 @@ def _report_downloads(st, directory, project_name):
             # Avoid exposing local paths, document contents or library diagnostics.
             st.error("Could not prepare the PDF. Check that the saved score and failures are readable. Markdown and the run archive are still available.")
     if pdf is not None:
-        slot.download_button("Download PDF", pdf, f"{stem}.pdf", "application/pdf")
+        slot.download_button("Download PDF", pdf, f"{stem}.pdf", "application/pdf", on_click="ignore")
     archive_column.download_button("Download complete run", report_archive(directory, pdf=pdf),
-                                   f"{stem}.zip", "application/zip")
+                                   f"{stem}.zip", "application/zip", on_click="ignore")
     if revision is None:
         st.caption("A saved score is required for PDF export.")
     elif pdf is not None:
@@ -495,7 +495,7 @@ def _cost_calculator(st, kernel, project, provider, model, base_url, *, generato
         for warning in estimate.get("warnings", []):
             st.warning(warning)
         st.download_button("Download cost estimate", json.dumps(estimate, indent=2, ensure_ascii=False),
-                           f"{selection}_estimate.json", "application/json", key=f"{prefix}_download")
+                           f"{selection}_estimate.json", "application/json", key=f"{prefix}_download", on_click="ignore")
         return estimate
 
 
@@ -1459,7 +1459,7 @@ def main():
                 suffix = {"image": "png", "audio": "wav", "video": "mp4", "time_series": "csv", "sensor": "csv"}[modality]
                 template = ('question_id,subject,question,answer_options,correct_answer,asset_path,invariants\n'
                             f'item_1,My domain,Replace with your question,"{{""A"":""First answer"",""B"":""Second answer""}}",A,asset.{suffix},Describe what the distortion must preserve\n')
-            st.download_button("Download CSV template", template, "questions.csv", "text/csv")
+            st.download_button("Download CSV template", template, "questions.csv", "text/csv", on_click="ignore")
             setup_epoch = st.session_state.get("_setup_epoch", 0)
             method_key = f"setup_input_method_reset{setup_epoch}" if setup_epoch else "setup_input_method"
             methods = ["Upload CSV", "Paste CSV", "Build questions manually"]
@@ -1516,7 +1516,7 @@ def main():
                 with st.expander("Structured questions preview", expanded=True):
                     st.json(document, expanded=2)
                     st.download_button("Download structured questions", json.dumps(document, indent=2, ensure_ascii=False),
-                        "questions.json", "application/json", key="setup_questions_json")
+                        "questions.json", "application/json", key="setup_questions_json", on_click="ignore")
 
         with st.expander("2 · Model connections", expanded=not guided or step == 1):
             st.caption("Choose your target model and the model that rewrites question wording. Save API keys in the encrypted sidebar vault, enter them later for one session, or use environment variables. Setup drafts never contain secret values.")
@@ -1606,8 +1606,10 @@ def main():
                     "review_policy": "Every generated variant requires semantic review before evaluation."}
                 with st.expander("Complete configuration and questions", expanded=True):
                     st.json(full_plan, expanded=2)
+                    # The bytes already describe the displayed plan. A download
+                    # should not trigger another render while Chromium fetches it.
                     st.download_button("Download launch configuration", json.dumps(full_plan, indent=2, ensure_ascii=False),
-                        f"{name}_launch.json", "application/json", key="setup_plan_download")
+                        f"{name}_launch.json", "application/json", key="setup_plan_download", on_click="ignore")
                 setup_estimate = _cost_calculator(st, kernel, None, create_provider, model, create_url,
                     generator_connection={key: new_generator.get(key) for key in ("provider", "model", "base_url")}, design=preview)
                 asset_hashes = [{"name": item.name, "sha256": hashlib.sha256(item.getvalue()).hexdigest()} for item in assets]
@@ -1701,7 +1703,7 @@ def main():
             with st.expander("Saved settings as JSON"):
                 st.json(settings)
                 st.download_button("Download project configuration", json.dumps(project.configuration_document(), indent=2, ensure_ascii=False),
-                    f"{selection}_configuration.json", "application/json", key=f"saved_config_download_{selection}")
+                    f"{selection}_configuration.json", "application/json", key=f"saved_config_download_{selection}", on_click="ignore")
             settings_key = f"settings_{selection}"
             settings_variants = st.number_input("Variants per nonzero μ (N)", min_value=1,
                 value=int(settings["variants"]), step=1, key=f"{settings_key}_variants")
@@ -1884,7 +1886,7 @@ def main():
                     review_status = data.get("semantic_review", pd.Series("unreviewed", index=data.index))
                     approved = int((review_status.isin(["approved", "baseline"]) | data.miu.eq(0)).sum())
                     st.progress(approved / len(data), text=f"{approved} / {len(data)} rows approved, including baselines")
-                    st.download_button("Download variants for external review", data.to_csv(index=False), "variants.csv", "text/csv")
+                    st.download_button("Download variants for external review", data.to_csv(index=False), "variants.csv", "text/csv", on_click="ignore")
                 except (ValueError, OSError, KeyError) as exc:
                     st.error(str(exc))
 
@@ -2075,9 +2077,9 @@ def main():
                     event_file = _run_file(directory, "events.jsonl")
                     if event_file is not None:
                         st.download_button("Download event log", event_file.read_bytes(),
-                                           f"{selection}_{chosen_run}_events.jsonl", "application/x-ndjson", key=f"history_events_{selection}")
+                                           f"{selection}_{chosen_run}_events.jsonl", "application/x-ndjson", key=f"history_events_{selection}", on_click="ignore")
                     st.download_button("Download run evidence", report_archive(directory), f"{selection}_{chosen_run}_evidence.zip",
-                                       "application/zip", key=f"history_evidence_{selection}")
+                                       "application/zip", key=f"history_evidence_{selection}", on_click="ignore")
             except _RUN_READ_ERRORS:
                 st.warning("Run history could not be read. Check the saved files in Results with Verify saved run.")
 

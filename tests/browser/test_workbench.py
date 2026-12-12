@@ -217,8 +217,15 @@ def upload(page, label, path):
 def download(page, label, destination, *, scope=None):
     settled(page)
     owner = scope if scope is not None else page
+    button = owner.get_by_role("button", name=label, exact=True)
+    # Finish any pending wizard layout and scroll before the download timer.
+    # Require a real click and the browser's download event on the first try.
+    button.scroll_into_view_if_needed()
+    settled(page)
+    expect(button).to_be_enabled()
     with page.expect_download() as info:
-        owner.get_by_role("button", name=label, exact=True).click()
+        button.click()
+    assert info.value.failure() is None, label
     info.value.save_as(str(destination))
     settled(page)
     assert destination.is_file() and destination.stat().st_size > 0

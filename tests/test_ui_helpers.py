@@ -232,6 +232,8 @@ class TestUIInputs(unittest.TestCase):
             slot.button.return_value = False
             _report_downloads(st, directory, "my/project")
             renderer.assert_not_called()
+            self.assertEqual(markdown.download_button.call_args.kwargs["on_click"], "ignore")
+            self.assertEqual(archive.download_button.call_args.kwargs["on_click"], "ignore")
             self.assertEqual(markdown.download_button.call_args.args[1], "# Chameleon μ".encode())
             self.assertRegex(markdown.download_button.call_args.args[2], r"^[A-Za-z0-9_.-]+\.md$")
             with zipfile.ZipFile(io.BytesIO(archive.download_button.call_args.args[1])) as bundle:
@@ -241,6 +243,7 @@ class TestUIInputs(unittest.TestCase):
             _report_downloads(st, directory, "my/project")
             _report_downloads(st, directory, "my/project")
             renderer.assert_called_once_with(directory)
+            self.assertEqual(slot.download_button.call_args.kwargs["on_click"], "ignore")
             self.assertEqual(slot.download_button.call_args.args[1], b"%PDF-1.7 first")
             with zipfile.ZipFile(io.BytesIO(archive.download_button.call_args.args[1])) as bundle:
                 self.assertEqual(bundle.read("final_report/REPORT.pdf"), b"%PDF-1.7 first")
