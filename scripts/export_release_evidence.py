@@ -18,8 +18,11 @@ MAX_FILE_BYTES = 2_000_000
 REPORTS = {
     "evidence/reviewed-report/REPORT.md": "example-report.md",
     "evidence/reviewed-report/score.json": "example-score.json",
+    "evidence/reviewed-report/final_report/REPORT.pdf": "example-report.pdf",
+    "evidence/reviewed-report/results.csv": "example-results.csv",
 }
 SCREENSHOTS = {
+    "launch-review.png": "images/launch-review.png",
     "ui-setup-wizard.png": "images/setup-wizard.png",
     "ui-results.png": "images/dashboard-results.png",
     "ui-settings.png": "images/dashboard-settings.png",
@@ -48,6 +51,8 @@ def public_files(root):
             raise ValueError(f"Public evidence file outside size limit: {name}")
         if path.suffix == ".png" and path.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
             raise ValueError(f"Expected an actual PNG screenshot: {name}")
+        if path.suffix == ".pdf" and not path.read_bytes().startswith(b"%PDF-"):
+            raise ValueError(f"Expected a rendered PDF report: {name}")
     return found
 
 

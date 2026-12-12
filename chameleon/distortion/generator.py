@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pandas as pd
 
-from chameleon.core.datasets import load_original_files
+from chameleon.core.datasets import load_project_questions
 from chameleon.distortion.constants import DISTORTION_SYSTEM_PROMPT, get_miu_rule
 from chameleon.distortion.validator import validate_distortion
 from chameleon.models.providers import create_target_adapter, normalize_provider
@@ -104,6 +104,7 @@ def _new_rows(originals, levels, variants_per_level):
             "question_id": question.question_id,
             "subject": question.subject,
             "question_text": question.question,
+            "question_type": getattr(question, "question_type", "multiple_choice"),
             "options_json": question.answer_options,
             "answer": question.correct_answer,
             "distortion_id": f"{question.question_id}_d{slot}_m{level}",
@@ -121,6 +122,8 @@ def _new_rows(originals, levels, variants_per_level):
 
 def _load_checkpoint(path, originals, expected):
     data = pd.read_csv(path, dtype=str, keep_default_na=False)
+    if "question_type" not in data:
+        data["question_type"] = "multiple_choice"
     required = set(expected.columns) - {"semantic_review", "subject", "trial_index", "trial_index_source"}
     if missing := required - set(data.columns):
         raise ValueError("Saved variants are missing columns: " + ", ".join(sorted(missing)))
@@ -161,6 +164,8 @@ def _load_checkpoint(path, originals, expected):
     for question in originals.itertuples(index=False):
         mask = data.question_id.eq(question.question_id)
         rows = data.loc[mask]
+        if not rows.question_type.eq(getattr(question, "question_type", "multiple_choice")).all():
+            raise ValueError(f"{question.question_id}: saved question type has changed.")
         if not rows.question_text.eq(question.question).all() or not rows.answer.eq(question.correct_answer).all():
             raise ValueError(f"{question.question_id}: saved original question or answer key has changed.")
         options = json.loads(question.answer_options)
@@ -189,7 +194,7 @@ def _rewrite(adapter, original, level, slot, used, *, attempt_callback=None):
         except Exception as error:
             reason = type(error).__name__
             if attempt_callback is not None:
-                attempt_callback({"event": "generation_attempt_completed", "attempt": attempt, "accepted": False,
+                attempt_callback({"event": "generation_attempt_completed", "attempt": attempt, "accepted": False, "request_error": True,
                                   "validation_error": reason, "raw_response": "",
                                   "telemetry": call_telemetry(adapter)})
             continue
@@ -234,8 +239,9 @@ def generate_project_variants(project, model, provider, api_key=None, base_url=N
     Progress counts attempted slots from this invocation. Returned errors aggregate
     unresolved slots by error type without storing provider diagnostics or credentials.
     """
-    originals = load_original_files(sorted(project.original_data_dir.glob("*.csv")))
-    if originals.correct_answer.str.contains(",", regex=False).any():
+    originals = load_project_questions(project)
+    multiple_choice = originals.question_type.eq("multiple_choice") if "question_type" in originals else pd.Series(True, index=originals.index)
+    if originals.loc[multiple_choice, "correct_answer"].str.contains(",", regex=False).any():
         raise ValueError("The direct benchmark requires exactly one correct answer per question.")
     config = project.config.distortion_config
     levels = sorted(config.miu_values)
@@ -257,9 +263,13 @@ def generate_project_variants(project, model, provider, api_key=None, base_url=N
         connection = normalize_connection({
             "provider": provider, "model": model, "base_url": base_url,
         }, get_experiment_settings(project)["generator"], generator=True)
-        quote = estimate_project(project, connection_overrides={"generator": {
-            key: connection[key] for key in ("provider", "model", "base_url")
-        }})
+        from chameleon.operations import current_control
+        control = current_control()
+        quote = control.cost_estimate if control is not None else None
+        if quote is None:
+            quote = estimate_project(project, connection_overrides={"generator": {
+                key: connection[key] for key in ("provider", "model", "base_url")
+            }})
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]
         generation_run = project.results_dir / "generation" / run_id
         configuration = {"provider": provider, "model": model, "base_url": base_url,
@@ -293,9 +303,15 @@ def generate_project_variants(project, model, provider, api_key=None, base_url=N
                             details = dict(details)
                             event = details.pop("event")
                             telemetry = details.get("telemetry")
-                            estimated_cost = estimate_measured_usage(quote, telemetry, role="generator")
-                            if estimated_cost is not None:
-                                details["telemetry"] = {**telemetry, "cost_estimate": estimated_cost}
+                            if telemetry is not None:
+                                try:
+                                    estimated_cost = estimate_measured_usage(quote, telemetry, role="generator")
+                                    if estimated_cost is not None:
+                                        details["telemetry"] = {**telemetry, "cost_estimate": estimated_cost}
+                                except Exception as error:
+                                    # Accounting must not discard a paid model
+                                    # response or prevent its durable commit.
+                                    details["telemetry"] = {**telemetry, "cost_error_type": type(error).__name__}
                             journal.event(event, row_id=identity, **public_slot, **details)
 
                         text, reason = _rewrite(adapter, group.at[index, "question_text"], level, slot, used,

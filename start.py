@@ -22,7 +22,7 @@ import webbrowser
 ROOT = Path(__file__).resolve().parent
 REQUIRED_IMPORTS = (
     "streamlit", "openai", "litellm", "pandas", "pydantic", "yaml",
-    "dotenv", "scipy", "matplotlib", "seaborn", "statsmodels", "sklearn",
+    "dotenv", "scipy", "matplotlib", "seaborn", "statsmodels", "sklearn", "reportlab",
 )
 
 

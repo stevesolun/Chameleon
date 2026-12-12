@@ -1,51 +1,61 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "source": {
     "repository": "stevesolun/Chameleon",
-    "workflow_run_id": 47090975866,
-    "job_id": 144199510097,
-    "commit": "10a02a10f4815b39a7670cbefc520ef6b4da061b",
-    "url": "https://github.com/stevesolun/Chameleon/actions/runs/47090975866"
+    "workflow_run_id": 48969329017,
+    "job_id": 150616286227,
+    "commit": "094805ebfd0d1f5a9f60b656d68c7d229b10fc2c",
+    "url": "https://github.com/stevesolun/Chameleon/actions/runs/48969329017"
   },
   "outcome": {
-    "scope": "real-model release workflow",
+    "scope": "real-model and browser workflow",
     "real_cli_journey": "passed",
     "browser_journeys": {
-      "passed": 4,
+      "passed": 5,
       "failed": 0
     },
-    "release_verified": true
+    "same_run_ui_cli_report_check": "passed"
   },
   "files": [
     {
       "name": "example-report.md",
-      "sha256": "105c98df6918f21d720cc7681499db8a89e3557027396532cad7b98739c5acba",
-      "bytes": 8695
+      "sha256": "b23bad80425d229b6c714fbe3e73299a391dcbc5ad2356c9efdf77dee9af4c65",
+      "bytes": 9176
     },
     {
       "name": "example-score.json",
-      "sha256": "e710245852e88573eb19193111ab316035eaa99afbd6cf19480736ac78af50c7",
-      "bytes": 11644
+      "sha256": "fca70df4aa96f36bc67ebc10295762492aae41c64964f24be6abbc3475d892a6",
+      "bytes": 12020
+    },
+    {
+      "name": "example-report.pdf",
+      "sha256": "e4c2182e8855737aa9cd06f95670ac214b95b59dac028f92293c29fa8a3f22ec",
+      "bytes": 47947
+    },
+    {
+      "name": "example-results.csv",
+      "sha256": "98b67564439a01820e27436ccb2df1feedeb4d51075668cf4052d569ad346b77",
+      "bytes": 19737
     },
     {
       "name": "images/setup-wizard.png",
-      "sha256": "0bc0181f968cdfcca07cfd42b9d6759c1862a8116b567dadfb9a63578647a6c0",
-      "bytes": 128533
+      "sha256": "8857e4bc1684fbf411b646a3dc59183e450b4afd3257a9e720e752f842ced135",
+      "bytes": 123235
     },
     {
       "name": "images/dashboard-results.png",
-      "sha256": "4927d299c60fe38a43883d6896a2ff94563ee5aa4e130d46626a509d5034fbdd",
-      "bytes": 135096
+      "sha256": "7586b37a87f1628533d81db35c81927f09176195abb71921e6c25b28d0a12966",
+      "bytes": 133591
     },
     {
       "name": "images/dashboard-settings.png",
-      "sha256": "bf3ffa41f61bad886fd50aca25bd532d4fac870ee3e9069a9a64e3430f2fce85",
-      "bytes": 123747
+      "sha256": "0aabbcc37034a982a89e2774e48ae9a7fee93a199b765e2b7d3bf2e06a703885",
+      "bytes": 117850
     },
     {
       "name": "images/cli-report.png",
-      "sha256": "0850856294f23cecbb79645458634edfc1e857be73b70313a45e1be2b8ee27c9",
-      "bytes": 384756
+      "sha256": "4ae82271c2ddd2f04a38dc028da4f24ad6ae2e8d0eacfa6ef1cddf29a53e2b64",
+      "bytes": 384686
     }
   ],
   "real_model_journey": {
@@ -54,6 +64,20 @@
     "review_repair_run": true,
     "retained_model_variants": 3,
     "reviewer_authored_repairs": 9,
+    "review_method": "exact previously inspected fixture wording",
+    "generated_wording_only_launch": {
+      "source": "generated-variants.json",
+      "source_distortion_id": "addition_d0_m0.5",
+      "source_mu": 0.5,
+      "original_question": "What is 2 plus 2?",
+      "model_rewrite": "What is the sum of 2 and 2?",
+      "generation_reused": true,
+      "authored_replacements": 0,
+      "real_target_responses": 2,
+      "review_gate_verified": true,
+      "score": 0,
+      "report": "model-wording-report/REPORT.md"
+    },
     "model": "chameleon-ci",
     "question_count": 3,
     "mu": [
@@ -66,13 +90,13 @@
     "live_requests": true,
     "mocked": false,
     "durable_resume": {
-      "run_id": "20261203T105829871966Z-d140b783",
+      "run_id": "20261212T113650638309Z-71d57af3",
       "interrupted_after_completed": 2,
       "final_completed": 15,
       "requests_started": 15,
       "repeated_completed_requests": 0,
       "resume_count": 1,
-      "input_fingerprint": "ae55a3af86867d2c9e149aed403a5b9acf0546c6cc3ead7b9fe820ffa5f7f755",
+      "input_fingerprint": "02bae7faf68d22ab0eb92df83f93568323cd50aa568324b6e0686028c6be2ca1",
       "usage": {
         "input_tokens": 861,
         "output_tokens": 50,
@@ -81,7 +105,52 @@
       "reported_cost_usd": null,
       "note": "Real requests; interruption occurred after durable response commit, not during an indeterminate in-flight request."
     },
-    "cost_estimates_verified": true
+    "cost_estimates_verified": true,
+    "cli_exports": {
+      "markdown_sha256": "32be449c778c11b868ce3a9cd112987281666021a03b947e490443503cf5bce7",
+      "pdf_sha256": "e4c2182e8855737aa9cd06f95670ac214b95b59dac028f92293c29fa8a3f22ec",
+      "pdf_pages": 2,
+      "score": 66.66666666666666,
+      "model": "chameleon-ci"
+    },
+    "reference_answer_journey": {
+      "model": "chameleon-ci",
+      "question_count": 1,
+      "mu": [
+        0,
+        1
+      ],
+      "variants_per_question_per_mu": 1,
+      "actual_target_responses": 2,
+      "live_requests": true,
+      "mocked": false,
+      "generated_rewrite_claimed": false,
+      "ground_truth_absent_from_production_prompts": true,
+      "match_rule": "Unicode NFC normalization, case folding, and collapsed surrounding/internal whitespace; punctuation, mathematical notation and units remain significant. No semantic or LLM grading.",
+      "independently_calculated_score": 100,
+      "quality_threshold_required": false,
+      "rows": [
+        {
+          "distortion_id": "reference-capital_d0_m0.0",
+          "mu": 0,
+          "raw_model_answer": "Paris",
+          "normalized_response": "paris",
+          "reference_answer": "Paris",
+          "correct": true,
+          "question_origin": "baseline"
+        },
+        {
+          "distortion_id": "reference-capital_d0_m1.0",
+          "mu": 1,
+          "raw_model_answer": "Paris",
+          "normalized_response": "paris",
+          "reference_answer": "Paris",
+          "correct": true,
+          "question_origin": "reviewer_authored_fixture"
+        }
+      ],
+      "report": "reference-report/REPORT.md"
+    }
   },
   "browser_fixture": {
     "question_count": 1,
@@ -91,16 +160,26 @@
     ],
     "variants_per_question_per_mu": 2,
     "expected_target_requests": 3,
-    "chameleon_score": 0,
+    "chameleon_score": 25,
+    "baseline_accuracy": 0,
+    "distorted_accuracy": 0.5,
+    "run_id": "20261212T113923486512Z-987b3d8f",
     "score_source": "images/dashboard-results.png",
-    "note": "This is a different fixture from the three-question CLI report; the observed scores are not a UI/CLI parity comparison."
+    "same_run_cli_verified": true
   },
   "notes": [
-    "All exported report, score and image files retain the exact verified artifact bytes.",
-    "The real local-model CLI journey and all four Chromium journeys passed, including forced HTTP 503 recovery and two Streamlit process restarts with draft/vault checks.",
-    "Three inspected model rewrites were retained and nine slots were explicitly repaired before semantic review.",
-    "These small integration fixtures are not model-ranking studies.",
-    "The CLI screenshot renders the actual captured terminal transcript in a browser and labels that origin.",
-    "Hosted-provider calls were not required for these local-model journeys."
-  ]
+    "The fixture uses Qwen2.5-0.5B-Instruct Q8_0 served on the runner under the alias chameleon-ci.",
+    "The CLI screenshot renders the real captured transcript. The browser uses only the arithmetic question. Its Markdown and score match a CLI export of the same run.",
+    "In example-results.csv, model_generated_reviewed means a retained model rewrite. edited_input identifies authored corrections. The review gate runs before scoring.",
+    "The coverage check includes interruption and restart after two saved responses. A separate simulated HTTP endpoint tests pause and quota recovery.",
+    "No live commercial model endpoints were required. These are small integration checks and do not support ranking models."
+  ],
+  "model": {
+    "repository": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+    "revision": "6dd44a1fb35d11b5d1b28902876ce3cc9e882d0e",
+    "filename": "qwen2.5-0.5b-instruct-q8_0.gguf",
+    "bytes": 675710816,
+    "sha256": "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e",
+    "llama_cpp": "b12939"
+  }
 }

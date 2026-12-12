@@ -1,10 +1,12 @@
 # Chameleon
 
-Chameleon benchmarks whether a model keeps answering correctly when the presentation of the same task changes. Start with your questions, fixed answer choices and known answers. Vary the wording, the accompanying media, or both. Review that each variant still has the same correct answer, then evaluate your model and inspect one **Chameleon Score from 0 to 100**, its uncertainty and the individual failures.
+Chameleon benchmarks whether a model keeps answering correctly when the presentation of the same task changes. Start with your questions and known answers: multiple-choice questions have fixed choices, while reference-answer questions have a literal expected response. Vary the wording, the accompanying media, or both. Review that each variant still has the same correct answer, then evaluate your model and inspect one **Chameleon Score from 0 to 100**, its uncertainty and the individual failures.
 
 The same kernel powers the **browser dashboard, CLI and Python API**. Executable modules cover **text, images, audio, video, time series and sensor tables**. Model connections reuse OpenAI and LiteLLM clients or an existing local server. Chameleon does not download or run a local model for you.
 
-See a [real local-model report](docs/example-report.md), the [score calculation](docs/scoring.md), and [saved runs, resume and costs](docs/run-management.md). The release fixture uses an actual 0.49B Qwen model with a 676 MB download. Its [source and verification record](docs/example-evidence.json) records the successful CLI run and four passing Chromium journeys. Three inspected model rewrites were retained and nine slots were explicitly repaired before review; this small fixture checks integration, not model rankings.
+**Inspect a real run** · [Markdown report](docs/example-report.md) · [PDF report](docs/example-report.pdf) · [All 15 responses](docs/example-results.csv) · [Score JSON](docs/example-score.json) · [Verification record](docs/example-evidence.json)
+
+Qwen2.5-0.5B-Instruct ran locally through llama.cpp with 676 MB of weights. It answered the capital and planet questions correctly every time and missed all five versions of the arithmetic question. The result was **66.67/100** at each μ and overall. Three questions are enough to check the software but too few to rank models. The CSV identifies which rewrites came from the generator and which a reviewer supplied. Read [how the score works](docs/scoring.md) and [how to resume a run or estimate costs](docs/run-management.md).
 
 ## Start the dashboard
 
@@ -28,7 +30,9 @@ Use `--mode python` for native Python, `--port 8502` for another port, or `--che
 
 ## Where the settings are
 
-**Create a project:** Guided setup walks through four steps: data and modality, model connections, experiment settings, then review and create. Configure the generator separately from the target when needed. Set μ, variants per level, transforms and scoring, inspect the request count and pre-create cost estimate, then create the project. Back preserves your choices. Choose **All settings** to see the advanced controls together; unsupported target/modality combinations are blocked before creation.
+**Set up and launch:** Guided setup walks through four steps: data and modality, model connections, experiment settings, then review and launch. Upload a CSV or build questions manually. Configure the generator separately from the target when needed. Set μ, variants per level, transforms and scoring. The final step shows the complete structured questions and configuration, request counts and cost assumptions. Calculate the estimate and check the model connection; the actual diagnostic request and reply appear in the page. Accept the displayed plan to enable the red **Launch benchmark** button. An unknown price remains visibly unknown. **Create project** saves the setup without starting model requests.
+
+Launch runs generation in the background and stops for semantic review before evaluation. **Pause** saves the in-flight result before stopping; **Continue operation** retains completed work. Back preserves setup choices. Choose **All settings** to see the advanced controls together; unsupported target/modality combinations are blocked before creation.
 
 Setup drafts and uploads survive browser and server restarts. The sidebar's optional encrypted key vault lets you reuse provider keys after unlocking it for your session. See [saved setup, API keys and backups](docs/storage.md).
 
@@ -46,11 +50,11 @@ Setup drafts and uploads survive browser and server restarts. The sidebar's opti
 | Transport settings | Media byte limits, numeric-table character limits, unit metadata, and optional Gemini video sampling rate. Oversized inputs are rejected rather than truncated. |
 | Scoring | Median trial accuracy, mean, or median outcomes per question; uniform or severity weighting; choice-aware or strict answer parsing. Every run records its settings. |
 
-In **Distortion & review**, generate variants or import prepared ones, compare each question and asset with its original, then record a named review decision. In **Evaluate**, check the model connection and run the reviewed benchmark. In **Results**, inspect the score, accuracy by μ, coverage and failure pairs, or download the report bundle.
+In **Distortion & review**, generate variants or import prepared ones, compare each question and asset with its original, then record a named review decision. In **Evaluate**, check the model connection and run the reviewed benchmark. In **Results**, choose a saved run to inspect its score, accuracy by μ, coverage and failure pairs. Choose **Download Markdown** or **Prepare PDF** followed by **Download PDF**. **Download complete run** includes the CSVs, journals, Markdown and any PDF prepared for that revision.
 
 ![Actual Chameleon dashboard showing the saved score, coverage, usage and cost](docs/images/dashboard-results.png)
 
-Actual browser fixture: **one question, μ = 0 and 1, N = 2, three responses**, observed score **0.0 / 100**. This fixture differs from the three-question CLI run below. Model mistakes are benchmark findings; complete, correctly recorded requests are the software check.
+The browser test used a two-choice arithmetic question with **μ = 0 and 1, N = 2**. In this run Qwen missed the original and got one of two rewrites right. The level accuracies were 0% and 50%, so equal weighting gave **25.0/100**. Reopening that exact run in the CLI returned the same score and identical Markdown without sending any new model requests. The three-question example above uses different inputs.
 
 ## Install the CLI
 
@@ -86,7 +90,48 @@ math_01,Arithmetic,What is half of eighteen?,"{""A"":""Six"",""B"":""Nine"",""C"
 math_02,Arithmetic,Which number is the smallest prime?,"{""A"":""One"",""B"":""Two"",""C"":""Three""}",B
 ```
 
-`question`, `answer_options` and `correct_answer` are required. Choices are a JSON object mapping two to eight labels A–H to answer text. Use one correct label for a direct benchmark. A supplied `question_id` must be unique; otherwise import generates one. `subject` is optional. The importer also accepts TSV, JSON, JSONL and Excel files; repeat `--data` to import several manifests.
+`question` and `correct_answer` are required. For multiple-choice questions, `answer_options` is a JSON object mapping two to eight labels A–H to answer text, and the correct answer is one label. A supplied `question_id` must be unique; otherwise import generates one. `subject` is optional. The importer also accepts TSV, JSON, JSONL and Excel files; repeat `--data` to import several manifests.
+
+For a reference-answer question, set `question_type` to `reference_answer`, leave `answer_options` empty or use `{}`, and supply the literal answer:
+
+```csv
+question_id,question_type,question,answer_options,correct_answer
+capital,reference_answer,What is the capital of France?,{},Paris
+```
+
+Multiple-choice and reference-answer questions can share a project. Reference matching ignores letter case and repeated whitespace and normalizes Unicode, but preserves punctuation, numbers and units. It does not judge semantic equivalence: `4` and `4.0`, or an answer and an explanatory sentence, can differ. Choose questions with a suitable literal answer and read the [matching rules](docs/scoring.md#reference-answer-matching).
+
+The dashboard also lets you **Build questions manually**, selecting a question type and entering choices or a reference answer. Add each question before continuing; select a saved question to edit or remove it. Uploaded tables and authored questions are converted into the same structured JSON document:
+
+```json
+{
+  "schema_version": "chameleon-questions-v1",
+  "questions": [
+    {
+      "question_id": "capital",
+      "question_type": "reference_answer",
+      "question_text": "What is the capital of France?",
+      "answer_options": {},
+      "correct_answer": "Paris",
+      "subject": "Geography"
+    }
+  ]
+}
+```
+
+New projects save the authoritative document as `original_data/questions.json` and an exportable CSV mirror beside it. Legacy CSV projects remain readable. The target receives the question and any choices or asset, never the stored correct answer.
+
+The CLI can convert a table or author a question without calling a model:
+
+```bash
+chameleon questions --file questions.csv --export questions.json
+chameleon questions --add --question "What is the capital of France?" \
+  --question-type reference_answer --answer Paris --export capitals.json
+```
+
+Use `questions --file capitals.json --add ...` to append another authored question,
+or repeat `--add-file FILE` to merge input documents. Inspect an existing project's
+questions with `questions -p NAME --json`; project question export is read-only.
 
 ### 2. Create and inspect the experiment
 
@@ -140,16 +185,21 @@ Use `--question-id ID` instead of `--all` to select questions, or `--reject` to 
 chameleon connect -p first-run --role target
 chameleon evaluate -p first-run
 chameleon report -p first-run --failures 10
+chameleon report -p first-run --markdown --pdf
 chameleon report -p first-run --json > report.json
 ```
 
 Evaluation prints its report in the terminal. `report` reopens the latest saved run; use `--run RUN_ID` for an earlier one. The terminal report includes the Chameleon Score, confidence interval, baseline accuracy, response/review coverage, per-μ results and paired failures. It reads the same output as the dashboard. JSON output contains `run_directory`, `summary` and `failures`.
 
-Each run under `Projects/first-run/results/direct/` also contains `REPORT.md`, `score.json`, `results.csv` and `failures.csv`. Incomplete evaluations withhold the headline score. An explicit `--allow-unreviewed` run is exploratory and reports its provisional status.
+Each direct run under `Projects/first-run/results/direct/` contains `results.csv`, `failures.csv` and a `final_report/` folder with `REPORT.md` and `score.json`. The Markdown links to the run's CSV evidence. Keep the complete run folder when sharing those links.
+
+**Export without another model call.** The `report` command reads saved results locally. Add `--pdf` to write `final_report/REPORT.pdf`. Add `--markdown` to print the path to the automatic Markdown report. To make standalone copies, use `chameleon report -p first-run --markdown review.md --pdf review.pdf` with new filenames. Direct `evaluate` accepts the same flags. The PDF includes the per-μ calculation, usage and a selection of failures. The CSVs retain every response. Docker and dashboard installs include PDF support. For a minimal CLI checkout, install it with `python -m pip install -e '.[pdf]'`.
+
+The CSV records one row per question and variation, including `mu`, `question_id`, `distortion_id`, `trial_index`, `expected_answer` and `model_answer`. `is_correct` is **1** for correct, **0** for incorrect, and **blank** for failed or unanswered requests; inspect `evaluation_status` alongside it. Incomplete evaluations withhold the headline score. An explicit `--allow-unreviewed` run is exploratory and reports its provisional status.
 
 ![Actual captured Chameleon CLI report showing score calculations and failures](docs/images/cli-report.png)
 
-Actual CLI fixture: **three questions, μ = 0, 0.5 and 1, N = 2, fifteen responses**, observed score **66.67 / 100**. This screenshot renders the captured terminal transcript. Its larger, different dataset explains why its score differs from the browser fixture above; both interfaces use the same kernel and scoring rules.
+This captured CLI transcript covers **three questions, μ = 0, 0.5 and 1, N = 2**. That makes 3 baseline requests and 12 variants. The [CSV](docs/example-results.csv) lets you check each 0 or 1 against the model's raw answer and the fixed answer key.
 
 ### 5. Inspect saved runs, resume and estimate costs
 
@@ -214,6 +264,21 @@ chameleon init --name local-run --data questions.csv --yes \
 chameleon connect -p local-run
 ```
 
+The dashboard's local-server presets fill editable URLs. CLI initialization and
+connection checks accept `--local-server PRESET`; use it with the compatible
+provider and your exact loaded model ID.
+
+| Preset | Suggested local base URL | Server documentation |
+| --- | --- | --- |
+| `lmstudio` | `http://localhost:1234/v1` | [LM Studio](https://lmstudio.ai/docs/developer/openai-compat) |
+| `llama_cpp` | `http://localhost:9931/v1` | [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) |
+| `vllm` | `http://localhost:8000/v1` | [vLLM](https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/) |
+| `ollama` | `http://localhost:11434/v1` | [Ollama](https://docs.ollama.com/api/openai-compatibility) |
+
+These are editable starting points, not server discovery. Current llama.cpp
+documentation uses port 9931; older installations and Chameleon's pinned release
+test use an explicitly selected port 8080. Use the address shown by your server.
+
 A server without authentication needs no key. From the Docker container, a model on the host is reached through `http://host.docker.internal:1234/v1`; the server must listen on an interface reachable from the container. Chameleon does not borrow an unrelated cloud key for a custom server.
 
 To compare targets, evaluate the same saved, reviewed variants rather than generating a different benchmark for each model:
@@ -241,7 +306,7 @@ One modality's μ schedule is not calibrated to another's. Image blur and audio 
 
 The existing CLI remains available. `list`, `status`, `doctor`, `edit`, `config`, `delete` and `workflow` continue to manage projects. A normal `workflow` run that generates new variants pauses for review before evaluation. Use `--allow-unreviewed` only for an explicit exploratory run; its report remains provisional. `chameleon modules` lists the executable modules; add `--json` for machine-readable output. `settings` controls one experiment's saved design; `config` is the existing global configuration command. Use `chameleon COMMAND --help` for all flags.
 
-The OpenAI Batch path is for text projects. Select `--evaluation-mode batch` during initialization or `--mode batch` during evaluation. After the job completes, `chameleon analyze -p NAME` writes the legacy charts and `EXECUTIVE_REPORT.md` under `results/analysis/`. Batch CRI weights response rows within each μ; the direct Chameleon Score balances original questions. Batch intervals resample rows, and its McNemar comparisons use one variant per question with unadjusted p-values. Treat those analyses as exploratory when repeated variants or multiple comparisons matter.
+The OpenAI Batch path is for multiple-choice text projects; reference answers use direct evaluation. Select `--evaluation-mode batch` during initialization or `--mode batch` during evaluation. After the job completes, `chameleon analyze -p NAME` writes the legacy charts and `EXECUTIVE_REPORT.md` under `results/analysis/`. Batch CRI weights response rows within each μ; the direct Chameleon Score balances original questions. Batch intervals resample rows, and its McNemar comparisons use one variant per question with unadjusted p-values. Treat those analyses as exploratory when repeated variants or multiple comparisons matter.
 
 The optional `chameleon demo` command is an explicitly synthetic offline fixture for installation checks. It is separate from the real benchmark workflow.
 

@@ -190,6 +190,7 @@ reports/
 # *.png
 # *.jpg
 *.pdf
+!docs/example-report.pdf
 
 # Distorted datasets - allow main dataset
 distortions/*.csv

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import pandas as pd
 
-from chameleon.core.datasets import normalize_original_data
+from chameleon.core.datasets import normalize_original_data, load_project_questions, save_project_questions
 from chameleon.media.assets import local_asset, project_asset, read_variants, sha256_file
 from chameleon.media.transforms import normalize_experiment, transform_asset, validate_asset
 
@@ -28,7 +28,7 @@ class MediaModule:
 
     def validate_input(self, data):
         data = normalize_original_data(data)
-        if data.correct_answer.str.contains(",", regex=False).any():
+        if (data.question_type.eq("multiple_choice") & data.correct_answer.str.contains(",", regex=False)).any():
             raise ValueError("Media benchmarks require exactly one correct answer per question.")
         missing = {"asset_path", "invariants"} - set(data)
         if missing:
@@ -81,7 +81,7 @@ class MediaModule:
                 paths.append(destination.relative_to(project.project_dir).as_posix())
                 hashes.append(digest)
             copied["asset_path"], copied["asset_sha256"] = paths, hashes
-            copied.to_csv(project.original_data_dir / "questions.csv", index=False)
+            save_project_questions(project, copied)
             project.create_user_config({
                 "project": {"name": name, "modality": self.module_id},
                 "target_model": {"vendor": provider, "provider": provider, "name": model.strip(), "mode": "direct", "base_url": base_url, "api_key_env": key_env},
@@ -96,7 +96,7 @@ class MediaModule:
         return project
 
     def _originals(self, project):
-        data = normalize_original_data(pd.read_csv(project.original_data_dir / "questions.csv", dtype=str, keep_default_na=False))
+        data = load_project_questions(project)
         if not {"asset_path", "asset_sha256", "invariants"} <= set(data):
             raise ValueError("Media project originals are missing asset hashes or task invariants.")
         for row in data.itertuples(index=False):
@@ -115,6 +115,7 @@ class MediaModule:
                     media_mu = level if settings["axis"] in {"media", "joint"} else 0.0
                     rows.append({
                         "question_id": question.question_id, "subject": question.subject,
+                        "question_type": question.question_type,
                         "question_text": question.question, "distorted_question": question.question if not question_mu else "",
                         "options_json": question.answer_options, "answer": question.correct_answer,
                         "distortion_id": f"{question.question_id}_d{slot}_m{float(level)!r}", "miu": level,
@@ -132,6 +133,10 @@ class MediaModule:
         return pd.DataFrame(rows)
 
     def _validate_anchors(self, project, data, question_ids=None):
+        data = data.copy()
+        if "question_type" not in data:
+            # Only legacy multiple-choice checkpoints omit the row type.
+            data["question_type"] = "multiple_choice"
         originals = self._originals(project).set_index("question_id")
         if question_ids is not None:
             if set(question_ids) - set(originals.index):
@@ -155,6 +160,7 @@ class MediaModule:
                 if len(at_level) != expected_count:
                     raise ValueError(f"{qid}: unexpected variant count at μ={level}.")
             for column, expected in {"question_text": original.question, "answer": original.correct_answer,
+                                     "question_type": original.question_type,
                                      "original_asset_path": original.asset_path, "original_asset_sha256": original.asset_sha256,
                                      "invariants": original.invariants, "modality": self.module_id}.items():
                 if not group[column].eq(expected).all():
@@ -257,8 +263,9 @@ class MediaModule:
     def generate_variants(self, project, *, model, api_key=None, provider="openai", base_url=None,
                           progress_callback=None, event_callback=None):
         from chameleon.core.design import ensure_trial_indices
+        from chameleon.core.experiment import get_experiment_settings, normalize_connection
         from chameleon.distortion.generator import MAX_ATTEMPTS, _checkpoint_version, _rewrite, _write_checkpoint
-        from chameleon.models.providers import create_target_adapter, normalize_provider, PROVIDER_SPECS
+        from chameleon.models.providers import create_target_adapter
         from chameleon.models.pricing import estimate_measured_usage, estimate_project
         from chameleon.runs import RunJournal, row_identity
         originals = self._originals(project)
@@ -292,8 +299,14 @@ class MediaModule:
         # The editable CSV is authoritative. A user can repair a failed rewrite
         # without invoking a model again; discard the stale failure in that case.
         data.loc[~pending, "generation_error"] = ""
-        if questions_needed.any():
-            provider = normalize_provider(provider, base_url)
+        needs_generator = questions_needed.any()
+        env_name = None
+        if needs_generator:
+            generator = normalize_connection({
+                "provider": provider, "model": model, "base_url": base_url,
+            }, get_experiment_settings(project)["generator"], generator=True)
+            provider, model, base_url = generator["provider"], generator["model"], generator["base_url"]
+            env_name = generator["api_key_env"]
             connection = create_target_adapter(model=model, provider=provider, base_url=base_url, api_key=api_key)
         else:
             connection = nullcontext(None)
@@ -302,19 +315,23 @@ class MediaModule:
         suffix = {"image": ".png", "audio": ".wav", "video": ".mp4", "time_series": ".csv", "sensor": ".csv"}[self.module_id]
         version = _write_checkpoint(path, data, version)
         generation_run = None
-        quote = None
+        from chameleon.operations import current_control
+        control = current_control()
+        quote = control.cost_estimate if control is not None else None
         journal_context = nullcontext(None)
         if total:
             run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]
             generation_run = project.results_dir / "generation" / run_id
-            configuration = {"provider": provider if questions_needed.any() else "local",
-                             "model": model if questions_needed.any() else None, "base_url": base_url,
+            configuration = {"provider": provider if needs_generator else "local",
+                             "model": model if needs_generator else None,
+                             "base_url": base_url if needs_generator else None,
+                             "api_key_env": env_name,
                              "modality": self.module_id, "experiment": settings,
                              "prompt_version": "chameleon-paraphrase-v2", "max_attempts": MAX_ATTEMPTS,
                              "max_transform_attempts": MAX_MEDIA_ATTEMPTS,
                              "resumed_from_checkpoint": resumed_from_checkpoint,
                              "skipped_completed_variants": int((data.miu.ne(0) & ~pending).sum())}
-            if questions_needed.any():
+            if needs_generator and quote is None:
                 quote = estimate_project(project, connection_overrides={"generator": {
                     "provider": provider, "model": model, "base_url": base_url}})
             journal_context = RunJournal(generation_run, kind="generation", inputs=data.loc[pending],
@@ -340,9 +357,13 @@ class MediaModule:
                             details = dict(details)
                             event = details.pop("event")
                             telemetry = details.get("telemetry")
-                            estimate = estimate_measured_usage(quote, telemetry, role="generator")
-                            if estimate is not None:
-                                details["telemetry"] = {**telemetry, "cost_estimate": estimate}
+                            if telemetry is not None:
+                                try:
+                                    estimate = estimate_measured_usage(quote, telemetry, role="generator")
+                                    if estimate is not None:
+                                        details["telemetry"] = {**telemetry, "cost_estimate": estimate}
+                                except Exception as error:
+                                    details["telemetry"] = {**telemetry, "cost_error_type": type(error).__name__}
                             journal.event(event, row_id=identity, **public_slot, **details)
 
                         slot = int(record.trial_index) - 1
@@ -444,8 +465,7 @@ class MediaModule:
                             progress_callback(done, total)
             if journal is not None:
                 journal.finish("incomplete" if errors else "complete")
-        if questions_needed.any():
-            env_name = PROVIDER_SPECS[provider]["api_key_env"]
+        if needs_generator:
             project.update_user_config({"distortion": {"engine": {"vendor": provider, "provider": provider, "model_name": model,
                                                                  "api_base_url": base_url, "base_url": base_url, "api_key_env_var": env_name, "api_key_env": env_name}}})
         incomplete = int((data.distorted_question.astype(str).str.strip().eq("") | data.asset_path.astype(str).str.strip().eq("") | data.generation_error.astype(str).str.strip().ne("")).sum())

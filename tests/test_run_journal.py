@@ -149,6 +149,28 @@ class DurableRunTests(unittest.TestCase):
             self.kernel.evaluate(self.project, resume_run_id=directory.name)
         self.assertEqual(outside.read_text(), "untouched")
 
+    def test_connection_diagnostics_are_frozen_separately_and_not_scored_or_counted(self):
+        from chameleon.preflight import save_connection_receipt
+        receipt = {"status": "connected", "signature": "a" * 64, "checked_at": "2026-01-01T00:00:00+00:00",
+                   "provider": "python", "model": "fixture", "base_url": None, "modality": "text",
+                   "request_message": "Reply briefly.", "response": "Ready.", "latency_seconds": .01,
+                   "usage": {"input_tokens": 17, "output_tokens": 1}, "usage_source": "provider_response"}
+        save_connection_receipt(self.project, receipt, role="target")
+        output = self.kernel.evaluate(self.project, answer_fn=lambda *args: "B")
+        directory = output["report"].parent
+        path = directory / "connection_checks.json"
+        snapshot = path.read_bytes()
+        data = json.loads(snapshot)
+        self.assertEqual(len(data["receipts"]), 1)
+        self.assertEqual(data["receipts"][0]["usage"]["input_tokens"], 17)
+        score = json.loads(output["score"].read_text())
+        self.assertEqual(score["execution"]["total"], 2)
+        self.assertIsNone(score["usage"]["input_tokens"])
+        save_connection_receipt(self.project, {**receipt, "signature": "b" * 64, "response": "Later."}, role="target")
+        self.kernel.evaluate(self.project, answer_fn=lambda *args: self.fail("Complete run must not call again"),
+                             resume_run_id=directory.name)
+        self.assertEqual(path.read_bytes(), snapshot)
+
 
 class DurableMediaTests(unittest.TestCase):
     setUp = media_fixtures.ReleaseInvariantTests.setUp

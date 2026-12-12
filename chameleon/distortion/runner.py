@@ -17,6 +17,7 @@ import pandas as pd
 import numpy as np
 import requests
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Callable, Any
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -210,12 +211,17 @@ class DistortionRunner:
         
         saved_path = complete_path if complete_path.exists() else preliminary_path
         if saved_path.exists():
+            # The canonical dataset remains authoritative even when an old
+            # checkpoint has no question_type column.
+            if (self.config.project_dir / "original_data").is_dir():
+                self._load_original_questions()
             df = pd.read_csv(
                 saved_path, encoding="utf-8", keep_default_na=False,
                 dtype={column: str for column in (
                     "question_id", "distortion_id", "question_text", "distorted_question", "semantic_review",
                 )},
             )
+            self._require_multiple_choice(df)
             if saved_path == preliminary_path:
                 df.to_csv(complete_path, index=False, encoding="utf-8")
             return df
@@ -226,6 +232,24 @@ class DistortionRunner:
         df.to_csv(complete_path, index=False, encoding='utf-8')
         print(f"   ✓ Created {len(df)} rows for distortion")
         return df
+
+    @staticmethod
+    def _require_multiple_choice(data):
+        if "question_type" in data and data.question_type.ne("multiple_choice").any():
+            raise ValueError(
+                "Legacy DistortionRunner supports only multiple-choice questions. "
+                "Use BenchmarkKernel.generate_variants for reference-answer or mixed datasets."
+            )
+
+    def _load_original_questions(self):
+        from chameleon.core.datasets import load_project_questions
+
+        original_dir = self.config.project_dir / "original_data"
+        if not original_dir.is_dir():
+            raise FileNotFoundError(f"No original_data folder found at {original_dir}")
+        data = load_project_questions(SimpleNamespace(original_data_dir=original_dir))
+        self._require_multiple_choice(data)
+        return data
     
     def _create_preliminary_csv(self) -> pd.DataFrame:
         """
@@ -245,22 +269,11 @@ class DistortionRunner:
         - is_correct: Whether model's answer was correct (filled during evaluation)
         """
         
-        original_dir = self.config.project_dir / "original_data"
-        
-        if not original_dir.exists():
-            raise FileNotFoundError(f"No original_data folder found at {original_dir}")
-        
-        # Load all CSV files from original_data
-        csv_files = list(original_dir.glob("*.csv"))
-        if not csv_files:
-            raise FileNotFoundError(f"No CSV files found in {original_dir}")
-        
-        from chameleon.core.datasets import load_original_files
-        combined = load_original_files(sorted(csv_files)).rename(columns={
+        combined = self._load_original_questions().rename(columns={
             "question": "question_text", "answer_options": "options_json",
             "correct_answer": "answer",
         })
-        print(f"   Loaded {len(combined)} validated questions from {len(csv_files)} files")
+        print(f"   Loaded {len(combined)} validated questions")
 
         # Create preliminary data structure with exact column order
         preliminary_data = []

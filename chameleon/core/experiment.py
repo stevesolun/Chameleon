@@ -13,7 +13,7 @@ import pandas as pd
 
 REVIEW_FIELDS = ("semantic_review", "review_fingerprint", "reviewer", "review_reason", "reviewed_at")
 INPUT_FIELDS = (
-    "question_id", "question_text", "distorted_question", "options_json", "answer", "miu",
+    "question_id", "question_type", "question_text", "distorted_question", "options_json", "answer", "miu",
     "distortion_id", "subject", "modality", "axis", "question_mu", "media_mu",
     "asset_path", "asset_sha256", "original_asset_path", "original_asset_sha256",
     "invariants", "transform", "provenance_json",
@@ -30,6 +30,11 @@ def variant_fingerprint(row):
         value = row[key]
         if value is None or (not isinstance(value, (dict, list)) and pd.isna(value)):
             value = ""
+        # Multiple choice was implicit in older checkpoints. Adding its
+        # explicit default must not invalidate an otherwise unchanged review.
+        # A reference-answer row still binds its distinct grading mode.
+        if key == "question_type" and value in ("", "multiple_choice"):
+            continue
         if key in ("miu", "question_mu", "media_mu"):
             value = float(value)
         elif key == "trial_index":
@@ -115,7 +120,7 @@ def normalize_connection(values, current=None, *, generator=False):
     url = validate_endpoint(url)
     if selected == "mistral":
         if url:
-            raise ValueError("Native Mistral generation does not accept a custom base URL.")
+            raise ValueError("Custom base URLs require the OpenAI-compatible provider. Native Mistral uses its own endpoint.")
         default_env = "MISTRAL_API_KEY"
     else:
         selected = normalize_provider(selected, url)

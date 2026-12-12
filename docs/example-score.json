@@ -1,14 +1,14 @@
 {
   "score_version": "chameleon-repeated-v2",
-  "fingerprint_version": "chameleon-inputs-v2",
+  "fingerprint_version": "chameleon-inputs-v3",
   "scoring": {
     "aggregation": "trial_median",
     "weighting": "uniform",
     "answer_policy": "choice"
   },
   "model": "chameleon-ci",
-  "dataset_sha256": "ff8b3c5fc39f578b04abd922af939cf104f446083ea73a76f0f99e982dd44107",
-  "experiment_sha256": "aca89c6489a2d630445aae77209f900ede3aa2f9c66e2f4bb2145b5e5a32cc77",
+  "dataset_sha256": "9b6cef48298ae0fc1ba0967dc153f9c35ca7b9060059f664823135a66094cd19",
+  "experiment_sha256": "cba29fd63abe50a75ac64033541461cfd36944d8e0c270a2c89b00c56c7eebb5",
   "experimental_design": {
     "version": "chameleon-experiment-v1",
     "modality": "text",
@@ -68,11 +68,14 @@
       "weighting": "uniform",
       "answer_policy": "choice"
     },
-    "fingerprint_version": "chameleon-inputs-v2",
+    "fingerprint_version": "chameleon-inputs-v3",
+    "question_types": [
+      "multiple_choice"
+    ],
     "trial_assignments": [
       "generated_slot_v1"
     ],
-    "answer_parser_version": "chameleon-choice-parser-v1"
+    "answer_parser_version": "chameleon-answer-parser-v2"
   },
   "synthetic_demo": false,
   "demo_dataset": false,
@@ -143,10 +146,17 @@
     "fraction": 0.3333333333333333,
     "scored_correct_noncompliant": 10
   },
+  "question_types": {
+    "multiple_choice": 3
+  },
+  "answer_rules": {
+    "multiple_choice": "choice",
+    "reference_answer": "Unicode NFC normalization, case folding, and collapsed surrounding/internal whitespace; punctuation, mathematical notation and units remain significant. No semantic or LLM grading."
+  },
   "status": "complete",
   "baseline_accuracy": 0.6666666666666666,
   "answer_retention_on_baseline_correct": 1.0,
-  "answer_agreement_with_baseline": 0.6666666666666666,
+  "answer_agreement_with_baseline": 1.0,
   "accuracy_by_miu": [
     {
       "miu": 0.0,
@@ -325,26 +335,27 @@
     "model": "chameleon-ci",
     "provider": "openai-compatible",
     "adapter": "openai-compatible",
-    "prompt_version": "chameleon-single-choice-v1",
+    "prompt_version": "chameleon-answer-v2",
     "max_retries": 0,
     "generation_settings": "SDK/provider defaults; independent request for every row; no forced temperature",
     "answer_policy": "choice",
-    "answer_parser_version": "chameleon-choice-parser-v1",
+    "answer_parser_version": "chameleon-answer-parser-v2",
     "endpoint": "http://127.0.0.1:8080/v1",
     "routed_model": "chameleon-ci",
     "benchmark_module": "text",
-    "evaluated_at": "2026-12-03T10:58:26.575566+00:00"
+    "evaluated_at": "2026-12-12T11:36:47.311211+00:00"
   },
   "execution": {
-    "run_id": "20261203T105822196317Z-d791620c",
+    "run_id": "20261212T113642848130Z-c02a698c",
     "status": "complete",
     "resumed": false,
     "resume_count": 0,
     "skipped_completed": 0,
-    "created_at": "2026-12-03T10:58:22.203153+00:00",
-    "updated_at": "2026-12-03T10:58:26.581115+00:00",
-    "fingerprint": "8c04ca462de2b41594329b40636297a6f0f6ff524d9f62371c974bcff2aab391",
-    "input_fingerprint": "ae55a3af86867d2c9e149aed403a5b9acf0546c6cc3ead7b9fe820ffa5f7f755",
+    "created_at": "2026-12-12T11:36:42.854037+00:00",
+    "updated_at": "2026-12-12T11:36:47.316011+00:00",
+    "fingerprint": "c66c724eb070e06ccdb494b3fd24c34fb0f1ee50e3d6e8a10267563fbadc4d61",
+    "input_fingerprint": "02bae7faf68d22ab0eb92df83f93568323cd50aa568324b6e0686028c6be2ca1",
+    "pause_reason": null,
     "journal": "events.jsonl",
     "input_snapshot": "inputs.csv",
     "total": 15,
@@ -387,7 +398,7 @@
       "estimated_requests": 0,
       "unavailable_requests": 15
     },
-    "request_seconds": 3.6548389209999925
+    "request_seconds": 3.7872213049999743
   },
   "usage": {
     "input_tokens": 861,
@@ -419,5 +430,5 @@
     "estimated_requests": 0,
     "unavailable_requests": 15
   },
-  "created_at": "2026-12-03T10:58:26.924104+00:00"
+  "created_at": "2026-12-12T11:36:47.621664+00:00"
 }

@@ -1,16 +1,19 @@
-"""Deterministic multiple-choice parsing without access to the answer key.
+"""Deterministic choice parsing and normalized exact reference matching.
 
-The choice policy recognizes an unambiguous supplied choice, not free-form
-reasoning. Raw model text and strict output-format compliance remain separate.
+Parsing never sees the answer key. Reference comparison occurs after inference;
+it does not perform semantic grading. Label-format compliance is MC-only.
 """
 
 import re
+import unicodedata
 from dataclasses import dataclass
-from typing import Mapping
+from typing import Mapping, Optional
 
 
-ANSWER_PARSER_VERSION = "chameleon-choice-parser-v1"
+ANSWER_PARSER_VERSION = "chameleon-answer-parser-v2"
 ANSWER_POLICIES = ("strict", "choice")
+QUESTION_TYPES = ("multiple_choice", "reference_answer")
+REFERENCE_MATCH_RULE = "Unicode NFC normalization, case folding, and collapsed surrounding/internal whitespace; punctuation, mathematical notation and units remain significant. No semantic or LLM grading."
 
 
 @dataclass(frozen=True)
@@ -18,6 +21,44 @@ class ParsedChoice:
     label: str
     format_compliant: bool
     status: str
+
+
+@dataclass(frozen=True)
+class ParsedAnswer:
+    value: str
+    format_compliant: Optional[bool]
+    status: str
+    valid: bool
+
+
+def normalize_reference_answer(value: str) -> str:
+    """Canonical text equality, deliberately preserving math and punctuation."""
+    if not isinstance(value, str):
+        raise TypeError("A reference answer must be a string.")
+    return unicodedata.normalize("NFC", " ".join(unicodedata.normalize("NFC", value).split()).casefold())
+
+
+def parse_answer(raw: str, options: Mapping[str, str], question_type: str = "multiple_choice", policy: str = "strict") -> ParsedAnswer:
+    """Parse an answer without seeing the ground truth."""
+    if question_type not in QUESTION_TYPES:
+        raise ValueError("question_type must be multiple_choice or reference_answer.")
+    if policy not in ANSWER_POLICIES:
+        raise ValueError("answer_policy must be strict or choice.")
+    if question_type == "multiple_choice":
+        parsed = parse_choice(raw, options, policy)
+        return ParsedAnswer(parsed.label, parsed.format_compliant, parsed.status, bool(parsed.label))
+    if options:
+        raise ValueError("Reference-answer questions must not contain answer choices.")
+    value = normalize_reference_answer(raw)
+    return ParsedAnswer(value, None, "normalized_reference_answer" if value else "empty_reference_response", bool(value))
+
+
+def answer_is_correct(parsed: ParsedAnswer, expected_answer: str, question_type: str = "multiple_choice") -> bool:
+    """Compare only after inference; never pass the reference to an adapter."""
+    if question_type not in QUESTION_TYPES:
+        raise ValueError("question_type must be multiple_choice or reference_answer.")
+    expected = normalize_reference_answer(expected_answer) if question_type == "reference_answer" else expected_answer.strip().upper()
+    return parsed.valid and parsed.value == expected
 
 
 def _normalized(value: str) -> str:

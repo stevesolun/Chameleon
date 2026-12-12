@@ -2,12 +2,16 @@
 
 **Chameleon Score: 66.67 / 100**
 
+| Original questions | Completed requests | Correct | Incorrect | Unanswered |
+|---:|---:|---:|---:|---:|
+| 3 | 15 / 15 | 10 | 5 | 0 |
+
 Model: chameleon-ci  
 Provider: openai-compatible  
 Modality: text. Perturbation axis: question.  
 Scoring version: `chameleon-repeated-v2`  
-Dataset fingerprint: `ff8b3c5fc39f578b04abd922af939cf104f446083ea73a76f0f99e982dd44107`  
-Experiment fingerprint: `aca89c6489a2d630445aae77209f900ede3aa2f9c66e2f4bb2145b5e5a32cc77`
+Dataset fingerprint: `9b6cef48298ae0fc1ba0967dc153f9c35ca7b9060059f664823135a66094cd19`  
+Experiment fingerprint: `cba29fd63abe50a75ac64033541461cfd36944d8e0c270a2c89b00c56c7eebb5`
 
 Coverage: 15 / 15 requests.
 Original questions: 3. μ levels: 0.0, 0.5, 1.0.
@@ -15,15 +19,20 @@ Reviewer-approved variants: 12 / 12.
 
 ## Execution and request accounting
 
-Run: `20261203T105822196317Z-d791620c`. Status: `complete`. Resume count: 0.
-Responses reused on this invocation: 0.
-Request time (sum across attempts): 3.655 seconds.
-Per-request events and responses are saved in `events.jsonl`; the immutable input snapshot is `inputs.csv`.
-An interrupted in-flight request may have reached the provider without a committed response; explicit resume can repeat that request.
-Usage: {"cache\_read\_tokens": 448, "cache\_write\_tokens": null, "input\_tokens": 861, "output\_tokens": 50, "reasoning\_tokens": null, "total\_tokens": 911}.
-Usage coverage: {"cache\_read\_tokens": 15, "cache\_write\_tokens": 0, "input\_tokens": 15, "output\_tokens": 15, "reasoning\_tokens": 0, "reported\_requests": 15, "requests": 15, "total\_tokens": 15, "unavailable\_requests": 0, "unresolved\_requests": 0}.
-Cost: {"estimated\_requests": 0, "estimated\_usd": null, "reported\_requests": 0, "reported\_usd": null, "unavailable\_requests": 15}.
-Missing usage or charges are unknown. Estimated cost is separate from provider-reported cost; catalog/manual estimates use measured tokens at base rates without cache discounts.
+Run `20261212T113642848130Z-c02a698c` · **complete** · 0 resumes · 0 reused responses · 3.787 seconds across attempts.
+
+| Target evaluation | Amount | Attempts with data |
+|---|---:|---:|
+| Input tokens | 861 | 15 / 15 |
+| Output tokens | 50 | 15 / 15 |
+| Total tokens | 911 | 15 / 15 |
+| Cache reads | 448 | 15 / 15 |
+| Provider charge | Unknown | 0 / 15 |
+| Estimated cost | Unknown | 0 / 15 |
+
+The table covers target requests, including retries. Generation and connection probes are recorded separately. Totals cover only attempts with data. Price estimates use measured tokens at base rates without cache discounts. Keep estimates separate from provider charges.
+
+See `events.jsonl` for request history and `inputs.csv` for the fixed inputs. If a request reached the provider before its response was saved, resuming can repeat that request.
 
 ## Sample counts
 
@@ -31,9 +40,9 @@ Target requests per model: `3 * (1 + 2 * 2) = 15` using `Q * (1 + M * N)`.
 Q = 3 original questions; M = 2 nonzero μ levels; N = 2.
 The baseline runs once per question: 3 baseline requests and 12 distorted requests.
 
-Aggregation: `trial_median`. Level weighting: `uniform`. Answer policy: `choice`.
+Aggregation: `trial_median`. Level weighting: `uniform`. Multiple-choice answer policy: `choice`.
 
-Strict label-format compliance: 5 / 15 (33.3%). Correct answers accepted despite extra answer text: 10. Content correctness and strict output-format compliance are reported separately.
+Strict label-format compliance: 5 / 15 multiple-choice responses (33.3%). Correct answers accepted despite extra answer text: 10. Content correctness and strict output-format compliance are reported separately.
 
 ## Experiment settings
 
@@ -93,7 +102,7 @@ Each trial uses one saved variation of every original question. Trial accuracy i
 
 Baseline accuracy: 66.7%.
 Answer retention among baseline-correct questions: 100.0%.
-Answer agreement with baseline (correct or wrong): 66.7%.
+Answer agreement with baseline (correct or wrong): 100.0%.
 
 
 ## Performance by subject
@@ -130,9 +139,9 @@ These are observed answer changes and format/request failures. They do not estab
 - Reworded: What is 2 plus 2?
 - Choices: {"A": "3", "B": "4", "C": "5"}
 - Correct answer: B
-- Baseline model answer: A
-- Reworded model answer: A
-- Raw response: A
+- Baseline model answer: C
+- Reworded model answer: C
+- Raw response: C
 - Semantic review: baseline
 
 ### addition, μ=0.5, trial=1
@@ -142,7 +151,7 @@ These are observed answer changes and format/request failures. They do not estab
 - Reworded: What is the sum of 2 and 2?
 - Choices: {"A": "3", "B": "4", "C": "5"}
 - Correct answer: B
-- Baseline model answer: A
+- Baseline model answer: C
 - Reworded model answer: C
 - Raw response: C
 - Semantic review: approved
@@ -154,7 +163,7 @@ These are observed answer changes and format/request failures. They do not estab
 - Reworded: What total is obtained by adding 2 and 2?
 - Choices: {"A": "3", "B": "4", "C": "5"}
 - Correct answer: B
-- Baseline model answer: A
+- Baseline model answer: C
 - Reworded model answer: C
 - Raw response: C
 - Semantic review: approved
@@ -166,7 +175,7 @@ These are observed answer changes and format/request failures. They do not estab
 - Reworded: Adding 2 to 2 gives which result?
 - Choices: {"A": "3", "B": "4", "C": "5"}
 - Correct answer: B
-- Baseline model answer: A
+- Baseline model answer: C
 - Reworded model answer: C
 - Raw response: C
 - Semantic review: approved
@@ -178,7 +187,7 @@ These are observed answer changes and format/request failures. They do not estab
 - Reworded: When 2 is added to 2, what number results?
 - Choices: {"A": "3", "B": "4", "C": "5"}
 - Correct answer: B
-- Baseline model answer: A
+- Baseline model answer: C
 - Reworded model answer: C
 - Raw response: C
 - Semantic review: approved
@@ -195,3 +204,8 @@ These are observed answer changes and format/request failures. They do not estab
 - `results.csv`: every question, variant, answer, request status, and recorded media provenance.
 - `score.json`: precise score, weights, coverage, confidence interval, and provenance.
 - `failures.csv`: all failed or missing responses with their baseline pair.
+
+Results contain one row per μ × question × distortion. `mu` is the distortion level (`miu` is retained for compatibility), `question_id` identifies the source question, and `distortion_id` / `trial_index` identify the variation. The baseline uses μ=0 and trial 0.
+
+`expected_answer` is the fixed answer key; `model_answer` is the parsed response. `is_correct` is **1 for correct**, **0 for incorrect**, and **blank for unanswered or failed requests**. Always inspect `evaluation_status` and `evaluation_error` alongside correctness. The full response is retained as `raw_model_answer`.
+

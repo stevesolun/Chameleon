@@ -89,13 +89,13 @@ def direct_target_settings(target, *, provider=None, base_url=None, api_key_env=
 
     configured_url = target.get("base_url")
     try:
+        configured_url = validate_endpoint(configured_url)
         configured_provider = normalize_provider(target.get("provider", "openai"), configured_url)
     except ValueError:
         if provider is None and base_url is None:
             raise
         configured_provider = None
-    destination_changed = base_url is not None or (provider is not None and provider != configured_provider)
-    if base_url is None and (not destination_changed or provider == "openai-compatible"):
+    if base_url is None and provider in (None, configured_provider, "openai-compatible"):
         base_url = configured_url
     base_url = validate_endpoint(base_url)
     if provider is None:
@@ -104,7 +104,9 @@ def direct_target_settings(target, *, provider=None, base_url=None, api_key_env=
     if provider == "python":
         raise ValidationError("Use a Python answer function through the Python API.")
 
-    if api_key_env is None and not destination_changed:
+    # An explicit URL can repeat the saved endpoint, including a trailing slash.
+    # Reuse the configured credential name only for the same normalized destination.
+    if api_key_env is None and (provider, base_url) == (configured_provider, configured_url):
         api_key_env = target.get("api_key_env")
     validate_credential_variable(api_key_env)
     return provider, base_url, api_key_env or PROVIDER_SPECS[provider]["api_key_env"]
@@ -167,6 +169,12 @@ def cmd_init_noninteractive(args):
         model = validate_model_name(args.model)
         modality = args.modality or Modality.TEXT.value
         mode = args.evaluation_mode or "direct"
+        from chameleon.cli.journeys import apply_local_preset
+        args.provider, args.base_url = apply_local_preset(args.provider, args.base_url, getattr(args, "local_server", None))
+        generator_preset = getattr(args, "generator_local_server", None)
+        if generator_preset is not None:
+            args.generator_provider, args.generator_base_url = apply_local_preset(
+                getattr(args, "generator_provider", None), getattr(args, "generator_base_url", None), generator_preset)
         if mode == "batch" and modality != "text":
             raise ValidationError("Media modalities require --evaluation-mode direct. The legacy Batch path supports text only.")
         if args.backend not in (None, BackendType.OPENAI.value):
@@ -199,6 +207,8 @@ def cmd_init_noninteractive(args):
         else:
             from chameleon.media.assets import load_media_original_files
             data = load_media_original_files(args.data)
+        if mode == "batch":
+            _validate_batch_answers(data)
         if mode == "direct":
             from chameleon.kernel import BenchmarkKernel
             from chameleon.models.providers import PROVIDER_SPECS
@@ -291,18 +301,26 @@ def cmd_init_noninteractive(args):
 
 def _validate_direct_answers(data):
     multiple = data["correct_answer"].str.contains(",", regex=False)
+    if "question_type" in data:
+        multiple &= data["question_type"].eq("multiple_choice")
     if multiple.any():
         question_id = data.loc[multiple, "question_id"].iloc[0]
         raise ValueError(f"Question {question_id} has multiple correct choices. Direct evaluation requires one correct choice per question.")
+
+
+def _validate_batch_answers(data):
+    if "question_type" in data and data["question_type"].eq("reference_answer").any():
+        raise ValueError("Reference-answer questions require direct evaluation. Legacy OpenAI Batch supports multiple-choice text questions only.")
 
 
 def _project_input_files(project_path: Path) -> list[Path]:
     if not project_path.is_dir():
         raise FileNotFoundError(f"Project directory {project_path} does not exist. Check --project and --projects-dir.")
     original_dir = project_path / "original_data"
-    files = sorted(original_dir.glob("*.csv"))
+    canonical = original_dir / "questions.json"
+    files = [canonical] if canonical.exists() else sorted(original_dir.glob("*.csv"))
     if not files:
-        raise FileNotFoundError(f"Add a CSV of multiple-choice questions to {original_dir}.")
+        raise FileNotFoundError(f"Add a canonical questions.json or questions CSV to {original_dir}.")
     return files
 
 
@@ -404,6 +422,8 @@ def cmd_doctor(args):
                 provider, _, target_key = direct_target_settings(target)
             elif not is_demo and (target.get("provider") or target.get("vendor", "openai")) != "openai":
                 raise ValueError("OpenAI Batch uses the OpenAI provider. Set target_model.mode to direct and choose a provider in config.yaml.")
+            elif not is_demo:
+                _validate_batch_answers(data)
             print(f"Project {project_name} has valid input structure for {len(data):,} questions.")
             env_path = project_path / Project.ENV_FILE
             if env_path.is_file():

@@ -11,11 +11,19 @@ from typing import Callable, Dict, Optional
 from urllib.parse import urlsplit
 from chameleon.models.usage import response_telemetry, validate_call_options
 
-PROMPT_VERSION = "chameleon-single-choice-v1"
+PROMPT_VERSION = "chameleon-answer-v2"
 SYSTEM_PROMPT = (
     "Answer the multiple-choice question. Select exactly one of the supplied "
     "option labels. Return only that label, without explanation."
 )
+REFERENCE_SYSTEM_PROMPT = "Answer the question. Return only the concise answer, without explanation or commentary."
+
+
+def answer_prompt(question, options):
+    """Build target messages from question/choices only, never a reference."""
+    if options:
+        return SYSTEM_PROMPT, question + "\n\n" + "\n".join(f"{key}: {value}" for key, value in options.items())
+    return REFERENCE_SYSTEM_PROMPT, question
 
 PROVIDER_SPECS = {
     "openai": {"label": "OpenAI", "api_key_env": "OPENAI_API_KEY", "model_prefix": "", "adapter": "openai-compatible"},
@@ -137,10 +145,10 @@ class TargetAdapter:
     def __call__(self, question: str, options: Dict[str, str]) -> str:
         if self._answer_fn is not None:
             return self._invoke(self._answer_fn, question, dict(options))
-        options_text = "\n".join(f"{key}: {value}" for key, value in options.items())
+        system, prompt = answer_prompt(question, options)
         return self.complete([
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"{question}\n\n{options_text}"},
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
         ])
 
     def complete(self, messages) -> str:

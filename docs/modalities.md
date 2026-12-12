@@ -1,6 +1,6 @@
 # Modality inputs, transformations and model connections
 
-Chameleon has executable modules for **text, image, audio, video, time-series and sensor** multiple-choice tasks. Each project uses one modality and one transformation schedule. The original question, ordered answer choices and correct label remain fixed anchors for every variant.
+Chameleon has executable modules for **text, image, audio, video, time-series and sensor** tasks with multiple-choice or literal reference answers. Each project uses one modality and one transformation schedule. The original question, question type, any ordered answer choices and correct answer remain fixed anchors for every variant. Reference answers use [normalized exact matching](scoring.md#reference-answer-matching), not semantic grading.
 
 The model must support the project's input. A provider connection does not make a text-only model capable of processing audio or video. Unsupported transports fail before evaluation; a provider may also reject a model that lacks the selected capability.
 
@@ -85,6 +85,7 @@ These entries describe implemented request transports. The exact model still nee
 | Google / Gemini | Image input | Native file input | Native file input | Text representation |
 | xAI / Grok | Image input | Not implemented | Not implemented | Text representation |
 | OpenRouter | Image input | Responses audio input | Responses video input | Text representation |
+| Mistral | Not implemented | Not implemented | Not implemented | Text representation |
 | OpenAI-compatible server | Requires `image_url` support | Requires `input_audio` support | Requires `video_url` support | Text representation |
 | Python callback | Your implementation | Your implementation | Your implementation | Your implementation |
 

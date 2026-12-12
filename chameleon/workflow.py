@@ -266,7 +266,8 @@ class ChameleonWorkflow:
             kernel = BenchmarkKernel(self.config.project_dir.parent)
             project = kernel.load_project(self.config.project_name)
             project = kernel.configure(project, levels=self.config.miu_values, variants=self.config.distortions_per_question)
-            files = sorted(project.original_data_dir.glob("*.csv"))
+            from chameleon.cli.onboarding import _project_input_files
+            files = _project_input_files(project.project_dir)
             if project.config.modality == "text":
                 originals = load_original_files(files)
             else:
@@ -274,6 +275,11 @@ class ChameleonWorkflow:
                 originals = load_media_original_files(files, asset_root=project.project_dir)
             frame = kernel.validate_input(originals, project.config.modality)
             return {"status": "validated", "questions": len(frame)}
+        if self.config.target_mode == "batch":
+            from types import SimpleNamespace
+            from chameleon.core.datasets import load_project_questions
+            from chameleon.cli.onboarding import _validate_batch_answers
+            _validate_batch_answers(load_project_questions(SimpleNamespace(original_data_dir=self.original_data_dir)))
         complete_csv = self.distorted_data_dir / "distortions_complete.csv"
         preliminary_csv = self.distorted_data_dir / "preliminary_distortions.csv"
         if complete_csv.is_file():
@@ -555,7 +561,8 @@ class ChameleonWorkflow:
             )
             if not csv_path.is_file():
                 raise ValueError("No direct evaluation results found. Run chameleon evaluate --mode direct first.")
-            df = pd.read_csv(csv_path, keep_default_na=False, dtype={"question_id": str, "distortion_id": str})
+            df = pd.read_csv(csv_path, keep_default_na=False, dtype={key: str for key in (
+                "question_id", "distortion_id", "answer", "raw_model_answer", "target_model_answer", "options_json", "question_type")})
             paths = write_benchmark_report(df, csv_path.parent)
             report_path = Path(paths["report"])
             if not report_path.is_file():

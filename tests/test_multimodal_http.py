@@ -98,6 +98,7 @@ class MediaHTTPFixture(unittest.TestCase):
         # escape the simulated transport. Credentials are deliberately fake.
         with ExitStack() as context:
             context.enter_context(patch.dict(os.environ, {"LITELLM_LOCAL_MODEL_COST_MAP": "True",
+                "LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS": "True",
                 "LITELLM_TELEMETRY": "False", "DO_NOT_TRACK": "1", "OPENAI_API_KEY": "unselected-hosted-key",
                 "OPENAI_BASE_URL": "https://unselected.example/v1"}))
             context.enter_context(patch.object(httpx.Client, "send", send))

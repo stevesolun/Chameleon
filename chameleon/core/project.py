@@ -5,6 +5,7 @@ Handles project creation, loading, and file management.
 """
 
 import yaml
+import json
 import os
 import re
 import shutil
@@ -13,6 +14,7 @@ from datetime import datetime
 from typing import Optional, List, Dict, Any
 import pandas as pd
 from uuid import uuid4
+from types import SimpleNamespace
 
 from chameleon.core.schemas import (
     ProjectConfig, 
@@ -34,12 +36,13 @@ class Project:
     README_FILE = "README.md"
     GITIGNORE_FILE = ".gitignore"
     
-    SUBDIRS = ["original_data", "distorted_data", "results", "analysis"]
+    SUBDIRS = ["config", "original_data", "distorted_data", "results", "analysis"]
     
     def __init__(self, config: ProjectConfig):
         """Initialize project from config."""
         self.config = config
         self.project_dir = Path(config.project_dir)
+        self.config_dir = self.project_dir / "config"
         self.original_data_dir = Path(config.original_data_dir)
         self.distorted_data_dir = Path(config.distorted_data_dir)
         self.results_dir = Path(config.results_dir)
@@ -137,8 +140,103 @@ class Project:
         # Use model_dump with mode='json' to get plain dict without Python objects
         config_dict = self.config.model_dump(mode='json')
         
-        with open(config_path, 'w', encoding='utf-8') as f:
-            yaml.safe_dump(config_dict, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+        content = yaml.safe_dump(config_dict, default_flow_style=False, allow_unicode=True, sort_keys=False)
+        self._publish_configuration_files({config_path: content, **self._configuration_export_files()})
+
+    def configuration_document(self, user_config=None):
+        """Build a portable export from recognized settings, never credentials.
+
+        The root YAML files remain authoritative. This helper reads their known
+        effective settings; arbitrary user-config fields and .env are excluded.
+        It does not write files, so UI and CLI downloads can use fresh settings.
+        """
+        from chameleon.core.experiment import get_experiment_settings
+        user_config = self.get_user_config() if user_config is None else user_config
+        proxy = SimpleNamespace(config=self.config, get_user_config=lambda: user_config)
+        try:
+            settings = get_experiment_settings(proxy)
+            status = "ready"
+        except (ValueError, TypeError, KeyError, AttributeError):
+            # Low-level legacy projects/plugins can precede a complete benchmark
+            # configuration. Export no unvalidated fields or exception text.
+            settings, status = None, "requires_configuration"
+        return {
+            "schema_version": "chameleon-project-config-v1",
+            "project": {"name": self.config.project_name,
+                        "modality": getattr(self.config.modality, "value", self.config.modality)},
+            "authority": {"project": "project_config.yaml", "settings": "config.yaml",
+                          "export": "snapshot_only"},
+            "paths": {name: name + "/" for name in self.SUBDIRS},
+            "configuration_status": status,
+            "settings": settings,
+        }
+
+    def _configuration_export_files(self, user_config=None):
+        document = self.configuration_document(user_config)
+        names = set()
+        for role in ("generator", "target"):
+            name = (document["settings"] or {}).get(role, {}).get("api_key_env")
+            if name and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                names.add(name)
+        environment = (
+            "# Optional environment variable names for this project's connections.\n"
+            "# No key values are exported. Keep actual credentials in the encrypted\n"
+            "# vault or your process environment. An existing root .env is manually managed.\n"
+        ) + "".join(name + "=\n" for name in sorted(names))
+        readme = """# Project configuration exports
+
+`current.json` is a portable, secret-free snapshot for download and inspection.
+Chameleon refreshes it when project settings are saved. It contains the effective
+μ grid, variants per μ, target and generator connections, modality/transform,
+transport, and scoring settings. API key environment-variable **names** may be
+included; key values, the encrypted vault, and `.env` contents are never copied.
+
+The root `project_config.yaml` is the project metadata source. The root
+`config.yaml` overrides its recognized experiment settings and remains the
+editable run configuration. **These root YAML files are authoritative.** Editing
+`config/current.json` has no effect. After editing root YAML by hand, save settings
+in Chameleon or call `project.export_configuration()` to refresh this snapshot;
+`project.configuration_document()` always builds a fresh download in memory.
+
+`.env.example` contains empty placeholders only. It does not configure credentials
+automatically. Existing manually managed root `.env` files remain supported.
+The project can be moved with its original_data/, distorted_data/, and results/
+directories; exported paths are relative to the project root.
+"""
+        return {
+            self.config_dir / "current.json": json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            self.config_dir / "README.md": readme,
+            self.config_dir / ".env.example": environment,
+        }
+
+    def _publish_configuration_files(self, contents):
+        """Stage all outputs first and restore old files on publication failure."""
+        staged, previous, published = {}, {}, []
+        try:
+            for path, content in contents.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                previous[path] = path.read_bytes() if path.is_file() else None
+                temporary = path.with_name(path.name + "." + uuid4().hex + ".tmp")
+                staged[path] = temporary
+                temporary.write_text(content, encoding="utf-8")
+            for path, temporary in staged.items():
+                temporary.replace(path)
+                published.append(path)
+        except Exception:
+            for path in reversed(published):
+                if previous[path] is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(previous[path])
+            raise
+        finally:
+            for temporary in staged.values():
+                temporary.unlink(missing_ok=True)
+
+    def export_configuration(self):
+        """Refresh the public configuration folder and return current.json."""
+        self._publish_configuration_files(self._configuration_export_files())
+        return self.config_dir / "current.json"
     
     def _create_readme(self):
         """Create project README."""
@@ -148,14 +246,17 @@ class Project:
 
 {self.config.description or 'Chameleon evaluation project.'}
 
-## Configuration
+## Initial configuration
+
+Current effective settings are exported in [config/current.json](config/current.json).
+The values below describe project creation.
 
 - **Modality:** {self.config.modality}
 - **Model:** {self.config.model_name}
 - **Backend:** {self.config.backend_type}
 - **Created:** {self.config.metadata.created_at}
 
-## Distortion Settings
+## Initial distortion settings
 
 - **Miu Values:** {self.config.distortion_config.miu_values}
 - **Distortions per Question:** {self.config.distortion_config.distortions_per_question}
@@ -163,24 +264,27 @@ class Project:
 
 ## Directory Structure
 
-```
-{self.config.project_name}/
-├── original_data/      # Original input data (CSV, JSON)
-├── distorted_data/     # Distorted versions for each miu level
-├── results/            # Model evaluation outputs
-├── analysis/           # Analysis reports and visualizations
-├── config.yaml         # User configuration (miu, distortions, etc.)
-├── project_config.yaml # Full project configuration
-├── .env                # API keys (git-ignored)
-└── README.md
-```
+| Path | Contents |
+| --- | --- |
+| `config/` | Portable current.json snapshot, README, and empty .env.example |
+| `original_data/` | Canonical questions.json, CSV compatibility mirror, and source assets |
+| `distorted_data/` | Generated questions and transformed assets |
+| `results/` | Independent evaluation/generation runs, logs, and reports |
+| `analysis/` | Additional analysis outputs |
+| `config.yaml` | Authoritative editable experiment settings |
+| `project_config.yaml` | Authoritative project metadata and legacy defaults |
+
+`config/current.json` is an export, never a second configuration source.
+Credentials stay in the encrypted vault or environment. A manually managed root
+`.env` remains optional and is excluded from configuration exports.
 
 ## Usage
 
-1. Add original data to `original_data/`
-2. Generate distortions: `python cli.py distort --project {self.config.project_name}`
-3. Run evaluation: `python cli.py evaluate --project {self.config.project_name}`
-4. Analyze results: `python cli.py analyze --project {self.config.project_name}`
+1. Inspect the canonical questions in `original_data/questions.json`.
+2. Generate distortions: `chameleon distort --project {self.config.project_name}`.
+3. Review each nonzero variant for unchanged meaning and ground truth in the dashboard or CLI.
+4. Evaluate: `chameleon evaluate --project {self.config.project_name}`.
+5. Display the saved report: `chameleon report --project {self.config.project_name}`.
 
 ## Files
 
@@ -234,12 +338,8 @@ __pycache__/
         """Create user config.yaml file."""
         config_path = self.project_dir / self.USER_CONFIG_FILE
         
-        temporary = config_path.with_name(config_path.name + "." + uuid4().hex + ".tmp")
-        try:
-            temporary.write_text(yaml.safe_dump(config, default_flow_style=False, allow_unicode=True, sort_keys=False), encoding="utf-8")
-            temporary.replace(config_path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        content = yaml.safe_dump(config, default_flow_style=False, allow_unicode=True, sort_keys=False)
+        self._publish_configuration_files({config_path: content, **self._configuration_export_files(config)})
     
     @classmethod
     def load(cls, project_path: Path) -> "Project":
@@ -296,8 +396,17 @@ __pycache__/
         return cls(config)
     
     def load_original_data(self, filename: Optional[str] = None) -> pd.DataFrame:
-        """Load original data from project."""
-        return self._load_data_from_dir(self.original_data_dir, filename)
+        """Read canonical questions once, with legacy source-file fallback."""
+        from chameleon.core.datasets import load_original_files, load_project_questions
+        if filename:
+            path = self.original_data_dir / filename
+            if not path.is_file():
+                raise FileNotFoundError(f"File not found: {path}")
+            return load_original_files([path])
+        if not any(path.is_file() and path.suffix.lower() in {".csv", ".tsv", ".json", ".jsonl", ".xlsx", ".xlsm"}
+                   for path in self.original_data_dir.iterdir()):
+            raise FileNotFoundError(f"No data files found in {self.original_data_dir}")
+        return load_project_questions(self)
     
     def load_distorted_data(self, filename: Optional[str] = None) -> pd.DataFrame:
         """Load distorted data from project."""

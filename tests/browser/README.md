@@ -33,6 +33,9 @@ and inference server separately. Retain the artifact directory even on failure.
 | Evaluation consent and run | Disabled gate followed by actual model evaluation |
 | Cost calculator | Live catalog refresh control, manual rates, estimated tokens and downloaded quote |
 | Results and complete-run download | Coverage, model ID, per-μ trial medians and score contributions, CSV and ZIP contents |
+| Download Markdown, prepare and download PDF | Read actual files, verify model and score, compare with the same run reopened in the CLI |
+| Manual reference-answer launch | Structured configuration, diagnostic reply, estimate, consent and launch with a simulated HTTP provider |
+| Pause and quota recovery | Pause during generation, review, inject HTTP 429 during evaluation, resume only unfinished requests |
 | Run history and event downloads | Saved generation/evaluation records, persisted activity and exported evidence |
 | Forced HTTP 503 during real evaluation | Local forwarding proxy fails the second request; saved first response survives and incomplete score is withheld |
 | Load saved connection and resume | Correct destination restored, explicit consent, only the unresolved request repeated |

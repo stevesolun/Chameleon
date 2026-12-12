@@ -17,6 +17,37 @@ class TestUIInputs(unittest.TestCase):
         stream.name = name
         return stream
 
+    def test_builder_draft_fields_preserve_literal_answers_and_reject_invalid_types(self):
+        from chameleon.ui import _draft_field, _validate_draft_values
+        rows = [{"question_id": "q1", "question": "Give the identifier.", "question_type": "reference_answer",
+                 "answer_options": {}, "correct_answer": "001"}]
+        values = {"setup_input_method": "Build questions manually", "setup_builder_questions": rows,
+                  "builder_type": "reference_answer", "builder_reference": "001", "builder_choice_count": 8}
+        self.assertTrue(all(_draft_field(key) for key in values))
+        _validate_draft_values(values)
+        self.assertEqual(rows[0]["correct_answer"], "001")
+        for key in ("setup_session_key_target_scope", "setup_receipt_target", "setup_launch_consent_binding", "operation_key_id"):
+            self.assertFalse(_draft_field(key))
+        with self.assertRaises(ValueError):
+            _validate_draft_values({"builder_choice_count": 9})
+        with self.assertRaises(ValueError):
+            _validate_draft_values({"builder_type": "ungraded"})
+
+    def test_launch_secret_reset_rotates_widgets_and_revokes_checks_and_consents(self):
+        from types import SimpleNamespace
+        from chameleon.ui import _clear_launch_credentials
+        state = {"setup_session_key_target_a_0": "secret", "operation_key_run_a_0": "secret",
+                 "setup_receipt_target": {"status": "connected"}, "setup_launch_consent_a": True,
+                 "operation_consent_a": True, "setup_builder_questions": [{"question_id": "q"}]}
+        _clear_launch_credentials(SimpleNamespace(session_state=state))
+        self.assertEqual(state["_launch_credentials_epoch"], 1)
+        self.assertEqual(state["setup_session_key_target_a_0"], "")
+        self.assertEqual(state["operation_key_run_a_0"], "")
+        self.assertFalse(state["setup_launch_consent_a"])
+        self.assertFalse(state["operation_consent_a"])
+        self.assertNotIn("setup_receipt_target", state)
+        self.assertEqual(state["setup_builder_questions"], [{"question_id": "q"}])
+
     def test_wizard_generator_save_failure_rolls_back_only_new_project(self):
         from unittest.mock import patch
         frame = pd.DataFrame([{"question_id": "q1", "question": "What is 2 plus 2?",
@@ -116,8 +147,10 @@ class TestUIInputs(unittest.TestCase):
         from chameleon.ui import report_archive
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            names = {"run.json", "inputs.csv", "events.jsonl", "estimate.json", "generation_run.json", "generation_events.jsonl"}
+            names = {"run.json", "inputs.csv", "events.jsonl", "estimate.json", "generation_run.json", "generation_events.jsonl",
+                     "generation_estimate.json", "connection_checks.json", "final_report/REPORT.md", "final_report/score.json"}
             for name in names:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text("public evidence", encoding="utf-8")
             (root / ".env").write_text("SECRET=private", encoding="utf-8")
             try:
@@ -127,6 +160,134 @@ class TestUIInputs(unittest.TestCase):
             with zipfile.ZipFile(io.BytesIO(report_archive(root))) as archive:
                 self.assertEqual(set(archive.namelist()), names)
                 self.assertNotIn(b"private", b"".join(archive.read(name) for name in archive.namelist()))
+
+    def test_answer_table_preserves_literals_and_rejects_malformed_or_linked_csv(self):
+        import os
+        from unittest.mock import MagicMock, patch
+        from chameleon.ui import _show_run_answers
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            path = directory / "results.csv"
+            path.write_text("question_id,distortion_id,expected_answer,model_answer,raw_model_answer,is_correct\n"
+                            "001,002,NA,1e3,0001,0\n", encoding="utf-8")
+            st = MagicMock()
+            _show_run_answers(st, directory)
+            row = st.dataframe.call_args.args[0].iloc[0]
+            self.assertEqual(row.tolist(), ["001", "002", "NA", "1e3", "0001", 0])
+            for invalid in (b"", b"wrong,headers\n1,2", b"question_id,is_correct\n1,\"private", b"\xff"):
+                path.write_bytes(invalid)
+                st.reset_mock()
+                _show_run_answers(st, directory)
+                st.dataframe.assert_not_called()
+                st.warning.assert_called_once()
+                self.assertNotIn("private", st.warning.call_args.args[0])
+            path.unlink()
+            private = directory / "private.csv"
+            private.write_text("question_id,is_correct\nprivate,1\n", encoding="utf-8")
+            for link in (os.link, os.symlink):
+                try:
+                    link(private, path)
+                except OSError:
+                    continue  # Some Windows CI hosts do not permit symbolic links.
+                st.reset_mock()
+                with patch("pandas.read_csv") as read:
+                    _show_run_answers(st, directory)
+                    read.assert_not_called()
+                st.dataframe.assert_not_called()
+                st.warning.assert_called_once()
+                path.unlink()
+
+    def test_pdf_download_is_on_demand_bound_to_run_and_matches_zip(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, Mock, patch
+        from chameleon.ui import _report_downloads
+        renderer = Mock(side_effect=[b"%PDF-1.7 first", b"%PDF-1.7 resumed"])
+        st = MagicMock(session_state={})
+        markdown, pdf, archive = st.columns.return_value = [MagicMock() for _ in range(3)]
+        slot = pdf.empty.return_value
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+                "sys.modules", {"chameleon.pdf_report": SimpleNamespace(render_pdf=renderer)}):
+            directory = Path(folder) / "run with spaces"
+            directory.mkdir()
+            (directory / "score.json").write_text('{"chameleon_score": null}')
+            (directory / "REPORT.md").write_bytes("# Chameleon μ".encode())
+            (directory / "final_report").mkdir()
+            (directory / "final_report" / "REPORT.pdf").write_bytes(b"stale")
+            slot.button.return_value = False
+            _report_downloads(st, directory, "my/project")
+            renderer.assert_not_called()
+            self.assertEqual(markdown.download_button.call_args.args[1], "# Chameleon μ".encode())
+            self.assertRegex(markdown.download_button.call_args.args[2], r"^[A-Za-z0-9_.-]+\.md$")
+            with zipfile.ZipFile(io.BytesIO(archive.download_button.call_args.args[1])) as bundle:
+                self.assertNotIn("final_report/REPORT.pdf", bundle.namelist())
+
+            slot.button.return_value = True
+            _report_downloads(st, directory, "my/project")
+            _report_downloads(st, directory, "my/project")
+            renderer.assert_called_once_with(directory)
+            self.assertEqual(slot.download_button.call_args.args[1], b"%PDF-1.7 first")
+            with zipfile.ZipFile(io.BytesIO(archive.download_button.call_args.args[1])) as bundle:
+                self.assertEqual(bundle.read("final_report/REPORT.pdf"), b"%PDF-1.7 first")
+
+            (directory / "score.json").write_text('{"chameleon_score": 100}')
+            _report_downloads(st, directory, "my/project")
+            self.assertEqual(slot.download_button.call_args.args[1], b"%PDF-1.7 resumed")
+            other = Path(folder) / "second-run"
+            other.mkdir()
+            (other / "REPORT.md").write_bytes(b"Another report")
+            (other / "score.json").write_bytes(b"{}")
+            slot.button.return_value = False
+            slot.download_button.reset_mock()
+            _report_downloads(st, other, "my/project")
+            slot.download_button.assert_not_called()
+            self.assertNotIn("_prepared_report_pdf", st.session_state)
+
+    def test_pdf_failure_keeps_markdown_and_archive_available_without_leaking_errors(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, Mock, patch
+        from chameleon.ui import _report_downloads
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            (directory / "score.json").write_text("{}")
+            (directory / "REPORT.md").write_text("Report")
+            for error in (ImportError("private-library-detail"), ValueError("private-report-detail")):
+                with self.subTest(error=error), patch.dict("sys.modules", {
+                        "chameleon.pdf_report": SimpleNamespace(render_pdf=Mock(side_effect=error))}):
+                    st = MagicMock(session_state={})
+                    markdown, pdf, archive = st.columns.return_value = [MagicMock() for _ in range(3)]
+                    pdf.empty.return_value.button.return_value = True
+                    _report_downloads(st, directory, "project")
+                    st.error.assert_called_once()
+                    self.assertNotIn("private", st.error.call_args.args[0])
+                    markdown.download_button.assert_called_once()
+                    archive.download_button.assert_called_once()
+                    pdf.empty.return_value.download_button.assert_not_called()
+                    self.assertEqual(st.session_state, {})
+
+    def test_archive_rejects_linked_final_report_parent_and_report_picker_uses_root(self):
+        from chameleon.ui import report_archive, saved_report_paths
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = root / "run"
+            final = run / "final_report"
+            final.mkdir(parents=True)
+            (run / "REPORT.md").write_text("root report", encoding="utf-8")
+            (final / "REPORT.md").write_text("nested report", encoding="utf-8")
+            (final / "score.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(saved_report_paths(root), [run / "REPORT.md"])
+            (final / "REPORT.md").unlink()
+            (final / "score.json").unlink()
+            final.rmdir()
+            secret = root / "private"
+            secret.mkdir()
+            (secret / "REPORT.md").write_text("secret", encoding="utf-8")
+            try:
+                final.symlink_to(secret, target_is_directory=True)
+            except OSError:
+                return
+            with zipfile.ZipFile(io.BytesIO(report_archive(run))) as archive:
+                self.assertEqual(archive.namelist(), ["REPORT.md"])
+                self.assertEqual(archive.read("REPORT.md"), b"root report")
 
 
 class TestUIReviewHelpers(unittest.TestCase):

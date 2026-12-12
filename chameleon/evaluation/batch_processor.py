@@ -439,7 +439,9 @@ class BatchProcessor:
         if not csv_path.exists():
             raise FileNotFoundError(f"No distorted data found in {self.config.project_dir / 'distorted_data'}")
         
-        return pd.read_csv(csv_path, encoding='utf-8')
+        data = pd.read_csv(csv_path, encoding='utf-8')
+        _require_multiple_choice(data)
+        return data
     
     def create_batches(self) -> List[Path]:
         """
@@ -921,6 +923,12 @@ class BatchProcessor:
         self._save_tracking(existing)
 
 
+def _require_multiple_choice(data):
+    """The legacy batch parser scores labels only; never guess reference grades."""
+    if "question_type" in data and not data.question_type.fillna("").eq("multiple_choice").all():
+        raise ValueError("Legacy batch evaluation supports only multiple-choice questions. Use direct evaluation for reference-answer or mixed datasets.")
+
+
 def run_evaluation(
     project_name: str,
     projects_dir: str = "Projects",
@@ -958,6 +966,9 @@ def run_evaluation(
     
     config = config or EvaluationConfig.from_project(project_name, projects_dir)
     processor = BatchProcessor(config)
+    # Validate before tier detection, which can issue provider requests.
+    df = processor._load_distorted_data()
+    _require_multiple_choice(df)
     
     print(f"\n📁 Project: {project_name}")
     print(f"🤖 Target Model: {config.model}")
@@ -978,7 +989,6 @@ def run_evaluation(
     print("STEP 1: Loading Distortions Data")
     print("-" * 40)
     
-    df = processor._load_distorted_data()
     total_rows = len(df)
     if total_rows == 0:
         return {"status": "error", "message": "No questions found to evaluate"}

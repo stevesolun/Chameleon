@@ -7,6 +7,7 @@ Only question rewriting is mocked in the question/joint protocol tests.
 
 import contextlib
 import io
+import hashlib
 import json
 import shutil
 import subprocess
@@ -171,17 +172,36 @@ class MediaReleaseJourneys(unittest.TestCase):
         self.assertEqual(settings["transform"], transform)
         with zipfile.ZipFile(io.BytesIO(report_archive(output["report"].parent))) as bundle:
             expected_files = {"REPORT.md", "score.json", "results.csv", "failures.csv",
-                              "run.json", "inputs.csv", "events.jsonl"}
-            generation_files = {"generation_run.json": "run.json", "generation_events.jsonl": "events.jsonl"}
+                              "run.json", "inputs.csv", "events.jsonl", "final_report/REPORT.md", "final_report/score.json"}
+            generation_files = {"generation_run.json": "run.json", "generation_events.jsonl": "events.jsonl",
+                                "generation_estimate.json": "estimate.json"}
             expected_files.update(name for name in generation_files if (output["report"].parent / name).is_file())
             self.assertEqual(set(bundle.namelist()), expected_files)
             self.assertEqual(json.loads(bundle.read("score.json")), summary)
+            self.assertEqual(json.loads(bundle.read("final_report/score.json")), summary)
+            self.assertIn(b"../results.csv", bundle.read("final_report/REPORT.md"))
             # These journeys generated variants before evaluation, so both
-            # snapshots must exist and exactly match that completed invocation.
+            # run/events snapshots must match that completed invocation. The
+            # copied manifest only rewrites its estimate filename for the ZIP.
             for archived, source_name in generation_files.items():
+                if archived == "generation_estimate.json" and not (Path(generated["run_directory"]) / source_name).is_file():
+                    self.assertNotIn(archived, expected_files)
+                    continue
                 self.assertIn(archived, expected_files)
-                self.assertEqual(bundle.read(archived), (Path(generated["run_directory"]) / source_name).read_bytes())
+                source = (Path(generated["run_directory"]) / source_name).read_bytes()
+                if archived == "generation_run.json":
+                    source_manifest = json.loads(source)
+                    if source_manifest.get("estimate_file"):
+                        self.assertEqual(source_manifest["estimate_file"], "estimate.json")
+                        source_manifest["estimate_file"] = "generation_estimate.json"
+                    self.assertEqual(json.loads(bundle.read(archived)), source_manifest)
+                else:
+                    self.assertEqual(bundle.read(archived), source)
             generation_manifest = json.loads(bundle.read("generation_run.json"))
+            if generation_manifest.get("estimate_file"):
+                estimate = json.loads(bundle.read(generation_manifest["estimate_file"]))
+                serialized = json.dumps(estimate, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
+                self.assertEqual(hashlib.sha256(serialized.encode()).hexdigest(), generation_manifest["estimate_sha256"])
             self.assertEqual(generation_manifest["run_id"], generated["run_id"])
             self.assertEqual(generation_manifest["kind"], "generation")
             self.assertEqual(generation_manifest["completed"], 2)
@@ -249,8 +269,9 @@ class MediaReleaseJourneys(unittest.TestCase):
         failure = report["failures"][0]
         self.assertEqual(failure["evaluation_error"], "TimeoutError")
         self.assertTrue((project.project_dir / failure["asset_path"]).is_file())
-        for path in output["report"].parent.iterdir():
-            self.assertNotIn("PRIVATE_PROVIDER_DIAGNOSTIC", path.read_text(encoding="utf-8"))
+        for path in output["report"].parent.rglob("*"):
+            if path.is_file():
+                self.assertNotIn("PRIVATE_PROVIDER_DIAGNOSTIC", path.read_text(encoding="utf-8"))
 
     def test_rejected_variant_remains_blocked_after_reloading_from_cli(self):
         project = self.reviewed_image()
@@ -389,6 +410,46 @@ class MediaReleaseJourneys(unittest.TestCase):
         self.assertEqual(manifest["usage_coverage"]["requests"], 2)
         self.assertEqual(manifest["usage_coverage"]["reported_requests"], 2)
         self.assertEqual(manifest["cost"]["unavailable_requests"], 2)
+
+    def test_joint_generation_retains_accepted_manual_quote_and_survives_pricing_error(self):
+        from chameleon.models.pricing import estimate_project
+        from chameleon.models.providers import TargetAdapter
+        from chameleon.operations import start_operation, wait_operation
+        frame, _, rewrite, _ = self.fixture("image")
+        for broken_cost in (False, True):
+            with self.subTest(broken_cost=broken_cost):
+                project = self.kernel.create_project(frame, f"quoted_{broken_cost}", "fixture", [0, 1], variants=1,
+                    modality="image", provider="python", experiment={"axis": "joint", "transform": "brightness"})
+                project = self.kernel.configure(project, generator={"provider": "python", "model": "fixture"})
+                quote = estimate_project(project, manual_rates={"generator": {"input_per_million": 2, "output_per_million": 3}})
+                calls = []
+
+                def complete(messages):
+                    calls.append(messages)
+                    return rewrite
+
+                adapter = TargetAdapter({"provider": "python"}, complete_fn=complete,
+                    telemetry_fn=lambda: {"usage": {"input_tokens": 10, "output_tokens": 2}, "usage_source": "provider_response"})
+                pricing = patch("chameleon.models.pricing.estimate_measured_usage", side_effect=ValueError("PRIVATE pricing error")) if broken_cost else contextlib.nullcontext()
+                with patch("chameleon.models.providers.create_target_adapter", return_value=adapter), pricing:
+                    operation = start_operation(self.kernel, project, cost_estimate=quote)
+                    state = wait_operation(project, operation["operation_id"], timeout=10)
+                self.assertFalse(state["active_lock"])
+                self.assertEqual(state["status"], "needs_review")
+                self.assertEqual(len(calls), 1)
+                rows = self.kernel.load_variants(project)
+                self.assertTrue(rows.distorted_question.str.strip().ne("").all())
+                self.assertTrue(rows.asset_sha256.str.strip().ne("").all())
+                directory = Path(self.kernel.run_status(project, state["run_id"])["run_directory"])
+                self.assertEqual(json.loads((directory / "estimate.json").read_text()), state["cost_estimate"])
+                events = self.kernel.run_events(project, state["run_id"])
+                attempt = next(event for event in events if event["event"] == "generation_attempt_completed")
+                self.assertTrue(attempt["accepted"])
+                if broken_cost:
+                    self.assertEqual(attempt["telemetry"]["cost_error_type"], "ValueError")
+                    self.assertNotIn("PRIVATE", json.dumps(events))
+                else:
+                    self.assertAlmostEqual(state["progress"]["cost"]["estimated_usd"], .000026)
 
     def test_failed_joint_rewrites_keep_assets_and_allow_one_slot_repair(self):
         project, rows, rewrite = self.pending_image()
