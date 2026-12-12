@@ -4,7 +4,9 @@ import csv
 import json
 import os
 import re
+import stat
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -237,19 +239,49 @@ def export_reports(project, directory, requested):
     return saved
 
 
+@contextmanager
+def _report_file(path):
+    """Check both the directory entry and the opened file before reading it."""
+    def check(info):
+        if info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{path.name} must be a regular file without symbolic or hard links.")
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        yield None
+        return
+    check(info)
+
+    def opener(name, flags):
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    with open(path, encoding="utf-8", newline="", opener=opener) as stream:
+        check(os.fstat(stream.fileno()))
+        yield stream
+
+
 def read_report(directory):
     directory = Path(directory)
     if directory.is_file():
         directory = directory.parent
-    summary_path = directory / "score.json"
-    if not summary_path.is_file():
-        raise ValueError(f"No direct benchmark score at {directory}. Run evaluate first, or select a completed run.")
-    summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    failures = []
-    failure_path = directory / "failures.csv"
-    if failure_path.is_file():
-        with failure_path.open(encoding="utf-8", newline="") as stream:
-            failures = list(csv.DictReader(stream))
+    root = directory.parent if directory.name == "final_report" else directory
+    if directory.is_symlink() or root.is_symlink():
+        raise ValueError("Select an unlinked run directory to read a report.")
+    with _report_file(directory / "score.json") as score, _report_file(root / "failures.csv") as stream:
+        if score is None:
+            raise ValueError(f"No direct benchmark score at {directory}. Run evaluate first, or select a completed run.")
+        summary = json.load(score)
+        failures = []
+        if stream is not None:
+            try:
+                failures = list(csv.DictReader(stream))
+            except csv.Error:
+                # A model response may exceed the stdlib CSV field limit. Start
+                # over to retain every row without changing that global limit.
+                import pandas as pd
+                stream.seek(0)
+                failures = pd.read_csv(stream, dtype=str, keep_default_na=False, engine="c").to_dict("records")
     return summary, failures
 
 

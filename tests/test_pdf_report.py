@@ -1,5 +1,6 @@
 """Independent reading, pagination, and safe export of direct benchmark PDFs."""
 
+import csv
 import importlib.util
 from io import BytesIO
 import json
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 from chameleon.benchmark import write_benchmark_report
 from chameleon.evaluation.direct import evaluate_dataframe
-from chameleon.pdf_report import check_pdf_support, render_pdf
+from chameleon.pdf_report import _evidence, check_pdf_support, render_pdf
 from tests.test_reference_answers import reference_rows
 from tests.test_scoring_v2 import results
 
@@ -66,6 +67,25 @@ class PdfReportTests(unittest.TestCase):
         self.assertIn("11 / 12", text)
         self.assertIn("Unanswered: 1", text)
         self.assertNotIn("0.00 / 100", text)
+
+    def test_oversize_csv_field_keeps_four_failures_and_only_clips_for_display(self):
+        table = results()
+        long_answer = 'Long response, "quoted"\n' + 'x' * 150_000 + "END_OF_RAW_OUTPUT"
+        failed = table.index[~table.is_correct]
+        table.loc[failed[1], "raw_model_answer"] = long_answer
+        table.loc[failed[2], "raw_model_answer"] = "001"
+        table.loc[failed[3], "raw_model_answer"] = "NA"
+        write_benchmark_report(table, self.root)
+        original_limit = csv.field_size_limit()
+        _, examples = _evidence(self.root)
+        self.assertEqual(len(examples), 4)
+        self.assertEqual([row["raw_model_answer"] for row in examples[1:]], [long_answer, "001", "NA"])
+        text = " ".join(" ".join(self.pages(render_pdf(self.root))).split())
+        self.assertIn("Showing 4 of 6 failures", text)
+        self.assertIn('Long response, "quoted"', text)
+        self.assertIn("Raw response: NA", text)
+        self.assertNotIn("END_OF_RAW_OUTPUT", text)
+        self.assertEqual(csv.field_size_limit(), original_limit)
 
     def test_literal_references_and_untrusted_markup_are_text_not_resources(self):
         replies = iter(["001", '<img src="https://invalid.test/a"/>'])

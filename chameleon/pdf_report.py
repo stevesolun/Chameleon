@@ -93,9 +93,13 @@ def _evidence(directory):
             with evidence.open(encoding="utf-8", newline="") as stream:
                 examples = list(islice(csv.DictReader(stream), 4))
         except csv.Error:
-            # A very large response can exceed the CSV field limit. Keep the
-            # summary useful without changing the process-wide CSV parser limit.
-            pass
+            # Long answers can exceed csv's process-wide field limit. Leave it
+            # untouched and retry only the sample with the pandas C parser.
+            import pandas as pd
+
+            examples = pd.read_csv(
+                evidence, engine="c", nrows=4, dtype=str, keep_default_na=False,
+            ).to_dict(orient="records")
     return summary, examples
 
 

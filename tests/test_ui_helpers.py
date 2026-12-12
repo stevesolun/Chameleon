@@ -161,6 +161,42 @@ class TestUIInputs(unittest.TestCase):
                 self.assertEqual(set(archive.namelist()), names)
                 self.assertNotIn(b"private", b"".join(archive.read(name) for name in archive.namelist()))
 
+    def test_answer_table_preserves_literals_and_rejects_malformed_or_linked_csv(self):
+        import os
+        from unittest.mock import MagicMock, patch
+        from chameleon.ui import _show_run_answers
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            path = directory / "results.csv"
+            path.write_text("question_id,distortion_id,expected_answer,model_answer,raw_model_answer,is_correct\n"
+                            "001,002,NA,1e3,0001,0\n", encoding="utf-8")
+            st = MagicMock()
+            _show_run_answers(st, directory)
+            row = st.dataframe.call_args.args[0].iloc[0]
+            self.assertEqual(row.tolist(), ["001", "002", "NA", "1e3", "0001", 0])
+            for invalid in (b"", b"wrong,headers\n1,2", b"question_id,is_correct\n1,\"private", b"\xff"):
+                path.write_bytes(invalid)
+                st.reset_mock()
+                _show_run_answers(st, directory)
+                st.dataframe.assert_not_called()
+                st.warning.assert_called_once()
+                self.assertNotIn("private", st.warning.call_args.args[0])
+            path.unlink()
+            private = directory / "private.csv"
+            private.write_text("question_id,is_correct\nprivate,1\n", encoding="utf-8")
+            for link in (os.link, os.symlink):
+                try:
+                    link(private, path)
+                except OSError:
+                    continue  # Some Windows CI hosts do not permit symbolic links.
+                st.reset_mock()
+                with patch("pandas.read_csv") as read:
+                    _show_run_answers(st, directory)
+                    read.assert_not_called()
+                st.dataframe.assert_not_called()
+                st.warning.assert_called_once()
+                path.unlink()
+
     def test_pdf_download_is_on_demand_bound_to_run_and_matches_zip(self):
         from types import SimpleNamespace
         from unittest.mock import MagicMock, Mock, patch
@@ -171,7 +207,7 @@ class TestUIInputs(unittest.TestCase):
         slot = pdf.empty.return_value
         with tempfile.TemporaryDirectory() as folder, patch.dict(
                 "sys.modules", {"chameleon.pdf_report": SimpleNamespace(render_pdf=renderer)}):
-            directory = Path(folder) / "run ?"
+            directory = Path(folder) / "run with spaces"
             directory.mkdir()
             (directory / "score.json").write_text('{"chameleon_score": null}')
             (directory / "REPORT.md").write_bytes("# Chameleon μ".encode())

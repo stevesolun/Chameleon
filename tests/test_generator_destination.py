@@ -8,8 +8,41 @@ from unittest.mock import patch
 
 import pandas as pd
 
+from chameleon.cli.onboarding import direct_target_settings, generator_target_settings
 from chameleon.kernel import BenchmarkKernel
 from chameleon.models.providers import TargetAdapter
+
+
+class CliDestinationTests(unittest.TestCase):
+    def connections(self, url):
+        yield direct_target_settings, {
+            "provider": "openai-compatible", "base_url": url, "api_key_env": "MY_KEY",
+        }
+        yield generator_target_settings, {
+            "vendor": "openai-compatible", "api_base_url": url, "api_key_env_var": "MY_KEY",
+        }
+
+    def test_explicit_same_url_keeps_key_but_new_destination_drops_it(self):
+        saved = "http://localhost:1234/v1"
+        changed = "http://localhost:5678/v1"
+        for resolve, config in self.connections(saved + "/"):
+            with self.subTest(role=resolve.__name__):
+                for override in (None, saved, saved + "/"):
+                    self.assertEqual(resolve(config, base_url=override), ("openai-compatible", saved, "MY_KEY"))
+                self.assertEqual(resolve(config, base_url=changed), ("openai-compatible", changed, None))
+                self.assertEqual(resolve(config, provider="openai"), ("openai", None, "OPENAI_API_KEY"))
+
+    def test_invalid_urls_never_inherit_a_saved_key(self):
+        invalid = "http://localhost:1234/v1?key=invalid"
+        valid = "http://localhost:1234/v1"
+        for resolve, config in self.connections(valid):
+            with self.subTest(role=resolve.__name__), self.assertRaises(ValueError):
+                resolve(config, base_url=invalid)
+        for resolve, config in self.connections(invalid):
+            with self.subTest(role=resolve.__name__):
+                with self.assertRaises(ValueError):
+                    resolve(config)
+                self.assertEqual(resolve(config, base_url=valid), ("openai-compatible", valid, None))
 
 
 class GeneratorDestinationTests(unittest.TestCase):

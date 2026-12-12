@@ -124,7 +124,10 @@ st.text_input("Outside operation", key="outside")
 '''.replace("PROJECT_DIRECTORY", repr(str(tmp_path)))
     app = AppTest.from_string(script).run(timeout=30)
     key_field = next(item for item in app.text_input if item.label == "Operation API key")
+    password_key = key_field.key
+    assert password_key and password_key.startswith("operation_key_")
     key_field.set_value("fixture-transient-secret").run(timeout=30)
+    assert app.session_state[password_key] == "fixture-transient-secret"
     # A fast worker can finish between complete app renders, skipping the active
     # UI state. The old fragment must not retain a now-cleaned password widget.
     record.update(operation_id="evaluation", status="completed", stage="evaluation")
@@ -132,7 +135,7 @@ st.text_input("Outside operation", key="outside")
     app.run(timeout=30)
     assert not app.exception
     assert not any(item.label == "Operation API key" for item in app.text_input)
-    assert not any(value == "fixture-transient-secret" for value in app.session_state.filtered_state.values())
+    assert password_key not in app.session_state
     assert app.text_input(key="outside").value == ""
 
 

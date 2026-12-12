@@ -95,10 +95,21 @@ class OpenAIHTTPContracts(unittest.TestCase):
 
 @unittest.skipUnless(HAS_LITELLM, "Installed native provider SDK contracts run in provider-enabled CI")
 class NativeHTTPContracts(unittest.TestCase):
+    def setUp(self):
+        # Some SDK metadata loads lazily on the first Anthropic request.
+        # Keep the bundled files selected through both import and inference.
+        local_metadata = patch.dict(os.environ, {
+            "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+            "LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS": "True",
+            "LITELLM_TELEMETRY": "False",
+            "DO_NOT_TRACK": "1",
+        })
+        local_metadata.start()
+        self.addCleanup(local_metadata.stop)
+
     def test_missing_upstream_usage_stays_unknown_after_sdk_normalization(self):
         import httpx
-        with patch.dict(os.environ, {"LITELLM_LOCAL_MODEL_COST_MAP": "True", "LITELLM_TELEMETRY": "False"}):
-            import litellm
+        import litellm
         calls = []
 
         def send(client, request, **kwargs):
@@ -117,10 +128,7 @@ class NativeHTTPContracts(unittest.TestCase):
 
     def test_native_translations_use_selected_host_key_model_and_reported_usage(self):
         import httpx
-        # Prevent optional model-cost downloads/telemetry from becoming hidden
-        # network dependencies of the HTTP serialization contract.
-        with patch.dict(os.environ, {"LITELLM_LOCAL_MODEL_COST_MAP": "True", "LITELLM_TELEMETRY": "False", "DO_NOT_TRACK": "1"}):
-            import litellm
+        import litellm
         cases = [
             ("anthropic", "claude-3-5-haiku-20241022", "api.anthropic.com"),
             ("gemini", "gemini-2.0-flash", "generativelanguage.googleapis.com"),

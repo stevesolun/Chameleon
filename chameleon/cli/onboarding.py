@@ -89,13 +89,13 @@ def direct_target_settings(target, *, provider=None, base_url=None, api_key_env=
 
     configured_url = target.get("base_url")
     try:
+        configured_url = validate_endpoint(configured_url)
         configured_provider = normalize_provider(target.get("provider", "openai"), configured_url)
     except ValueError:
         if provider is None and base_url is None:
             raise
         configured_provider = None
-    destination_changed = base_url is not None or (provider is not None and provider != configured_provider)
-    if base_url is None and (not destination_changed or provider == "openai-compatible"):
+    if base_url is None and provider in (None, configured_provider, "openai-compatible"):
         base_url = configured_url
     base_url = validate_endpoint(base_url)
     if provider is None:
@@ -104,7 +104,9 @@ def direct_target_settings(target, *, provider=None, base_url=None, api_key_env=
     if provider == "python":
         raise ValidationError("Use a Python answer function through the Python API.")
 
-    if api_key_env is None and not destination_changed:
+    # An explicit URL can repeat the saved endpoint, including a trailing slash.
+    # Reuse the configured credential name only for the same normalized destination.
+    if api_key_env is None and (provider, base_url) == (configured_provider, configured_url):
         api_key_env = target.get("api_key_env")
     validate_credential_variable(api_key_env)
     return provider, base_url, api_key_env or PROVIDER_SPECS[provider]["api_key_env"]

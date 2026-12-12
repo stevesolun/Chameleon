@@ -120,7 +120,7 @@ def normalize_connection(values, current=None, *, generator=False):
     url = validate_endpoint(url)
     if selected == "mistral":
         if url:
-            raise ValueError("Native Mistral generation does not accept a custom base URL.")
+            raise ValueError("Custom base URLs require the OpenAI-compatible provider. Native Mistral uses its own endpoint.")
         default_env = "MISTRAL_API_KEY"
     else:
         selected = normalize_provider(selected, url)

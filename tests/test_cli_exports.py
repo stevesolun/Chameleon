@@ -1,6 +1,8 @@
 """CLI report exports, destination safety and recovery without repeat inference."""
 
+import csv
 import json
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -8,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tests import test_cli_release as fixtures
+from chameleon.cli.reporting import read_report
 
 
 class CliExportTests(unittest.TestCase):
@@ -33,6 +36,48 @@ class CliExportTests(unittest.TestCase):
         active.start()
         self.addCleanup(active.stop)
         return renderer
+
+    def test_large_failure_fields_keep_every_row_and_literal_without_changing_global_limit(self):
+        project = self.prepared()
+        (code, _, errors), _ = self.evaluate()
+        self.assertEqual(code, 0, errors)
+        directory = self.kernel.latest_report(project)
+        limit = csv.field_size_limit()
+        rows = [
+            {"question_id": "001", "correct_answer": "NA", "raw_model_answer": "1e3"},
+            {"question_id": "002", "correct_answer": "001", "raw_model_answer": 'x,"μ"\n' * 30000},
+            {"question_id": "003", "correct_answer": "1e3", "raw_model_answer": ""},
+        ]
+        with (directory / "failures.csv").open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=rows[0])
+            writer.writeheader()
+            writer.writerows(rows)
+        report = json.loads(self.ok("report", "-p", "run", "--json"))
+        self.assertEqual(report["failures"], rows)
+        self.assertEqual(read_report(directory / "final_report" / "REPORT.md")[1], rows)
+        self.assertIn("Failures: 3", self.ok("report", "-p", "run", "--failures", "1"))
+        self.assertEqual(csv.field_size_limit(), limit)
+
+    def test_read_report_rejects_linked_and_nonregular_evidence(self):
+        for name in ("score.json", "failures.csv"):
+            for kind in ("directory", "hardlink", "symlink"):
+                with self.subTest(name=name, kind=kind):
+                    directory = self.root / f"{name}-{kind}"
+                    directory.mkdir()
+                    if name != "score.json":
+                        (directory / "score.json").write_text("{}", encoding="utf-8")
+                    path = directory / name
+                    if kind == "directory":
+                        path.mkdir()
+                    elif kind == "hardlink":
+                        os.link(self.source, path)
+                    else:
+                        try:
+                            path.symlink_to(self.source)
+                        except (OSError, NotImplementedError):
+                            self.skipTest("Symlink creation is unavailable")
+                    with self.assertRaisesRegex(ValueError, "regular file"):
+                        read_report(directory)
 
     def test_evaluate_outputs_both_formats_and_report_exports_without_model_calls(self):
         project = self.prepared()

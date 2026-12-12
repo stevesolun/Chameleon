@@ -118,6 +118,31 @@ def saved_report_paths(directory):
                   key=lambda path: path.stat().st_mtime_ns, reverse=True)
 
 
+def _show_run_answers(st, directory):
+    """Isolate missing or unreadable CSV evidence from the rest of the report."""
+    import pandas as pd
+
+    try:
+        path = _run_file(directory, "results.csv")
+        if path is None:
+            candidate = directory / "results.csv"
+            if candidate.is_symlink() or candidate.exists():
+                st.warning("The answer table requires a regular, unlinked results.csv in this run.")
+            return
+        results = pd.read_csv(path, keep_default_na=False, dtype={key: str for key in (
+            "question_id", "distortion_id", "question_type", "answer", "correct_answer", "expected_answer",
+            "raw_model_answer", "target_model_answer", "model_answer", "options_json", "question_text",
+            "distorted_question",
+        )})
+        if not {"question_id", "is_correct"}.issubset(results.columns):
+            raise ValueError
+    except (OSError, ValueError):
+        st.warning("The answer table could not be read. Check the format of this run's results.csv.")
+        return
+    with st.expander("Every answer and failure"):
+        st.dataframe(results, hide_index=True, use_container_width=True)
+
+
 def _pdf_revision(directory):
     """Invalidate prepared bytes if a prospective resume changes the report."""
     revision = [str(directory.resolve())]
@@ -980,7 +1005,7 @@ def _setup_connection_check(st, role, connection, *, modality, data_fingerprint,
     return valid, key, stored.get("receipt") if valid else None
 
 
-def _operation_panel(st, kernel, project):
+def _operation_panel(st, kernel, project, *, defer=False):
     from chameleon.operations import operation_status, request_pause, continue_operation
     from dotenv import dotenv_values
 
@@ -989,11 +1014,19 @@ def _operation_panel(st, kernel, project):
     # Interrupting the first call with another full rerun can leave a stale
     # fragment widget tree after Streamlit cleans its unmounted secret inputs.
     initial_render = True
+    # Take a snapshot before the tabs read the run. A completion during a
+    # full render will then trigger a fresh results view on the next tick.
+    try:
+        snapshot = operation_status(project)
+    except (ValueError, OSError) as exc:
+        snapshot = exc
 
     @st.fragment(run_every=2)
     def render():
         try:
-            record = operation_status(project)
+            record = snapshot if initial_render else operation_status(project)
+            if isinstance(record, Exception):
+                raise record
         except (ValueError, OSError) as exc:
             st.error("The saved operation cannot be read safely: " + str(exc))
             return
@@ -1006,6 +1039,10 @@ def _operation_panel(st, kernel, project):
         st.session_state[marker] = (operation_id, status)
         if not initial_render and previous and previous != (operation_id, status) and status not in ("active", "pausing"):
             st.rerun()
+        if status == "completed":
+            st.write(f"Operation status: **{status}** · Stage: **{stage}**")
+            st.success("Run saved. Open Results for the score, coverage, and failures.")
+            return
         st.subheader("Live benchmark operation")
         st.write(f"Operation status: **{status}** · Stage: **{stage}**")
         st.caption("The operation runs in the background. Pause stops after the in-flight request is saved. Continue preserves completed work; interrupted network requests may still have been billed.")
@@ -1065,10 +1102,14 @@ def _operation_panel(st, kernel, project):
                     st.rerun()
                 except (ValueError, OSError) as exc:
                     st.error(str(exc))
-        if status == "completed":
-            st.success("Run saved. Open Results for the score, coverage, and failures.")
-    render()
-    initial_render = False
+    def mount():
+        nonlocal initial_render
+        render()
+        initial_render = False
+
+    if defer:
+        return mount
+    mount()
 
 
 def main():
@@ -1157,7 +1198,10 @@ def main():
         except (ValueError, OSError) as exc:
             st.warning(f"The request plan cannot be calculated from this project's source questions: {exc}")
     if project is not None:
-        _operation_panel(st, kernel, project)
+        # Reserve the top position, but let actions that start or resume work
+        # rerun the page before emitting any obsolete password/consent widgets.
+        operation_slot = st.container()
+        mount_operation = _operation_panel(st, kernel, project, defer=True)
     create_tab, settings_tab, review_tab, run_tab, report_tab, history_tab = st.tabs([
         "1 · Questions", "Settings · μ & models", "2 · Distortion & review", "3 · Evaluate", "4 · Results", "Runs & activity"
     ])
@@ -1917,13 +1961,11 @@ def main():
                         st.json(summary)
                 with st.expander("Complete explanation and report", expanded=True):
                     st.markdown(chosen.read_text(encoding="utf-8"))
-                results_file = chosen.parent / "results.csv"
-                if results_file.is_file():
-                    results = pd.read_csv(results_file, keep_default_na=False, dtype={key: str for key in
-                        ("question_id", "question_type", "answer", "correct_answer", "expected_answer", "raw_model_answer",
-                         "target_model_answer", "model_answer", "options_json", "question_text", "distorted_question")})
-                    with st.expander("Every answer and failure"):
-                        st.dataframe(results, hide_index=True, use_container_width=True)
+                _show_run_answers(st, chosen.parent)
+
+    if project is not None:
+        with operation_slot:
+            mount_operation()
 
 
 if __name__ == "__main__":
