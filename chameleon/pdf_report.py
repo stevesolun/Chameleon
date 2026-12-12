@@ -324,12 +324,20 @@ def _draw_report(summary, examples):
                     f"{row['failure_type'].replace('_', ' ')}")
         fields = [paragraph(identity, 10, teal, bold=True, after=5, limit=160)]
         for label, key in (("Original", "original_question"), ("Presented", "distorted_question"),
-                           ("Choices", "options_json"), ("Expected", "correct_answer"),
-                           ("Model", "model_answer"), ("Raw response", "raw_model_answer")):
+                           ("Choices", "options_json")):
             if key == "options_json" and row.get(key) in ("{}", "", None):
                 continue
             fields.append(paragraph(f"{label}: {row.get(key) or '(empty)'}", 9, after=3, limit=260))
+        expected, received = row.get("correct_answer") or "(empty)", row.get("model_answer") or "(empty)"
+        if len(expected) + len(received) < 65 and row.get("question_type") == "multiple_choice":
+            fields.append(paragraph(f"Expected: {expected}   /   Model: {received}", 9, after=3))
+        else:
+            fields.append(paragraph(f"Expected: {expected}", 9, after=3, limit=260))
+            fields.append(paragraph(f"Model: {received}", 9, after=3, limit=260))
+        fields.append(paragraph(f"Raw response: {row.get('raw_model_answer') or '(empty)'}", 9, after=3, limit=260))
         story.append(KeepTogether([Spacer(1, 6), *fields]))
+    # Keep the section title and both hashes together at a page boundary.
+    start = len(story)
     heading("Scope and reproducibility")
     note("The score measures correctness under these specific perturbations. Inspect the original and presented inputs "
          "before drawing conclusions about a failure. Compare only matched designs and scoring versions.")
@@ -338,5 +346,6 @@ def _draw_report(summary, examples):
             story.append(paragraph(f"{label} SHA-256: {summary[key]}", 8, muted, after=3))
     if unsupported:
         note("Characters unavailable in the embedded font are printed as [U+code] Unicode values.")
+    story[start:] = [KeepTogether(story[start:])]
     doc.build(story)
     return output.getvalue()

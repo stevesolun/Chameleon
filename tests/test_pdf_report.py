@@ -102,6 +102,16 @@ class PdfReportTests(unittest.TestCase):
         self.assertIn("Weighting: severity", text)
         self.assertIn("11.92 / 100", text)
 
+    def test_scope_and_fingerprints_stay_on_one_page(self):
+        import pandas as pd
+
+        fixture = Path(__file__).parents[1] / "docs" / "example-results.csv"
+        rows = pd.read_csv(fixture, dtype=str, keep_default_na=False)
+        write_benchmark_report(rows, self.root)
+        pages = self.pages(render_pdf(self.root))
+        self.assertTrue(all(label in pages[-1] for label in
+                            ("Scope and reproducibility", "Dataset SHA-256", "Experiment SHA-256")))
+
     def test_long_grid_repeats_column_headers_and_retains_last_level(self):
         paths = write_benchmark_report(results(), self.root)
         summary = json.loads(paths["score"].read_text(encoding="utf-8"))
