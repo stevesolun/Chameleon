@@ -143,6 +143,30 @@ def _show_run_answers(st, directory):
         st.dataframe(results, hide_index=True, use_container_width=True)
 
 
+def _verify_saved_run(st, directory):
+    """Verify only on demand. A subsequent page render can represent a resumed run."""
+    if not st.button("Verify saved run", key=f"verify_run_{directory.parent.name}_{directory.name}",
+                     help="Recheck saved answers, coverage and score locally without calling a model."):
+        return
+    from chameleon.verification import verify_run
+    with st.spinner("Checking saved responses and score…"):
+        result = verify_run(directory)
+    if result["ok"]:
+        st.success("Run evidence verified.")
+        score = result["score"]
+        summary = "Score withheld." if score is None else f"Recalculated score of {score:.2f} / 100."
+        st.write(f"{result['completed']:,} of {result['rows']:,} responses completed. {summary}")
+    else:
+        st.error("Verification failed. Check the files for this run before sharing its score.")
+        for error in result["errors"]:
+            st.text(error)
+    st.caption("Verification checks saved data and arithmetic. A reviewer still needs to confirm that each variant preserves the task.")
+    if result["checks"]:
+        with st.expander("Verification checks"):
+            for check in result["checks"]:
+                st.text(check)
+
+
 def _pdf_revision(directory):
     """Invalidate prepared bytes if a prospective resume changes the report."""
     revision = [str(directory.resolve())]
@@ -851,6 +875,29 @@ def _connection_settings(st, name, providers, settings, prefix):
     return {"provider": provider, "model": model, "base_url": url, "api_key_env": env or None}
 
 
+def _launch_questions(document):
+    """Present the exact launch document as a scannable table with literal answers."""
+    import pandas as pd
+
+    rows = []
+    for question in document["questions"]:
+        choices = question["answer_options"]
+        answer = question["correct_answer"]
+        row = {
+            "Question ID": question["question_id"],
+            "Question": question["question_text"],
+            "Answer choices": "  |  ".join(f"{label}. {text}" for label, text in choices.items()),
+            "Correct answer": f"{answer}. {choices[answer]}" if answer in choices else answer,
+            "Type": "Multiple choice" if choices else "Reference answer",
+            "Subject": question["subject"],
+        }
+        if "asset_path" in question:
+            row["Asset"] = question["asset_path"]
+            row["Must preserve"] = question.get("invariants", "")
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def _question_builder(st, modality):
     """Edit one canonical question at a time; all nonsecret edits are draftable."""
     import pandas as pd
@@ -1290,10 +1337,9 @@ def main():
                 try:
                     uploaded.seek(0)
                     frame = pd.read_csv(uploaded, dtype=str, keep_default_na=False)
-                    if modality == "text":
-                        frame = kernel.validate_input(frame, modality=modality)
-                    if frame.empty:
-                        raise ValueError("Add at least one question.")
+                    # All modalities use the same question and answer schema.
+                    # Validate media separately once its uploads have been staged.
+                    frame = kernel.validate_input(frame, modality="text")
                     st.dataframe(frame, hide_index=True, use_container_width=True)
                 except (ValueError, OSError) as exc:
                     data_error = str(exc)
@@ -1303,9 +1349,10 @@ def main():
                 st.info("Upload or paste a CSV, or build your questions one at a time.")
             if frame is not None:
                 from chameleon.core.datasets import questions_document
+                document = questions_document(frame)
                 with st.expander("Structured questions preview", expanded=True):
-                    st.json(questions_document(frame), expanded=2)
-                    st.download_button("Download structured questions", json.dumps(questions_document(frame), indent=2, ensure_ascii=False),
+                    st.json(document, expanded=2)
+                    st.download_button("Download structured questions", json.dumps(document, indent=2, ensure_ascii=False),
                         "questions.json", "application/json", key="setup_questions_json")
 
         with st.expander("2 · Model connections", expanded=not guided or step == 1):
@@ -1386,8 +1433,9 @@ def main():
                 st.caption(f"Scoring: {new_scoring['aggregation']} · μ weights: {new_scoring['weighting']} · answer matching: {new_scoring['answer_policy']}.")
                 generation_count = 0 if experiment["axis"] == "media" else plan["distorted_requests"]
                 st.caption(f"{generation_count:,} wording variants to generate; generator retries can add requests. {plan['target_requests']:,} target responses per model. Semantic review is required before evaluation.")
-                from chameleon.core.datasets import questions_document
-                document = questions_document(frame)
+                st.subheader("Questions and answers")
+                st.caption("Check every question and answer key before launching. The target receives the questions and any choices, without the answer key.")
+                st.dataframe(_launch_questions(document), hide_index=True, use_container_width=True)
                 full_settings = {"modality": modality, **experiment, "levels": levels, "variants": int(variants),
                     "mu_generation": mu_generation, "scoring": new_scoring, "target": new_target, "generator": new_generator}
                 preview = {"question_count": len(frame), "settings": full_settings}
@@ -1882,6 +1930,7 @@ def main():
             else:
                 chosen = st.selectbox("Saved run", reports, format_func=lambda p: str(p.parent.relative_to(project.results_dir)))
                 _report_downloads(st, chosen.parent, project.config.project_name)
+                _verify_saved_run(st, chosen.parent)
                 score = _run_file(chosen.parent, "score.json")
                 summary = None
                 if score is not None:
@@ -1962,6 +2011,8 @@ def main():
                 with st.expander("Complete explanation and report", expanded=True):
                     st.markdown(chosen.read_text(encoding="utf-8"))
                 _show_run_answers(st, chosen.parent)
+                from chameleon.comparison import comparison_panel
+                comparison_panel(st, chosen, reports)
 
     if project is not None:
         with operation_slot:

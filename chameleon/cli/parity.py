@@ -144,6 +144,37 @@ def cmd_report(args):
         return 1
 
 
+def cmd_verify(args):
+    """Independently verify a saved evaluation without starting any model calls."""
+    from chameleon.cli.reporting import _safe
+    from chameleon.runs import run_directory
+    from chameleon.verification import verify_run
+    try:
+        kernel, project = _project(args)
+        # An explicitly requested run may be missing its report files. Check
+        # that exact directory so a damaged run cannot fall back to an older one.
+        directory = run_directory(project, args.run) if args.run is not None else kernel.latest_report(project)
+        result = verify_run(directory)
+    except (ValueError, TypeError, OSError, RuntimeError, ValidationError) as exc:
+        result = {"ok": False, "run_id": None, "status": None, "rows": 0, "completed": 0,
+                  "score": None, "checks": [], "errors": [f"Could not verify the saved run. {exc}"]}
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        print("Run evidence verified." if result["ok"] else "Verification failed.")
+        if result["run_id"]:
+            print(f"Run {_safe(result['run_id'])} · {_safe(result['status'] or 'unknown status')}")
+        if result["ok"]:
+            print(f"Completed responses: {result['completed']:,} / {result['rows']:,}")
+            print("Score withheld." if result["score"] is None else f"Recalculated score: {result['score']:.2f} / 100")
+        for check in result["checks"]:
+            print(f"  {_safe(check)}")
+        for error in result["errors"]:
+            print(f"  {_safe(error)}", file=sys.stderr)
+        print("This checks saved data and arithmetic. Reviewers assess whether rewrites preserve the question.")
+    return 0 if result["ok"] else 1
+
+
 def cmd_connect(args):
     """Show an actual provider response from one explicit diagnostic request."""
     import contextlib

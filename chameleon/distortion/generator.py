@@ -4,7 +4,7 @@ import json
 import os
 import re
 from collections import Counter
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -15,20 +15,40 @@ import pandas as pd
 from chameleon.core.datasets import load_project_questions
 from chameleon.distortion.constants import DISTORTION_SYSTEM_PROMPT, get_miu_rule
 from chameleon.distortion.validator import validate_distortion
+from chameleon.models.answers import normalize_reference_answer
 from chameleon.models.providers import create_target_adapter, normalize_provider
 from chameleon.models.usage import call_telemetry
 
 MAX_ATTEMPTS = 3
+PARAPHRASE_VERSION = "chameleon-paraphrase-v3"
 RESPONSE_PREFIX = re.compile(
     r"^(?:[-*#>]\s|`|\d+[.):]\s|(?:question|rewrite|rewritten question|paraphrase|answer)\s*:)",
     re.IGNORECASE,
 )
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _SIMPLE_ARITHMETIC = re.compile(
-    rf"(?:what is|calculate|compute|find)\s+({_NUMBER})\s*"
-    rf"(?:plus|minus|times|multiplied by|divided by|[+*/×÷−-])\s*({_NUMBER})\s*\??",
+    rf"(?:(?:what is|calculate|compute|find)\s+)?({_NUMBER})\s*"
+    rf"(plus|minus|times|multiplied by|divided by|[+*/×÷−-])\s*({_NUMBER})\s*(?:=\s*)?[?.]?",
     re.IGNORECASE,
 )
+_OPERATORS = {"plus": "+", "minus": "-", "−": "-", "times": "*", "multiplied by": "*",
+              "×": "*", "divided by": "/", "÷": "/"}
+
+
+def _binary_task(text):
+    """Only compare literal two-operand expressions. Units and prose need review."""
+    match = _SIMPLE_ARITHMETIC.fullmatch(text.strip())
+    if not match:
+        return None
+    left, op, right = match.groups()
+    op = _OPERATORS.get(op.casefold(), op)
+    try:
+        a, b = Decimal(left), Decimal(right)
+    except InvalidOperation:
+        return None
+    if op in ("+", "*") and a > b:
+        a, b = b, a
+    return a, op, b
 
 
 def _solved_arithmetic(original, rewrite):
@@ -39,15 +59,80 @@ def _solved_arithmetic(original, rewrite):
     Spelled numbers, unit conversions and general domain questions stay for
     task-aware review rather than a broad, incorrect digit-preservation rule.
     """
-    source = _SIMPLE_ARITHMETIC.fullmatch(original.strip())
+    source = _binary_task(original)
     if source is None:
         return False
-    if re.fullmatch(rf"{_NUMBER}\s*[+*/×÷−-]\s*{_NUMBER}\s*=\s*{_NUMBER}\s*[.!]?", rewrite):
+    equation = re.fullmatch(rf"(.+?)(?:=|\bequals\b)\s*{_NUMBER}\s*[.!]?", rewrite, re.IGNORECASE)
+    if equation and _binary_task(equation.group(1)):
         return True
     identity = re.fullmatch(rf"(?:what is|what's)\s+({_NUMBER})\s*\?", rewrite, re.IGNORECASE)
-    return identity is not None and Decimal(identity.group(1)) not in {
-        Decimal(source.group(1)), Decimal(source.group(2)),
-    }
+    try:
+        return identity is not None and Decimal(identity.group(1)) not in {source[0], source[2]}
+    except InvalidOperation:
+        return False
+
+
+_ANSWER_CUE = re.compile(
+    r"(?:^|[?？؟.!;]\s*)(?:the\s+)?(?:correct\s+)?(?:answer|solution)\s*(?:[:=]|\bis\b)\s*\S",
+    re.IGNORECASE,
+)
+_RETRY_GUIDANCE = {
+    "AnswerOrChoicesInRewrite": "Remove answers, solutions and choices. Return just the question.",
+    "ChangedArithmetic": "Keep the original operands and operation. Change how the calculation is requested.",
+    "ChangedNegation": "Preserve the original negation and exceptions. Change a different part of the wording.",
+    "DuplicateWording": "Change actual words or sentence structure. Spacing, case and punctuation alone do not count.",
+}
+
+
+def _wording(text):
+    # Do not discard internal punctuation, mathematical symbols or accents.
+    return normalize_reference_answer(text).rstrip(" ?!…。！？؟.")
+
+
+def _answer_terms(row):
+    """Local rejection vocabulary. Treat every choice equally, regardless of correctness."""
+    options = json.loads(row.options_json)
+    values = (*options, *options.values()) if options else (row.answer,)
+    return {_wording(str(value)) for value in values} - {""}
+
+
+def _contains_answer(text, answers):
+    """Catch explicit solutions and isolated answers, without matching substrings in valid stems."""
+    if _ANSWER_CUE.search(text):
+        return True
+    if not answers:
+        return False
+    parts = re.split(r"[?？؟\r\n]", text)
+    for part in (text, *parts):
+        part = _wording(part)
+        if part and part in answers:
+            return True
+        labeled = re.fullmatch(r"[a-h][.):]\s*(.+)", part)
+        if labeled and labeled.group(1) in answers:
+            return True
+    # Refuse an appended list of choices, even when invented by the model.
+    return bool(re.search(r"(?:^|[\s?？؟])A[.):]\s*\S", text)
+                and re.search(r"\sB[.):]\s*\S", text))
+
+
+def _rewrite_defect(original, candidate, excluded, answers):
+    """High-precision rejection checks only. Passing does not establish equivalence."""
+    if _contains_answer(candidate, answers):
+        return "AnswerOrChoicesInRewrite"
+    wording = _wording(candidate)
+    if wording in excluded:
+        return "DuplicateWording"
+    source = _binary_task(original)
+    revised = _binary_task(candidate)
+    if source and revised and source != revised:
+        return "ChangedArithmetic"
+    # Guard only an isolated sign flip, not language-specific paraphrases of negation.
+    before, after = _wording(original).split(), wording.split()
+    if abs(len(before) - len(after)) == 1:
+        longer, shorter = (before, after) if len(before) > len(after) else (after, before)
+        if [word for word in longer if word not in ("not", "never", "except")] == shorter:
+            return "ChangedNegation"
+    return ""
 
 
 def _rewrite_messages(original, level, slot):
@@ -182,10 +267,12 @@ def _load_checkpoint(path, originals, expected):
     return data
 
 
-def _rewrite(adapter, original, level, slot, used, *, attempt_callback=None):
+def _rewrite(adapter, original, level, slot, used, *, attempt_callback=None, answer_terms=()):
     messages = _rewrite_messages(original, level, slot)
-    if any(used):
-        messages[-1]["content"] += "\nAvoid these existing rewrites:\n" + "\n".join(sorted(value for value in used if value))
+    excluded = {_wording(original), *(_wording(value) for value in used if value)}
+    previous = sorted(value for value in used if value and not _contains_answer(value, answer_terms))
+    if previous:
+        messages[-1]["content"] += "\nAvoid these existing rewrites:\n" + "\n".join(previous)
     for attempt in range(1, MAX_ATTEMPTS + 1):
         if attempt_callback is not None:
             attempt_callback({"event": "generation_attempt_started", "attempt": attempt})
@@ -203,24 +290,35 @@ def _rewrite(adapter, original, level, slot, used, *, attempt_callback=None):
                 attempt_callback({"event": "generation_attempt_interrupted", "attempt": attempt,
                                   "telemetry": call_telemetry(adapter)})
             raise
-        reason = "InvalidRewrite"
         text = response.strip() if isinstance(response, str) else ""
         format_ok = text and len(text.splitlines()) == 1 and not RESPONSE_PREFIX.match(text)
-        if format_ok:
-            result = validate_distortion(original, text, level)
-            if _solved_arithmetic(original, result.distorted):
-                reason = "AnsweredArithmeticInsteadOfRewrite"
-            elif result.is_valid and result.distorted.strip().casefold() not in used:
-                if attempt_callback is not None:
-                    attempt_callback({"event": "generation_attempt_completed", "attempt": attempt, "accepted": True,
-                                      "validation_error": "", "raw_response": response,
-                                      "telemetry": call_telemetry(adapter)})
-                return result.distorted, ""
+        result = validate_distortion(original, text, level)
+        reason = _rewrite_defect(original, result.distorted, excluded, answer_terms)
+        if not reason and _solved_arithmetic(original, result.distorted):
+            reason = "AnsweredArithmeticInsteadOfRewrite"
+        if not reason and not (format_ok and result.is_valid):
+            reason = "InvalidRewrite"
+        if not reason:
+            if attempt_callback is not None:
+                attempt_callback({"event": "generation_attempt_completed", "attempt": attempt, "accepted": True,
+                                  "validation_error": "", "raw_response": response,
+                                  "telemetry": call_telemetry(adapter)})
+            return result.distorted, ""
         if attempt_callback is not None:
             attempt_callback({"event": "generation_attempt_completed", "attempt": attempt, "accepted": False,
                               "validation_error": reason, "raw_response": text,
                               "telemetry": call_telemetry(adapter)})
         if attempt < MAX_ATTEMPTS:
+            guidance = _RETRY_GUIDANCE.get(reason)
+            if reason == "AnsweredArithmeticInsteadOfRewrite" and answer_terms:
+                guidance = _RETRY_GUIDANCE["AnswerOrChoicesInRewrite"]
+            if guidance:
+                # An echoed draft may contain the answer. Send a fixed instruction
+                # instead of returning rejected text or local options to the model.
+                messages = [*messages[:-1], {"role": "user", "content": (
+                    guidance + " Do not answer the question. " + messages[-1]["content"]
+                )}]
+                continue
             # Feed back model text, never exception messages or provider diagnostics.
             messages = messages + [
                 {"role": "assistant", "content": text[:2000]},
@@ -274,7 +372,7 @@ def generate_project_variants(project, model, provider, api_key=None, base_url=N
         generation_run = project.results_dir / "generation" / run_id
         configuration = {"provider": provider, "model": model, "base_url": base_url,
                          "api_key_env": connection["api_key_env"],
-                         "prompt_version": "chameleon-paraphrase-v2", "max_attempts": MAX_ATTEMPTS,
+                         "prompt_version": PARAPHRASE_VERSION, "max_attempts": MAX_ATTEMPTS,
                          "resumed_from_checkpoint": version is not None,
                          "skipped_completed_variants": int((data.miu.ne(0) & ~pending).sum())}
         with RunJournal(generation_run, kind="generation", inputs=data.loc[pending], configuration=configuration,
@@ -288,6 +386,7 @@ def generate_project_variants(project, model, provider, api_key=None, base_url=N
             for _, question_rows in data.groupby("question_id", sort=False):
                 if not pending.loc[question_rows.index].any():
                     continue
+                answer_terms = _answer_terms(question_rows.iloc[0])
                 for level, group in question_rows.groupby("miu", sort=False):
                     used = set(group.distorted_question.str.strip().str.casefold())
                     for slot, index in enumerate(group.index, 1):
@@ -315,7 +414,7 @@ def generate_project_variants(project, model, provider, api_key=None, base_url=N
                             journal.event(event, row_id=identity, **public_slot, **details)
 
                         text, reason = _rewrite(adapter, group.at[index, "question_text"], level, slot, used,
-                                                attempt_callback=record_attempt)
+                                                attempt_callback=record_attempt, answer_terms=answer_terms)
                         data.at[index, "generation_error"] = reason
                         if text:
                             used.add(text.strip().casefold())

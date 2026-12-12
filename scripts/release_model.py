@@ -378,6 +378,18 @@ def journey(root, reviewed=None):
     cli("status", "-p", "real-generated", "--json")
     cli("analyze", "-p", "real-generated")
     resume_evidence = verify_durable_resume(kernel, project, evidence, cli)
+    initial_id = reviewed_score["execution"]["run_id"]
+    for run_id in (initial_id, resume_evidence["run_id"]):
+        verification = json.loads(cli("verify", "-p", "real-generated", "--run", run_id, "--json").stdout)
+        assert verification["ok"] and verification["completed"] == len(QUESTIONS) * (1 + (len(LEVELS) - 1) * VARIANTS)
+    comparison = json.loads(cli("compare", "-p", "real-generated", "--reference", initial_id,
+                                "--candidate", resume_evidence["run_id"], "--json").stdout)
+    assert comparison["reference"]["score"] == reviewed_score["chameleon_score"]
+    assert comparison["candidate"]["run_id"] == resume_evidence["run_id"]
+    assert comparison["paired_responses"] == verification["completed"]
+    assert len(comparison["by_mu"]) == len(LEVELS) and len(comparison["paired_interval_95"]) == 2
+    (evidence / "paired-comparison.json").write_text(json.dumps(comparison, indent=2), encoding="utf-8")
+    print("REAL_PAIRED_COMPARISON=" + json.dumps(comparison), flush=True)
     estimates = verify_cost_estimates(cli)
     (evidence / "cost-estimates.json").write_text(json.dumps(estimates, indent=2, ensure_ascii=False), encoding="utf-8")
     reference_evidence = verify_reference_answer_journey(kernel, evidence, cli)
@@ -733,10 +745,20 @@ def main():
     parser.add_argument("action", choices=["download", "serve", "probe", "journey"])
     parser.add_argument("--root", type=Path, default=Path(".release-test"))
     parser.add_argument("--reviewed", type=Path, help="Exact generated wording and reviewer decision JSON")
+    parser.add_argument("--text-only", action="store_true", help="Skip the separate vision model and its image check")
     args = parser.parse_args()
     root = args.root.resolve()
     if args.action == "journey":
         journey(root, args.reviewed)
+        if __package__:
+            from .release_scale import run_default_grid
+            from .release_vision import journey as check_vision
+        else:
+            from release_scale import run_default_grid
+            from release_vision import journey as check_vision
+        run_default_grid(root)
+        if not args.text_only:
+            check_vision(root)
     elif args.action == "probe":
         probe(root)
     elif args.action == "download":

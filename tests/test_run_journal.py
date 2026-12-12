@@ -1,4 +1,5 @@
 """Durable recovery tests: saved responses are authoritative across restarts."""
+import hashlib
 import json
 import tempfile
 import unittest
@@ -95,6 +96,80 @@ class DurableRunTests(unittest.TestCase):
         self.assertEqual(len(self.kernel.run_events(self.project, directory.name, limit=1)), 1)
         for line in (directory / "events.jsonl").read_text().splitlines():
             json.loads(line)
+
+    def test_missing_truncated_or_edited_journal_never_resubmits_saved_responses(self):
+        output = self.kernel.evaluate(self.project, answer_fn=lambda *args: "B")
+        directory = output["report"].parent
+        journal = directory / "events.jsonl"
+        manifest = directory / "run.json"
+        original = journal.read_bytes()
+        checkpoint = manifest.read_bytes()
+        records = original.splitlines(keepends=True)
+        data = json.loads(checkpoint)
+        self.assertEqual(data["journal_event_count"], len(records))
+        self.assertEqual(data["journal_sha256"], hashlib.sha256(original).hexdigest())
+        first = next(i for i, line in enumerate(records) if json.loads(line)["event"] == "row_completed")
+        edited = original.replace(b'"raw_model_answer":"B"', b'"raw_model_answer":"A"', 1)
+        self.assertNotEqual(edited, original)
+        for invalid in (None, b"", b"".join(records[:first + 1]), b"".join(records[:-1]) + b'{"event":', edited):
+            with self.subTest(size=len(invalid) if invalid is not None else None):
+                if invalid is None:
+                    journal.unlink()
+                else:
+                    journal.write_bytes(invalid)
+                with patch("chameleon.evaluation.direct.create_target_adapter") as factory:
+                    with self.assertRaisesRegex(ValueError, "journal"):
+                        self.kernel.evaluate(self.project, resume_run_id=directory.name)
+                    factory.assert_not_called()
+                self.assertEqual(manifest.read_bytes(), checkpoint)
+                self.assertEqual(journal.read_bytes() if journal.exists() else None, invalid)
+
+    def test_legacy_journal_cannot_lose_saved_rows_and_upgrades_after_valid_replay(self):
+        output = self.kernel.evaluate(self.project, answer_fn=lambda *args: "B")
+        directory = output["report"].parent
+        path = directory / "events.jsonl"
+        original = path.read_bytes()
+        manifest = directory / "run.json"
+        previous = json.loads(manifest.read_bytes())
+        del previous["journal_sha256"], previous["journal_event_count"]
+        manifest.write_text(json.dumps(previous), encoding="utf-8")
+        path.write_bytes(original.splitlines(keepends=True)[0])
+        with patch("chameleon.evaluation.direct.create_target_adapter") as factory:
+            with self.assertRaisesRegex(ValueError, "journal is incomplete"):
+                self.kernel.evaluate(self.project, resume_run_id=directory.name)
+            path.write_bytes(original)
+            self.kernel.evaluate(self.project, resume_run_id=directory.name)
+            factory.assert_not_called()
+        self.assertEqual(json.loads(manifest.read_bytes())["journal_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_saved_response_ahead_of_manifest_is_recovered_without_repeat(self):
+        output = self.kernel.evaluate(self.project, answer_fn=lambda *args: "B")
+        directory = output["report"].parent
+        path = directory / "events.jsonl"
+        manifest = directory / "run.json"
+        records = path.read_bytes().splitlines(keepends=True)
+        # Crash between fsync of the final response and replacement of run.json.
+        cut = max(i for i, line in enumerate(records) if json.loads(line)["event"] == "row_completed")
+        metadata = json.loads(manifest.read_bytes())
+        metadata.update(json.loads(records[cut - 1])["snapshot"], status="running", journal_event_count=cut,
+                        journal_sha256=hashlib.sha256(b"".join(records[:cut])).hexdigest())
+        manifest.write_text(json.dumps(metadata), encoding="utf-8")
+        path.write_bytes(b"".join(records[:cut + 1]))
+        with patch("chameleon.evaluation.direct.create_target_adapter") as factory:
+            self.kernel.evaluate(self.project, resume_run_id=directory.name)
+            factory.assert_not_called()
+        self.assertEqual(json.loads(manifest.read_bytes())["skipped_completed"], 2)
+
+    def test_snapshot_round_trip_preserves_numeric_looking_text(self):
+        data = self.kernel.load_variants(self.project)
+        data["subject"] = "001"
+        data["generator_model"] = "1e3"
+        directory = run_directory(self.project)
+        kwargs = {"inputs": data, "configuration": {"scoring": self.kernel.get_settings(self.project)["scoring"]}}
+        with RunJournal(directory, **kwargs):
+            pass
+        with RunJournal(directory, resume=True, **kwargs) as journal:
+            self.assertEqual(len(journal.pending_row_ids), len(data))
 
     def test_valid_unterminated_journal_tail_remains_resumable_twice(self):
         output = self.kernel.evaluate(self.project, answer_fn=lambda *args: "B")

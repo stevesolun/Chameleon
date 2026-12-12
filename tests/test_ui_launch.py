@@ -70,6 +70,10 @@ def test_manual_builder_validates_and_saves_mixed_question_types(launch_wizard):
     assert rows[1]["answer_options"] == {"A": "3", "B": "4"}
     assert rows[1]["correct_answer"] == "B"
     choose_local(app)
+    preview = next(item.value for item in app.dataframe if "Answer choices" in item.value.columns)
+    assert list(preview["Question ID"]) == ["capital", "arithmetic"]
+    assert list(preview["Correct answer"]) == ["Paris", "B. 4"]
+    assert list(preview["Type"]) == ["Reference answer", "Multiple choice"]
     app.button(key="create_submit").click().run(timeout=30)
     assert not app.exception
     from chameleon.kernel import BenchmarkKernel

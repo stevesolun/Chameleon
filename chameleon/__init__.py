@@ -28,6 +28,8 @@ def __getattr__(name):
         "evaluate_dataframe": "chameleon.evaluation.direct",
         "summarize_results": "chameleon.benchmark",
         "write_benchmark_report": "chameleon.benchmark",
+        "verify_run": "chameleon.verification",
+        "compare_runs": "chameleon.comparison",
     }
     if name not in modules:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -46,4 +48,6 @@ __all__ = [
     "evaluate_dataframe",
     "summarize_results",
     "write_benchmark_report",
+    "verify_run",
+    "compare_runs",
 ]

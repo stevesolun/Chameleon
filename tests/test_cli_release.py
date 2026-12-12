@@ -78,7 +78,7 @@ class CliReleaseTests(unittest.TestCase):
 
     def test_every_command_exposes_help_without_side_effects(self):
         commands = ("demo", "ui", "init", "validate", "doctor", "list", "status", "analyze",
-                    "distort", "evaluate", "workflow", "modules", "settings", "review", "report",
+                    "distort", "evaluate", "workflow", "modules", "settings", "review", "report", "verify", "compare",
                     "connect", "delete", "edit", "config", "runs", "estimate", "keys", "help")
         with patch("builtins.input", side_effect=AssertionError("Help must never prompt")):
             for command in commands:

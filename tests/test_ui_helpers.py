@@ -12,6 +12,22 @@ from chameleon.ui import create_benchmark_project, validate_reviewed_variants
 
 
 class TestUIInputs(unittest.TestCase):
+    def test_launch_table_preserves_literal_references_and_asset_paths(self):
+        from chameleon.ui import _launch_questions
+        from chameleon.core.datasets import questions_document
+        frame = pd.DataFrame([
+            {"question_id": "001", "question": "Which value?", "answer_options": {"A": "NA", "B": "1e3"},
+             "correct_answer": "A", "asset_path": "figures/a.png", "invariants": "Preserve the scale."},
+            {"question_id": "002", "question": "What identifier?", "answer_options": {},
+             "correct_answer": "0001", "asset_path": "figures/b.png", "invariants": "Preserve the digits."},
+        ])
+        rows = _launch_questions(questions_document(frame))
+        self.assertEqual(list(rows["Question ID"]), ["001", "002"])
+        self.assertEqual(list(rows["Correct answer"]), ["A. NA", "0001"])
+        self.assertEqual(list(rows["Asset"]), ["figures/a.png", "figures/b.png"])
+        self.assertEqual(list(rows["Answer choices"]), ["A. NA  |  B. 1e3", ""])
+        self.assertEqual(list(rows["Must preserve"]), ["Preserve the scale.", "Preserve the digits."])
+
     def upload(self, name, value):
         stream = io.BytesIO(value)
         stream.name = name
