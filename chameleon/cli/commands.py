@@ -1078,6 +1078,7 @@ def cmd_list(args):
         else:
             config = project.get("config", {})
             project_path = projects_dir / name
+            settings = None
             if config.get("backend_type") != "dummy":
                 # The editable configuration is authoritative after settings changes.
                 # list_projects supplies discovery metadata, not the effective run design.
@@ -1140,8 +1141,11 @@ def cmd_list(args):
             print(f"   │")
             engine_type = distortion_engine.get('engine_type', 'api')
             print(f"   │  🔀 Distortion Engine")
-            print(f"   │     • Type: {engine_type.upper()}")
-            print(f"   │     • Model: {distortion_vendor}/{distortion_model}")
+            if settings and settings["axis"] in ("media", "joint"):
+                print(f"   │     • Local transform: {settings['transform']} (seed {settings['seed']})")
+            if not settings or settings["axis"] != "media":
+                print(f"   │     • Type: {engine_type.upper()}")
+                print(f"   │     • Model: {distortion_vendor}/{distortion_model}")
             if engine_type == "local":
                 # Only show local-specific settings for local engine
                 print(f"   │     • Max Workers: {distortion_engine.get('max_workers', 4)}")
@@ -2132,6 +2136,7 @@ def main(argv: Optional[List[str]] = None):
     validate_source.add_argument("--data", action="append", type=Path, metavar="FILE", help="Questions file (repeatable)")
     validate_source.add_argument("--project", "-p", help="Validate a project's original_data CSV files")
     validate_parser.add_argument("--modality", choices=CLI_MODALITIES, default="text", help="Input type for --data. With --project, use its saved settings.")
+    validate_parser.add_argument("--time-column", help="First time/index column for numeric --data assets (default: time)")
     validate_parser.set_defaults(func=cmd_validate)
 
     doctor_parser = add_command("doctor", "Check local setup and which live-run credentials are available")

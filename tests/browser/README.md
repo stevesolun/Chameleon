@@ -80,7 +80,11 @@ result for their observed pass/fail status.
 Each additional Chromium run creates a project, uploads a manifest and asset,
 checks a transformed file before approving it, probes the real model, evaluates,
 verifies and downloads Markdown, PDF and ZIP evidence. The installed CLI
-independently verifies the dashboard run. Start the [local video target](../../docs/release-verification.md#media-inference)
+independently verifies the dashboard run, repeats the evaluation, compares both
+runs and builds a fresh project from the same inputs. For numeric CSVs, a
+loopback recorder compares the actual request JSON across the three evaluations
+and checks raw replies against each export. Two model calls can yield different
+answers even when all saved results verify. Start the [local video target](../../docs/release-verification.md#media-inference)
 and use the same Python environment in another terminal.
 
 ```sh

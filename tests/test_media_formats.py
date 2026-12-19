@@ -6,13 +6,73 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from chameleon.media.decoding import MAX_BYTES, decode_asset
-from chameleon.media.transforms import transform_asset
-from chameleon.models.multimodal import _read_asset
+from chameleon.media.local import ENDPOINT, MODELS
+from chameleon.media.transforms import transform_asset, validate_asset
+from chameleon.models.multimodal import MultimodalAdapter, _read_asset, normalize_transport_settings
+from tests.test_media_decoding import wav
 
 
 class MediaFormatTests(unittest.TestCase):
+    def test_bad_wav_headers_are_rejected_before_inference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recording.wav"
+            raw = wav(bytes(20))
+            path.write_bytes(raw[:24] + bytes(4) + raw[28:])  # Zero sample rate.
+            with self.assertRaisesRegex(ValueError, "sample rate"):
+                validate_asset(path, "audio")
+            with self.assertRaisesRegex(ValueError, "sample rate"):
+                _read_asset(path, "audio", MAX_BYTES)
+            path.write_bytes(wav(bytes(30), width=3))
+            local = MultimodalAdapter(MODELS["audio"], "openai-compatible", "audio",
+                                      normalize_transport_settings(),
+                                      delegate=SimpleNamespace(metadata={"endpoint": ENDPOINT}))
+            with self.assertRaisesRegex(ValueError, "32-bit PCM"):
+                local.validate_assets([path])
+
+    def test_jitter_rejects_overflow_and_keeps_previous_variant(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "data.csv"
+            target = Path(directory) / "variant.csv"
+            source.write_text("time,x\n0,1e308\n1,-1e308\n")
+            saved = b"time,x\n0,1\n1,2\n"
+            target.write_bytes(saved)
+            for modality in ("sensor", "time_series"):
+                with self.subTest(modality=modality):
+                    with self.assertRaisesRegex(ValueError, "Rescale"):
+                        transform_asset(source, target, modality, "jitter", .5, 2)
+                    self.assertEqual(target.read_bytes(), saved)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "Requires FFmpeg")
+    def test_portrait_video_preserves_displayed_dimensions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original = Path(directory) / "encoded.mp4"
+            portrait = Path(directory) / "portrait.mp4"
+            variant = Path(directory) / "dimmed.mp4"
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=80x48:r=8:d=1",
+                "-c:v", "mpeg4", "-threads", "1", str(original),
+            ], check=True, timeout=15)
+            # Older FFmpeg versions set the display matrix with the rotate tag.
+            rotate = subprocess.run([
+                "ffmpeg", "-v", "error", "-display_rotation:v:0", "90", "-i", str(original),
+                "-c", "copy", str(portrait),
+            ], capture_output=True, timeout=15)
+            if rotate.returncode:
+                subprocess.run([
+                    "ffmpeg", "-v", "error", "-y", "-i", str(original), "-c", "copy",
+                    "-metadata:s:v:0", "rotate=90", str(portrait),
+                ], check=True, timeout=15)
+            transform_asset(portrait, variant, "video", "brightness", 1, 7)
+            for path in (portrait, variant):
+                info = validate_asset(path, "video")
+                self.assertEqual((info["width"], info["height"], info["frames"]), (48, 80, 8))
+                frames, _ = decode_asset("video", path.read_bytes())
+                self.assertGreater(frames[0][10, 112, 0], 150)
+                self.assertLess(frames[0][112, 10, 0], 10)
+
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "Requires Pillow")
     def test_png_transparency_is_preserved_through_brightness(self):
         from PIL import Image

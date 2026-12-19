@@ -18,6 +18,9 @@ from pathlib import Path, PurePosixPath
 # A truncated file can also contain valid JSON with the wrong value types.
 # Streamlit renders hidden tabs, so isolate each damaged run from the workspace.
 _RUN_READ_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError)
+# Media validation can invoke FFprobe, including when a CLI-created project is
+# reopened on a machine without FFmpeg. Keep the other tabs usable in that case.
+_MEDIA_ERRORS = (ValueError, OSError, ImportError, subprocess.TimeoutExpired)
 
 
 def launch(projects_dir="Projects", port=8501):
@@ -673,6 +676,15 @@ def _initialize_draft(st, store):
             st.session_state["_draft_updated"] = (draft or {}).get("updated_at")
             values = {key: value for key, value in (draft or {}).get("state", {}).items() if _draft_field(key)}
             _validate_draft_values(values)
+            # Older drafts keyed parameters by transform alone. Image blur
+            # and video blur use different units, names and defaults.
+            modality = values.get("new_modality", "text")
+            if modality != "text":
+                from chameleon.media.transforms import available_transforms
+                for transform in available_transforms(modality):
+                    old_key = f"new_parameters_{transform}"
+                    if old_key in values:
+                        values.setdefault(f"new_parameters_{modality}_{transform}", values.pop(old_key))
             st.session_state["_draft_values"] = values
             st.session_state["_draft_files"] = (draft or {}).get("uploads", [])
             st.session_state["_draft_revision"] = (draft or {}).get("revision")
@@ -916,6 +928,18 @@ def parse_transform_parameters(value):
     return parameters
 
 
+def _read_questions_csv(kernel, uploaded, modality):
+    """Preserve relative asset names until the matching uploads are staged."""
+    import pandas as pd
+    from chameleon.core.datasets import normalize_original_data
+
+    uploaded.seek(0)
+    frame = pd.read_csv(uploaded, dtype=str, keep_default_na=False)
+    if modality == "text":
+        return kernel.validate_input(frame, modality="text")
+    return normalize_original_data(frame)
+
+
 def stage_uploaded_assets(data, uploads, directory, *, max_bytes=512 * 1024 * 1024, max_files=5000):
     """Resolve media manifest references only to explicitly uploaded files.
 
@@ -1007,7 +1031,7 @@ def _experiment_controls(st, modality, prefix, current=None):
     current = current or {}
     if modality == "text":
         return {"axis": "question", "transform": "paraphrase", "seed": int(current.get("seed", 42)), "parameters": {}}
-    from chameleon.media.transforms import available_transforms, default_transform
+    from chameleon.media.transforms import available_transforms, default_transform, normalize_experiment
     transforms = available_transforms(modality)
     axes = ["question", "media", "joint"]
     axis = st.selectbox("What changes?", axes, index=axes.index(current.get("axis", "question")),
@@ -1015,6 +1039,8 @@ def _experiment_controls(st, modality, prefix, current=None):
         key=f"{prefix}_axis")
     names = list(transforms)
     saved = current.get("transform") or default_transform(modality)
+    if st.session_state.get(f"{prefix}_transform", saved) not in names:
+        st.session_state[f"{prefix}_transform"] = saved
     transform = st.selectbox("Asset distortion", names, index=names.index(saved) if saved in names else 0,
         format_func=lambda t: transforms[t]["label"], key=f"{prefix}_transform", disabled=axis == "question")
     if axis == "question":
@@ -1027,12 +1053,13 @@ def _experiment_controls(st, modality, prefix, current=None):
     defaults = {name: spec["default"] for name, spec in transforms[transform].get("parameters", {}).items()}
     parameters = current.get("parameters") if transform == saved and current.get("parameters") else defaults
     raw = st.text_area("Asset distortion parameters (JSON)", json.dumps(parameters, indent=2),
-        key=f"{prefix}_parameters_{transform}", disabled=axis == "question" and not numeric)
+        key=f"{prefix}_parameters_{modality}_{transform}", disabled=axis == "question" and not numeric)
     with st.expander("Parameter meanings and limits"):
         st.json(transforms[transform].get("parameters", {}))
     seed = st.number_input("Media transform seed", min_value=0, max_value=4294967295,
         value=int(current.get("seed", 42)), step=1, key=f"{prefix}_seed")
-    return {"axis": axis, "transform": transform, "seed": int(seed), "parameters": parse_transform_parameters(raw)}
+    return normalize_experiment(modality, {"axis": axis, "transform": transform, "seed": int(seed),
+                                           "parameters": parse_transform_parameters(raw)})
 
 
 def _connection_settings(st, name, providers, settings, prefix):
@@ -1336,7 +1363,7 @@ def _operation_panel(st, kernel, project, *, defer=False):
                     from chameleon.core.experiment import validate_review_bindings
                     data = validate_review_bindings(kernel.validate_variants(project, kernel.load_variants(project)), strict=True)
                     ready = data.semantic_review.isin(["approved", "baseline"]).all()
-                except (ValueError, OSError, AttributeError):
+                except (*_MEDIA_ERRORS, AttributeError):
                     ready = False
                 if not ready:
                     st.warning("Approve every generated variant before evaluation can continue.")
@@ -1532,11 +1559,7 @@ def main():
                         st.rerun()
             if uploaded is not None:
                 try:
-                    uploaded.seek(0)
-                    frame = pd.read_csv(uploaded, dtype=str, keep_default_na=False)
-                    # All modalities use the same question and answer schema.
-                    # Validate media separately once its uploads have been staged.
-                    frame = kernel.validate_input(frame, modality="text")
+                    frame = _read_questions_csv(kernel, uploaded, modality)
                     st.dataframe(frame, hide_index=True, use_container_width=True)
                 except (ValueError, OSError) as exc:
                     data_error = str(exc)
@@ -1729,7 +1752,7 @@ def main():
                         st.session_state["setup_completion_notice"] = "Project created successfully. The saved draft changed in another session or could not be cleared, so it was retained. Reload or discard it explicitly if needed."
                     st.session_state["_reset_setup"] = True
                     st.rerun()
-                except (ValueError, OSError, zipfile.BadZipFile) as exc:
+                except (*_MEDIA_ERRORS, zipfile.BadZipFile) as exc:
                     st.error(str(exc))
         if guided:
             previous, following = st.columns(2)
@@ -1869,7 +1892,7 @@ def main():
                     candidate = pd.read_csv(imported, keep_default_na=False, dtype=str)
                     kernel.save_variants(project, candidate)
                     st.success("Imported. New or changed variants require review; imported approval labels are not trusted.")
-                except (ValueError, OSError) as exc:
+                except _MEDIA_ERRORS as exc:
                     st.error(str(exc))
             if variants_path.exists():
                 try:
@@ -1950,7 +1973,7 @@ def main():
                     approved = int((review_status.isin(["approved", "baseline"]) | data.miu.eq(0)).sum())
                     st.progress(approved / len(data), text=f"{approved} / {len(data)} rows approved, including baselines")
                     st.download_button("Download variants for external review", data.to_csv(index=False), "variants.csv", "text/csv", on_click="ignore")
-                except (ValueError, OSError, KeyError) as exc:
+                except (*_MEDIA_ERRORS, KeyError) as exc:
                     st.error(str(exc))
 
     with run_tab:
@@ -2040,7 +2063,7 @@ def main():
                 if "semantic_review" not in approved_data or not approved_data.semantic_review.isin(["approved", "baseline"]).all():
                     raise ValueError("Approve every variant in Distortion & review before running this benchmark.")
                 st.info(f"Ready: {len(approved_data)} requests to {base_url or PROVIDER_SPECS[provider]['label']}")
-            except (ValueError, OSError) as exc:
+            except _MEDIA_ERRORS as exc:
                 st.warning(str(exc))
                 approved_data = None
             run_ok = st.checkbox("Send the reviewed questions, answer choices, and any assets to this endpoint. Provider charges may apply.", key=f"evaluation_consent_{selection}_{provider}_{base_url}_{target}{target_suffix}")

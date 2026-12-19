@@ -1,14 +1,14 @@
 # Chameleon
 
-**Does a model still get the answer right when only the input changes?** Chameleon tests that question across text, images, audio, video, time series and recorded sensor data. Run a benchmark in the **dashboard**, **CLI** or **Python API**. Each project uses one input type and one answer key. You can switch interfaces without losing the review, checkpoints or results.
+**Chameleon benchmarks model robustness across text, images, audio, video, time series and recorded sensor data.** Change the wording, the attached file or both. Keep the answer key fixed and review each change before scoring. Use one input type per project and switch between the **dashboard**, **CLI** and **Python API** with the same checkpoints and results.
 
 For example, a temperature series peaks at second 1. After two small changes to the measurements, the peak still occurs at second 1. In our local test, Qwen answered correctly on the original and missed both variants. Chameleon shows the three responses and scores the run **33.33/100**.
 
-[Try all six inputs](#try-all-six-inputs) · [Run results](docs/multimodal-walkthrough.md) · [Scoring](docs/scoring.md) · [Resume a run](docs/run-management.md) · [Model support](docs/general-availability.md)
+[Try all six inputs](#try-all-six-inputs) · [Measured results](docs/multimodal-walkthrough.md) · [CLI and dashboard comparison](docs/multimodal-walkthrough.md#compare-the-dashboard-and-cli) · [Scoring](docs/scoring.md) · [Resume a run](docs/run-management.md) · [Model support](docs/general-availability.md)
 
 ## Try all six inputs
 
-Use a fresh Python 3.11 or 3.12 virtual environment. Install [chameleon-eval from PyPI](https://pypi.org/project/chameleon-eval/) and open the dashboard.
+Use a fresh Python 3.11 or 3.12 virtual environment. For the latest fixes in this checkout, run `python -m pip install -e ".[ui,local-media]"` and then `chameleon ui`. To try the published [chameleon-eval package](https://pypi.org/project/chameleon-eval/), run the following commands.
 
 ```bash
 python -m pip install "chameleon-eval[ui]"
@@ -16,7 +16,7 @@ chameleon modules
 chameleon ui
 ```
 
-[Get the six example datasets](docs/chameleon-inputs.zip) and extract the ZIP into a folder named `inputs`. Choose one folder below. Upload its `questions.csv` and, for non-text projects, the files beside it. The ZIP contains original inputs and answer keys. You supply the model and review the changes.
+[Get the six example datasets](docs/chameleon-inputs.zip?raw=1) and extract the ZIP into a folder named `inputs`. Choose one folder below. Upload its `questions.csv` and, for non-text projects, the files beside it. The ZIP contains original inputs and answer keys. You supply the model and review the changes.
 
 | Folder | Example task | What changes | Local target we tested |
 | --- | --- | --- | --- |
@@ -27,17 +27,17 @@ chameleon ui
 | `time_series` | Find the time of peak temperature | Perturb signal values | Qwen2.5-0.5B-Instruct |
 | `sensor` | Find which light sensor reads higher at every sample | Perturb both signals | Qwen2.5-0.5B-Instruct |
 
-**Start with images.** In a second terminal with the same environment, install the media extras and start the CPU server. The first start downloads the model. Wait for the server on port 8090.
+**Start with images.** Open a second terminal in the same environment. If you installed from this checkout, skip the first command below. The CPU server downloads the model on first use. Wait for it to listen on port 8090.
 
 ```bash
 python -m pip install "chameleon-eval[ui,local-media]"
 python -m chameleon.media.server --modality image
 ```
 
-1. Choose **Images**, upload `inputs/image/questions.csv` and both PNGs, and select **Local / OpenAI-compatible** then **Chameleon local media**.
-2. Choose **Asset only**, **Reduced brightness**, μ values `0,0.5,1`, seed `7` and one variant per nonzero level. Two originals plus four variants make six scored requests.
-3. Create the project. In **Distortion & review**, generate the variants. Check that the color of each tile survives dimming, then record your review.
-4. In **Evaluate**, test the connection, confirm the destination and run the benchmark. Open **Results** to verify the saved run and download its Markdown, PDF and CSV evidence.
+1. Choose **All settings** and **Images**, upload `inputs/image/questions.csv` and both PNGs, and select **Local / OpenAI-compatible** then **Chameleon local media**.
+2. Choose **Asset only** and **Reduced brightness**. Select **Custom μ grid**, enter `0,0.5,1`, set **Media transform seed** to `7` and use one variant per nonzero level. Two originals plus four variants make six scored requests.
+3. Name the project and choose **Create project**. In **Distortion & review**, generate the variants. Check that the color of each tile survives dimming, then record your review.
+4. In **Evaluate**, test the connection, confirm the destination and run the benchmark. Open **Results** to verify the saved run. Choose **Prepare PDF**, then **Download complete run** for the Markdown, PDF and `results.csv`.
 
 [Repeat this experiment from the CLI](docs/multimodal-walkthrough.md#run-the-image-example) or [start a text project](#run-a-text-benchmark-in-the-terminal). The three local media classifiers rank two to eight choices. For video, install FFmpeg and FFprobe. X-CLIP reads eight frames and ignores audio. Text and numeric projects use a separate text model. Numeric inputs reach it as complete CSV text.
 
@@ -293,6 +293,7 @@ Select **media-check** and open **Results**. Use a fresh root to repeat the chec
 For your own files, select the modality in setup, upload the manifest and assets, and choose **Local / OpenAI-compatible → Chameleon local media**. The preset fills the model ID, server address and asset-only settings. It starts with one variant per nonzero μ to reduce duplicate changes on short clips or small images. You can adjust this count. Check the connection, launch, inspect each changed asset and record your review before continuing. The equivalent CLI setup for your own WAV files is below.
 
 ```bash
+chameleon validate --modality audio --data audio.csv
 chameleon init --name sounds --data audio.csv --modality audio --local-server media --mu 0,0.5,1 --variants 1 --yes
 chameleon connect -p sounds
 chameleon distort -p sounds --yes
@@ -321,12 +322,12 @@ Review the original and transformed assets in the dashboard or open the asset pa
 | Modality | Built-in media transforms | Main input requirement |
 | --- | --- | --- |
 | `image` | Blur, brightness | PNG, JPEG or WebP |
-| `audio` | Gain, bounded noise | Uncompressed PCM WAV |
+| `audio` | Gain, bounded noise | 8-, 16- or 32-bit PCM WAV. Local CLAP accepts up to 10 seconds at up to 192 kHz. |
 | `video` | Blur, brightness | MP4, MOV or WebM; FFmpeg required |
 | `time_series` | Bounded jitter | Numeric CSV with an unchanged first time/index column |
 | `sensor` | Bounded jitter | Recorded sensor CSV with an unchanged first time/index column |
 
-The [modality guide](docs/modalities.md) lists exact transform IDs, parameter names, invariants, format limits and model transport support. The sensor module handles recorded measurements; it does not control physical hardware.
+The [modality guide](docs/modalities.md) lists exact transform IDs, parameter names, invariants, format limits and model transport support. The sensor module reads recorded measurements. If the first column uses a name such as `timestamp`, run `chameleon validate --modality sensor --data questions.csv --time-column timestamp` and pass `--parameters '{"time_column":"timestamp"}'` to `init`. Once created, `chameleon validate -p NAME` uses the saved settings.
 
 ## Connect hosted or local models
 

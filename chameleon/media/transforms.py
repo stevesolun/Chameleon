@@ -12,6 +12,7 @@ import math
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import warnings
 import wave
 
@@ -135,7 +136,9 @@ def _audio(path):
             parameters = source.getparams()
             if source.getcomptype() != "NONE" or source.getsampwidth() not in (1, 2, 4):
                 raise ValueError("Audio must be uncompressed 8-, 16-, or 32-bit PCM WAV.")
-            if not source.getnframes() or source.getnframes() / source.getframerate() > 300:
+            if source.getframerate() <= 0:
+                raise ValueError("Audio must have a positive sample rate.")
+            if not 0 < source.getnframes() <= 300 * source.getframerate():
                 raise ValueError("Audio must contain samples and be no longer than 300 seconds.")
             frames = source.readframes(source.getnframes())
     except (wave.Error, EOFError) as exc:
@@ -201,8 +204,15 @@ def _video_info(path):
     if not 0 < duration <= 300:
         raise ValueError("Videos must have a known duration between 0 and 300 seconds.")
     stream = videos[0]
-    if int(stream.get("width", 0)) * int(stream.get("height", 0)) > 8_500_000:
+    width, height = int(stream.get("width", 0)), int(stream.get("height", 0))
+    if width * height > 8_500_000:
         raise ValueError("Videos must not exceed approximately 4K resolution.")
+    # FFmpeg applies the display matrix when decoding and transcoding phone
+    # footage. Compare displayed dimensions even if the output stores upright pixels.
+    rotation = next((item["rotation"] for item in stream.get("side_data_list", [])
+                     if "rotation" in item), stream.get("tags", {}).get("rotate", 0))
+    if float(rotation) % 180 == 90:
+        width, height = height, width
     frames = subprocess.run([
         "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-select_streams", "v:0", "-show_frames",
         "-show_entries", "frame=best_effort_timestamp_time", "-of", "json", str(path),
@@ -227,7 +237,7 @@ def _video_info(path):
     audio_hashes = [parts[2] for parts in hashes if parts[1] == "a"]
     if len(video_hashes) != 1:
         raise ValueError("Could not verify the complete video content.")
-    return {"width": stream["width"], "height": stream["height"], "duration": duration,
+    return {"width": width, "height": height, "duration": duration,
             "frames": len(times), "timestamps": times,
             "audio_streams": len([s for s in data.get("streams", []) if s.get("codec_type") == "audio"]),
             "video_sha256": video_hashes[0], "audio_sha256": audio_hashes}
@@ -259,14 +269,16 @@ def transform_asset(source, destination, modality, transform, mu, seed, paramete
     settings = normalize_experiment(modality, {"axis": "media", "transform": transform, "seed": int(seed), "parameters": parameters or {}})
     parameters = settings["parameters"]
     source = local_asset(source)
-    destination = Path(destination)
-    if destination.resolve() == source or (destination.exists() and destination.samefile(source)):
+    target_path = Path(destination)
+    if target_path.resolve() == source or (target_path.exists() and target_path.samefile(source)):
         raise ValueError("Write transformed media to a different file; the original asset must remain unchanged.")
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
     strength = float(mu) * float(rng.uniform(.75, 1.0))
     metadata = {}
-    try:
+    # Only replace a previous variant after the new file passes every check.
+    with tempfile.TemporaryDirectory(dir=target_path.parent) as temporary:
+        destination = Path(temporary) / target_path.name
         if modality == "image":
             from PIL import ImageChops, ImageEnhance, ImageFilter
             image = _image(source)
@@ -298,8 +310,12 @@ def transform_asset(source, destination, modality, transform, mu, seed, paramete
         elif modality in {"time_series", "sensor"}:
             original, numbers, columns = _series(source, parameters["time_column"])
             values = numbers.to_numpy()
-            scales = np.maximum(np.maximum(np.ptp(values, axis=0), np.abs(values).max(axis=0)), 1e-12)
-            changed = values + rng.uniform(-1, 1, values.shape) * scales * parameters["max_relative_noise"] * strength
+            try:
+                with np.errstate(over="raise", invalid="raise"):
+                    scales = np.maximum(np.maximum(np.ptp(values, axis=0), np.abs(values).max(axis=0)), 1e-12)
+                    changed = values + rng.uniform(-1, 1, values.shape) * scales * parameters["max_relative_noise"] * strength
+            except FloatingPointError as exc:
+                raise ValueError("Numeric jitter exceeds the finite range. Rescale the signals before import.") from exc
             if np.array_equal(values, changed):
                 raise ValueError("This transform did not change numeric values.")
             output = original.copy()
@@ -333,8 +349,6 @@ def transform_asset(source, destination, modality, transform, mu, seed, paramete
             raise ValueError(f"Unsupported modality: {modality}")
         if sha256_file(source) == sha256_file(destination):
             raise ValueError("The media transform produced unchanged bytes.")
-    except Exception:
-        destination.unlink(missing_ok=True)
-        raise
+        destination.replace(target_path)
     return {"name": transform, "version": TRANSFORM_VERSION, "mu": float(mu), "seed": int(seed),
             "effective_strength": strength, "parameters": parameters, "structural_checks": metadata}

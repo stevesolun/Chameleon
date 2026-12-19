@@ -1,6 +1,6 @@
 # Six small experiments with Chameleon
 
-[Download the inputs](chameleon-inputs.zip) · [Inspect the measurements](multimodal-results.json) · [Open the dashboard guide](../README.md#try-all-six-inputs)
+[Download the inputs](chameleon-inputs.zip?raw=1) · [Inspect the measurements](multimodal-results.json) · [Open the dashboard guide](../README.md#try-all-six-inputs)
 
 The question in each experiment is simple. If the correct answer stays fixed, does changing the input cause the model to miss it? The table shows correct answers divided by completed requests at each severity μ. At μ = 0 the model sees the original. Each nonzero level adds one variant per item, or two for text.
 
@@ -15,9 +15,28 @@ The question in each experiment is simple. If the correct answer stays fixed, do
 
 These are small functional checks from the [2.2.0 release run](https://github.com/stevesolun/Chameleon/actions/runs/50525343012). The tasks differ in difficulty. A perfect result on two tiles tells you very little about performance on photographs. The [scoring guide](scoring.md) explains why the score and the fraction correct can differ on larger runs.
 
+The ZIP recreates the same tasks from the fixture scripts. The JSON records hashes from the release run. The WAV and measurement CSVs matched those hashes in our local check. The PNG and MP4 encoders produced different bytes, so compare those files by inspecting their contents.
+
+## Compare the dashboard and CLI
+
+We also ran a shorter [Chromium and CLI check](https://github.com/stevesolun/Chameleon/actions/runs/50526903760) on one question per input type. We created each project in the dashboard, reviewed the changed input, ran the model and downloaded the Markdown, PDF and results ZIP. The CLI verified the saved result in all six cases. We then asked the same model to answer the reviewed questions again from the CLI.
+
+| Input | Dashboard score | CLI verification of saved score | New CLI evaluation |
+| --- | ---: | ---: | ---: |
+| Text | 25 | 25 | 25 |
+| Image | 100 | 100 | 100 |
+| Audio | 100 | 100 | 100 |
+| Video | 100 | 100 | 100 |
+| Time series | 100 | 100 | 50 |
+| Recorded sensors | 100 | 100 | 100 |
+
+These checks use μ = 0 and 1. Text has two rewrites and each other task has one transformed file. Qwen missed the original arithmetic question and answered one rewrite correctly. The two levels contribute equally, so the score is (0% + 50%) / 2 = 25 out of 100.
+
+**Why the two time-series scores?** Reopening a saved run reads its recorded answers. A new evaluation calls the model again. In this check Qwen missed the original in the new run and got the transformed file right in both. The asset hashes matched. Use `chameleon verify` to check one result and `chameleon compare` to locate changed answers between runs. The [browser tests](../tests/browser/README.md#additional-modality-checks) also create an independent CLI project for each non-text input.
+
 ## Read a failure
 
-The time series asks when the temperature is highest. The model received the full CSV as text. The table rounds the measurements to two decimal places for display.
+In the three-level experiment with units and seed 7, the time series asks when the temperature is highest. The model received the full CSV as text. The table rounds the measurements to two decimal places for display.
 
 | μ | At 0 s | At 1 s | At 2 s | Correct time | Qwen answered correctly |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -43,6 +62,7 @@ python -m chameleon.media.server --modality image
 Once the server listens on port 8090, open a second terminal with the same environment.
 
 ```bash
+chameleon validate --modality image --data inputs/image/questions.csv
 chameleon init --name example-image --data inputs/image/questions.csv \
   --modality image --local-server media --axis media --transform brightness \
   --mu 0,0.5,1 --variants 1 --seed 7 --yes
@@ -51,7 +71,7 @@ chameleon distort -p example-image --yes
 chameleon review -p example-image --export image-review.csv
 ```
 
-Open the assets listed in the CSV, or run `chameleon ui` and select **example-image → Distortion & review**. Each red tile should remain red and each blue tile should remain blue as it dims. Check every variant. If the answer still holds, replace the reviewer name and record the approval.
+Open the assets listed in the CSV. The `asset_path` values are relative to `Projects/example-image/`. You can also run `chameleon ui` and select **example-image → Distortion & review**. Each red tile should remain red and each blue tile should remain blue as it dims. Check every variant. If the answer still holds, replace the reviewer name and record the approval.
 
 ```bash
 chameleon review -p example-image --approve --all --reviewer "Your name" \
@@ -71,7 +91,7 @@ For audio or video, stop the image server, select the new server modality and us
 | `audio` | `python -m chameleon.media.server --modality audio` | `gain` | Listen for a steady 440 Hz tone versus static at lower volume. |
 | `video` | `python -m chameleon.media.server --modality video` | `brightness` | Play both clips and check the moving square’s color. Install FFmpeg and FFprobe first. |
 
-These three servers rank choices. X-CLIP samples eight video frames and ignores the soundtrack. For the remaining examples, use a local text server. Our [model setup](../README.md#run-a-text-benchmark-in-the-terminal) used Qwen2.5-0.5B-Instruct Q8_0 with llama.cpp. Replace the endpoint and served model name below if yours differ.
+These three servers rank choices. X-CLIP samples eight video frames and ignores the soundtrack. For the remaining examples, use a local text server. Our [Linux x64 Qwen setup](release-verification.md#reproduce-the-real-model-journey) used Qwen2.5-0.5B-Instruct Q8_0 with llama.cpp. Replace the endpoint and served model name below if yours differ.
 
 ```bash
 chameleon init --name peak --data inputs/time_series/questions.csv --modality time_series \

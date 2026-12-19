@@ -1,6 +1,10 @@
 """Exercise one live local modality per matrix job, outside the text suite."""
 
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 import os
 from pathlib import Path
 import re
@@ -17,8 +21,68 @@ from tests.browser import media_cli
 # test cases. Each separate media job must collect and pass this exact test.
 __test__ = os.environ.get("CHAMELEON_MEDIA_TEST") == "1"
 if __test__:
+    import pytest
     from tests.browser import test_workbench as browser
     from tests.browser.test_workbench import expect, workbench  # noqa: F401
+
+
+    @pytest.fixture
+    def numeric_calls(monkeypatch):
+        """Compare the actual JSON sent by both clients to the local text model."""
+        endpoint = browser.ENDPOINT
+        if os.environ["CHAMELEON_MEDIA_MODALITY"] not in release_numeric.FIXTURES:
+            yield None
+            return
+        if urlsplit(endpoint).hostname not in {"127.0.0.1", "localhost", "::1"}:
+            pytest.fail("Numeric release checks require a local model server")
+        calls = []
+
+        class Recorder(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                request = Request(endpoint.rstrip("/") + "/chat/completions", body,
+                                  {"Content-Type": "application/json", "Authorization": "Bearer local-release"})
+                with urlopen(request, timeout=120) as response:
+                    payload = response.read()
+                    reply = json.loads(payload)["choices"][0]["message"]["content"]
+                    calls.append((json.loads(body), reply))
+                    self.send_response(response.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Recorder) as proxy:
+            thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+            thread.start()
+            monkeypatch.setattr(browser, "ENDPOINT", f"http://127.0.0.1:{proxy.server_port}/v1")
+            try:
+                yield calls
+            finally:
+                proxy.shutdown()
+                thread.join(timeout=10)
+
+
+def _compare_numeric_requests(calls, evidence):
+    # A probe, two dashboard answers, two CLI answers, then a fresh CLI probe and two answers.
+    assert len(calls) == 8
+    groups = [calls[1:3], calls[3:5], calls[6:8]]
+    bodies = [[request for request, reply in group] for group in groups]
+    assert bodies[0] == bodies[1] == bodies[2], "Scored requests differed across clients"
+    assert bodies[0][0]["messages"] != bodies[0][1]["messages"]
+    with zipfile.ZipFile(evidence / "run.zip") as bundle:
+        data = [bundle.read("results.csv"), (evidence / "repeat.csv").read_bytes(),
+                (evidence / "fresh.csv").read_bytes()]
+    replies = []
+    for group, csv_bytes in zip(groups, data):
+        rows = media_cli.verify_binary_results(csv_bytes.decode("utf-8"), expected=2, completed=2)
+        observed = [reply.strip() for request, reply in group]
+        assert observed == [row["raw_model_answer"].strip() for row in rows]
+        replies.append(observed)
+    return {"identical_requests": True, "replies_in_run_order": replies}
 
 
 def _fixture(scratch, modality):
@@ -78,7 +142,7 @@ def _play_previews(page, modality, hashes, evidence):
     return "played"
 
 
-def test_media_benchmark_inference(workbench, capsys):
+def test_media_benchmark_inference(workbench, capsys, numeric_calls):
     page, evidence, scratch, _ = workbench
     modality = os.environ["CHAMELEON_MEDIA_MODALITY"]
     name = f"browser-{modality}"
@@ -125,6 +189,7 @@ def test_media_benchmark_inference(workbench, capsys):
     project = scratch / "Projects" / name
     hashes = media_cli.check_variants(project, manifest, modality, variants)
     playback = _play_previews(page, modality, hashes, evidence) if modality in ("audio", "video") else None
+    browser.capture_top(page, evidence / "review.png")
     browser.review(page, "Checked both decoded fixtures. " + manifest["invariants"])
 
     browser.tab(page, "3 · Evaluate")
@@ -159,6 +224,8 @@ def test_media_benchmark_inference(workbench, capsys):
     assert fresh_id not in (run_id, second)
     measured = {"modality": modality, "model": browser.MODEL, "mu": [0, 1],
                 "dashboard": dashboard, "repeat_cli": repeated, "fresh_cli": fresh}
+    if numeric_calls is not None:
+        measured["numeric_inference"] = _compare_numeric_requests(numeric_calls, evidence)
     if playback:
         measured["playback"] = playback
     result = {**measured, "exports": exports, "verification": verified, "comparison": pair,

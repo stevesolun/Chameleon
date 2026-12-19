@@ -323,7 +323,7 @@ def journey(root, reviewed=None):
         "--mu", ",".join(map(str, LEVELS)), "--distortions-per-question", str(VARIANTS), "--yes")
     cli("settings", "-p", "real-generated", "--json")
     cli("connect", "-p", "real-generated")
-    cli("distort", "-p", "real-generated", "--yes", expected=None)
+    generation = cli("distort", "-p", "real-generated", "--yes", expected=None)
     kernel = BenchmarkKernel(projects)
     project = kernel.load_project("real-generated")
     data = kernel.load_variants(project)
@@ -335,6 +335,12 @@ def journey(root, reviewed=None):
     # model generation evidence, including unresolved slots and error labels.
     (evidence / "generated-variants.json").write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding="utf-8")
     complete = data.distorted_question.astype(str).str.strip().ne("").all()
+    # A weak generator can leave slots empty. Only the documented incomplete
+    # result is acceptable here, even if an unrelated crash left a checkpoint.
+    if complete:
+        assert generation.returncode == 0, generation.stderr
+    else:
+        assert generation.returncode == 1 and "Distortion generation is incomplete." in generation.stderr, generation.stderr
     cli("evaluate", "-p", "real-generated", expected=1)
     if complete:
         cli("evaluate", "-p", "real-generated", "--allow-unreviewed")

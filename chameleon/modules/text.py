@@ -6,6 +6,15 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 
+def validate_text_assets(data):
+    """A text-only run cannot use the evidence referenced by an asset manifest."""
+    if "asset_path" in data and data.asset_path.fillna("").astype(str).str.strip().ne("").any():
+        raise ValueError(
+            "Text projects cannot use asset_path. Select the matching input type "
+            "(--modality image, audio, video, time_series or sensor) or remove the asset references."
+        )
+
+
 class TextModule:
     module_id = "text"
     title = "Text questions"
@@ -14,6 +23,7 @@ class TextModule:
     def validate_input(self, data):
         from chameleon.core.datasets import normalize_original_data
         data = normalize_original_data(data)
+        validate_text_assets(data)
         if (data.question_type.eq("multiple_choice") & data.correct_answer.str.contains(",", regex=False)).any():
             raise ValueError("The direct benchmark requires exactly one correct answer per question.")
         return data
