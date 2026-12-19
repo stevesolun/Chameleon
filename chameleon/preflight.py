@@ -11,9 +11,11 @@ import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from chameleon.core.experiment import normalize_connection
+from chameleon.media.local import ENDPOINT, MODELS, local_modality
 
 
 LOCAL_SERVER_PRESETS = {
@@ -22,8 +24,45 @@ LOCAL_SERVER_PRESETS = {
     "llama_cpp": {"label": "llama.cpp", "base_url": "http://localhost:9931/v1"},
     "vllm": {"label": "vLLM", "base_url": "http://localhost:8000/v1"},
     "ollama": {"label": "Ollama", "base_url": "http://localhost:11434/v1"},
+    "media": {"label": "Chameleon local media", "base_url": ENDPOINT},
 }
 PROBE_MESSAGE = "Reply with the word OK."
+
+
+def media_preset_model(modality, model=None, endpoint=None):
+    """The bundled server loads exactly one contrastive model for this input."""
+    if modality not in MODELS:
+        raise ValueError("Chameleon local media requires image, audio or video. Choose a text model for text or numeric tables.")
+    expected = MODELS[modality]
+    if model is not None and model.strip() != expected:
+        raise ValueError(f"Chameleon local media uses {expected} for {modality}. Choose a custom server for another model ID.")
+    if not local_modality("openai-compatible", expected, endpoint or ENDPOINT):
+        raise ValueError("Chameleon local media requires a loopback URL. Choose a custom server for a remote endpoint.")
+    parsed = urlsplit(endpoint or ENDPOINT)
+    if parsed.scheme != "http" or not parsed.port or parsed.path.rstrip("/") != "/v1":
+        raise ValueError(f"Use an HTTP loopback URL with a port and /v1 for the bundled server, such as {ENDPOINT}.")
+    return expected
+
+
+def media_server_command(modality, endpoint):
+    """Show how to start the selected server in a separate terminal."""
+    port = urlsplit(endpoint).port
+    command = f"python -m chameleon.media.server --modality {modality}"
+    return command if port == urlsplit(ENDPOINT).port else f"{command} --port {port}"
+
+
+def validate_media_connection(connection, modality, question_types=(), *, project=None):
+    """Check all question types before probing a single row or starting a run."""
+    if not local_modality(connection.get("provider"), connection.get("model"), connection.get("base_url")):
+        return
+    if modality == "text":
+        raise ValueError("Chameleon local media cannot generate text. Use the asset-only axis (media) or configure a separate text generator.")
+    media_preset_model(modality, connection["model"])
+    if project is not None:
+        from chameleon.core.datasets import load_project_questions
+        question_types = load_project_questions(project).question_type
+    if any(kind != "multiple_choice" for kind in question_types):
+        raise ValueError("Chameleon local media requires multiple-choice questions. For reference answers, choose a generative model that accepts this modality.")
 
 
 def save_connection_receipt(project, receipt, *, role="target"):
@@ -166,6 +205,8 @@ def check_connection(connection, *, api_key=None, modality="text", sample=None, 
     from chameleon.models.usage import call_telemetry, validate_call_options
     connection = normalize_connection(connection)
     timeout_seconds, max_output_tokens = validate_call_options(timeout_seconds, max_output_tokens)
+    question_types = ["reference_answer"] if isinstance(sample, dict) and not sample.get("choices") else []
+    validate_media_connection(connection, modality, question_types)
     signature = connection_signature(connection, api_key=api_key, modality=modality, sample=sample, transport=transport)
     key = _key(connection, api_key)
     options = {"model": connection["model"], "provider": connection["provider"],
@@ -197,6 +238,11 @@ def check_connection(connection, *, api_key=None, modality="text", sample=None, 
             message = "The provider rejected the request because of rate, token, credit or quota limits. Refill or wait for the reset, then check again."
         elif status == 404:
             message = "The selected model or API path was not found. Check the model ID and base URL, including /v1."
+        elif local_modality(connection["provider"], connection["model"], connection["base_url"]) and (
+                status in (400, 413) or isinstance(exc, ValueError) and str(exc) != "empty_response"):
+            message = ("Check the local model, question length and asset format. Use multiple-choice questions "
+                       "and files up to 8 MiB. Audio must be PCM WAV up to 10 seconds at 192 kHz or lower. "
+                       "Video requires FFmpeg and ffprobe.")
         elif isinstance(exc, (TimeoutError,)) or "timeout" in type(exc).__name__.lower():
             message = "The model did not answer before the connection timeout. Check the server and loaded model, then retry."
         elif isinstance(exc, ImportError):

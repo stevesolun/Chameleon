@@ -1,0 +1,5 @@
+include CONTRIBUTING.md Dockerfile docker-compose.yml start.py cli.py requirements.txt
+include Start*Chameleon.*
+recursive-include docs *.md *.png *.pdf *.csv *.json
+recursive-include scripts *.py
+recursive-include tests *.py *.md

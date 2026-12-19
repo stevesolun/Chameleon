@@ -8,19 +8,72 @@ and exercises the actual CLI and Chromium dashboard over HTTP. See the
 
 ## Release decision
 
-For the [local text scope](general-availability.md), check **both workflows on the
+For [all six local modalities](general-availability.md), check **both workflows on the
 same revision**. The real model job builds a wheel and installs it outside the
 source checkout. It checks the imported package, version and installed archive
 digest, then runs the CLI, Chromium and disk recovery against that installation.
 The release artifact includes the wheel, its SHA-256 in `evidence/wheel.json`,
 the dependency inventory and separate browser and recovery JUnit results.
-The evidence must show all five named browser journeys and the 10,100-response
-recovery test passed. A skipped required case fails the job. A green optional
+Require the five original browser journeys, five additional modality journeys,
+three audited media jobs and the 10,100-response recovery test to pass. A skipped required case fails the job. A green optional
 provider job alone says nothing about a live account. Read its route matrix.
 
-Keep the tested artifact with the release. A changed commit, rebuilt package or
-different dependency set needs fresh verification. A release workflow run
-does not publish a package or create a release tag.
+## Publishing 2.2.0
+
+The two test workflows only collect evidence. The separate `publish.yml` job
+runs on the version change merged into `main` with the title
+`Release Chameleon v2.2.0 (#4)`. A maintainer can also dispatch it on `main`.
+It waits for both push workflows on that exact commit and checks that the
+commit is still current. Only then does it create the stable GitHub release
+and tag, download the published files and compare their checksums with the
+tested wheel and source archive in `chameleon-distribution`.
+
+For PyPI, configure a trusted publisher for `chameleon-eval` with owner
+`stevesolun`, repository `Chameleon`, workflow `publish.yml` and environment
+`pypi`. The upload job uses GitHub's short-lived identity and verifies the
+two published file digests against the same checksum file. If only PyPI fails,
+correct the publisher settings and rerun failed jobs on the original workflow
+while its artifacts are available. Keep the existing tag and packages intact.
+A changed commit or rebuilt package requires fresh verification.
+
+## Media inference
+
+The release workflow runs separate image, audio and video jobs on CPU. Each
+installs the same project wheel, checks its digest, loads a pinned model
+and sends actual bytes to the local server. To reproduce one job from a checkout,
+start this in a terminal with a fresh Python 3.11 or 3.12 environment and FFmpeg.
+On Linux, installing the CPU build of PyTorch first reduces the download.
+
+```sh
+python -m pip install -e '.[dev,ui,local-media]' playwright
+python -m playwright install chromium
+python -m chameleon.media.server --modality video --audit trial/inference.jsonl
+```
+
+Run the next command from the same checkout in a second terminal with the same
+environment. Use a fresh output directory for each run.
+
+```sh
+python -m scripts.release_media --root trial --modality video --audit trial/inference.jsonl
+```
+
+The generated public inputs are two colored tiles, a pure tone and broadband
+noise, or two clips of moving squares. Only the input file distinguishes the
+correct choices within each task. Each job checks the original and the two
+transformed versions independently by decoding the pixels, waveform or video
+frames. It stops after two committed replies, verifies that the incomplete
+score is withheld and resumes in a fresh kernel. Six distinct predictions
+must agree with the server's logged hashes, revision and highest-scoring
+choice. The raw scores must differ between the two assets at each μ.
+Only the pinned video target samples eight frames. The test checks the
+specific frame indices used for the 16-frame clips.
+
+Inspect `evidence/<modality>/journey.json` under the chosen root for the
+verified score and summary. Each corresponding Actions artifact contains the
+report, raw answers, audit and Playwright trace. See [browser reproduction](../tests/browser/README.md#additional-modality-checks).
+The original Qwen job also runs Chromium on time series and sensor projects.
+A successful release workflow requires a real request for every input type.
+No hosted inference is required.
 
 ## Reproduce the real model journey
 
@@ -263,8 +316,7 @@ model score is not required: incorrect answers and invalid formats are legitimat
 benchmark results. A tiny model may need its generated drafts corrected during
 review. Semantic review is still required for each new dataset and transformation.
 
-The local models cover the specified text, image and numeric fixtures. Other
-media lifecycle tests use Python targets that compute answers from real assets.
-Live audio, video and hosted-provider support needs a separate check for each
-model. The browser gate covers Chromium on Linux. Safari, mobile devices and
+The local checks cover the specified text, image, audio, video and numeric fixtures.
+Verify each additional provider and model with an actual sample before a study.
+The browser gate covers Chromium on Linux. Safari, mobile devices and
 other setting combinations may behave differently.

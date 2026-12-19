@@ -179,6 +179,12 @@ class BenchmarkKernel:
         settings = normalize_experiment(current["modality"], settings)
         generator = normalize_connection(generator, current["generator"], generator=True)
         target = normalize_connection(target, current["target"])
+        # Validate the combined destination and axis before archiving reviews.
+        # A media classifier may be saved as an unused generator for asset-only runs.
+        from chameleon.preflight import validate_media_connection
+        validate_media_connection(target, current["modality"], project=project)
+        if settings["axis"] != "media":
+            validate_media_connection(generator, "text")
         transport = normalize_transport_settings(current["transport"] if transport is None else transport)
         changed = (new_levels != current["levels"] or new_variants != current["variants"]
                    or any(settings[k] != current[k] for k in settings))

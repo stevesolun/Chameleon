@@ -193,6 +193,12 @@ def _check_provenance(manifest, summary):
     _matches(design["settings"], {**experiment, "scoring": config["scoring"]}, "Experiment settings")
     expected = {key: config[key] for key in ("prompt_version", "answer_policy", "answer_parser_version")}
     expected["benchmark_module"] = experiment["modality"]
+    from chameleon.media.local import PROTOCOL
+    if config["prompt_version"] == PROTOCOL:
+        # Use the original run settings so future model upgrades do not
+        # invalidate a prior verified experiment.
+        expected.update(generation_settings=config["generation_settings"]["sampling"],
+                        endpoint=config["base_url"])
     # An injected adapter can omit model and provider metadata. The writer
     # uses "unknown" for an absent provider and falls back to the requested
     # model for an absent route. Sampling descriptions are adapter-specific.

@@ -125,6 +125,17 @@ class _RunLock:
             self.stream = None
             raise
 
+    def acquire_with_timeout(self, timeout):
+        """Bound contention retries to lock acquisition, before any journal I/O."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return self.acquire()
+            except RunBusyError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.01)
+
     def close(self):
         if self.stream is None:
             return
@@ -204,12 +215,15 @@ def evaluation_configuration(project, model, provider, base_url, answer_policy, 
     saved = settings["target"]
     key_env = saved["api_key_env"] if provider == saved["provider"] and base_url == saved["base_url"] else PROVIDER_SPECS[provider]["api_key_env"]
     target = {"model": model, "provider": provider, "base_url": base_url, "api_key_env": key_env}
+    from chameleon.media.local import local_modality, PROTOCOL, settings_for
+    media = local_modality(provider, model, base_url)
+    sampling = settings_for(media) if media else "SDK/provider defaults"
     return {**target, "target": target, "scoring": settings["scoring"], "require_review": require_review,
             "experiment": {key: settings[key] for key in ("modality", "levels", "variants", "axis", "transform", "seed", "parameters", "transport")},
             "answer_policy": answer_policy, "answer_parser_version": ANSWER_PARSER_VERSION,
-            "prompt_version": PROMPT_VERSION, "prompt_sha256": hashlib.sha256(_dump({
+            "prompt_version": PROTOCOL if media else PROMPT_VERSION, "prompt_sha256": hashlib.sha256(_dump({
                 "multiple_choice": SYSTEM_PROMPT, "reference_answer": REFERENCE_SYSTEM_PROMPT}).encode()).hexdigest(),
-            "generation_settings": {"sampling": "SDK/provider defaults", "timeout_seconds": 60.0, "max_output_tokens": None}}
+            "generation_settings": {"sampling": sampling, "timeout_seconds": 60.0, "max_output_tokens": None}}
 
 
 def finalize_evaluation(project, result, journal, modality):
@@ -320,7 +334,12 @@ class RunJournal:
         else:
             self.directory.mkdir(parents=True, exist_ok=False)
         self.lock = _RunLock(self.directory / ".writer.lock")
-        self.lock.acquire()
+        if self.resume:
+            # History refreshes briefly take this same lock in run_status.
+            # The kernel already excludes other writers at the project level.
+            self.lock.acquire_with_timeout(.5)
+        else:
+            self.lock.acquire()
         try:
             if self.resume:
                 self._load_checkpoint(repair_tail=True)

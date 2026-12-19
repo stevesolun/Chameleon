@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chameleon-eval"
-version = "2.1.0"
-description = "LLM Robustness Testing Framework - Evaluate model performance under distortion conditions"
+version = "2.2.0"
+description = "Multimodal robustness benchmarks for text, images, audio, video and numeric tables"
 readme = "README.md"
 license = {text = "MIT"}
 authors = [
@@ -117,7 +117,14 @@ distortion = [
     "sentencepiece>=0.1.99",
 ]
 
-# All features
+# Optional local contrastive models, isolated from the default CLI/dashboard.
+local-media = [
+    "Pillow>=10",
+    "torch>=2.6,<3",
+    "transformers==4.57.6",
+    "huggingface-hub>=0.34,<1",
+]
+
 media = [
     "Pillow>=10",
 ]

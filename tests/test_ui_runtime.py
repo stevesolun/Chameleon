@@ -17,9 +17,11 @@ def wait_for_operation(app, project):
     current = operation_status(project)
     assert current is not None
     finished = wait_operation(project, current["operation_id"], timeout=30)
-    assert not finished["active_worker"], finished
+    assert not finished["active_lock"], finished
+    assert finished["status"] != "failed", finished
     app.run(timeout=30)
     assert not app.exception
+    return finished
 
 
 @pytest.fixture
@@ -115,8 +117,8 @@ def test_failed_request_resumes_once_and_loading_destination_clears_credentials(
     app.text_input(key=key).set_value("fixture-secret").run(timeout=30)
     app.checkbox(key=consent).check().run(timeout=30)
     next(item for item in app.button if item.label == "Run benchmark").click().run(timeout=30)
-    wait_for_operation(app, project)
-    assert not app.exception
+    paused = wait_for_operation(app, project)
+    assert paused["status"] == "paused", paused
 
     assert len(requests) == 2
     runs = kernel.list_runs(project)
@@ -135,9 +137,12 @@ def test_failed_request_resumes_once_and_loading_destination_clears_credentials(
     assert not app.checkbox(key=consent).value
     assert app.button(key="history_resume_runtime").disabled
     app.checkbox(key=consent).check().run(timeout=30)
+    assert not app.button(key="history_resume_runtime").disabled
     app.button(key="history_resume_runtime").click().run(timeout=30)
-    wait_for_operation(app, project)
-    assert not app.exception
+    resumed = wait_for_operation(app, project)
+    assert resumed["operation_id"] != paused["operation_id"]
+    assert resumed["run_id"] == run_id
+    assert resumed["status"] == "completed", resumed
     assert len(requests) == 3
     assert requests.count("What is 2 plus 2?") == 1
     assert requests.count("Calculate the sum of 2 and 2.") == 2

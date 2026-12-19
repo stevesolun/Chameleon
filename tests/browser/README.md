@@ -70,6 +70,28 @@ Evidence includes a Playwright trace, named screenshots of setup, settings, cost
 history, results and recovery, a screenshot of the real CLI report, `restart-result.json`, a Streamlit log,
 original generated CSV, reviewed/imported CSVs, report ZIP and score JSON.
 This verifies Chromium on the release runner. It does not claim Safari/mobile
-coverage, real hosted-provider credentials, or real multimodal model inference.
+coverage or real hosted-provider credentials.
 The inventory describes release-gate assertions; consult the linked workflow
 result for their observed pass/fail status.
+
+
+## Additional modality checks
+
+Each additional Chromium run creates a project, uploads a manifest and asset,
+checks a transformed file before approving it, probes the real model, evaluates,
+verifies and downloads Markdown, PDF and ZIP evidence. The installed CLI
+independently verifies the dashboard run. Start the [local video target](../../docs/release-verification.md#media-inference)
+and use the same Python environment in another terminal.
+
+```sh
+CHAMELEON_BROWSER_TESTS=1 CHAMELEON_MEDIA_TEST=1 CHAMELEON_MEDIA_MODALITY=video \
+CHAMELEON_MODEL_BASE_URL=http://127.0.0.1:8090/v1 \
+CHAMELEON_MODEL_ID=microsoft/xclip-base-patch32 \
+CHAMELEON_BROWSER_ARTIFACTS=browser-artifacts/video \
+python -m pytest tests/browser/test_media_inference.py -v --junitxml=video.xml
+python -m scripts.check_release media-browser video.xml
+```
+
+For image and audio, use the corresponding [model ID](../../docs/modalities.md#local-media-models)
+and server. For `time_series` or `sensor`, use the text suite's Qwen endpoint
+and model ID. Each modality has its own evidence directory and JUnit result.

@@ -40,10 +40,10 @@ def project_command(command: str, project_name: Optional[str], projects_dir: Pat
     return subprocess.list2cmdline(parts) if os.name == "nt" else shlex.join(parts)
 
 
-def distortion_preset(name: str) -> tuple[list[float], int]:
+def distortion_preset(name: Optional[str], *, media_server=False) -> tuple[list[float], int]:
     if name == "quick":
         return [0.0, 0.3, 0.6, 1.0], 1
-    return parse_mu_levels(), DEFAULT_VARIANTS
+    return parse_mu_levels(), 1 if media_server and name is None else DEFAULT_VARIANTS
 
 
 def write_user_config(
@@ -159,15 +159,22 @@ def generator_target_settings(engine, *, provider=None, base_url=None, api_key_e
 def cmd_init_noninteractive(args):
     """Validate input and create a project without prompting or calling a provider."""
     from chameleon.core.datasets import load_original_files
+    from chameleon.preflight import media_preset_model, validate_media_connection
 
     try:
+        modality = args.modality or Modality.TEXT.value
+        media_server = getattr(args, "local_server", None) == "media"
+        if media_server:
+            args.model = media_preset_model(modality, args.model, args.base_url)
+            args.axis = getattr(args, "axis", None) or "media"
+            if modality == "image" and not getattr(args, "transform", None):
+                args.transform = "brightness"
         required = {"--name": args.name, "--model": args.model, "--data": args.data}
         missing = [flag for flag, value in required.items() if not value]
         if missing:
             raise ValidationError(f"Provide {', '.join(missing)} with --yes. See chameleon init --help.")
         name = validate_project_name(args.name)
         model = validate_model_name(args.model)
-        modality = args.modality or Modality.TEXT.value
         mode = args.evaluation_mode or "direct"
         from chameleon.cli.journeys import apply_local_preset
         args.provider, args.base_url = apply_local_preset(args.provider, args.base_url, getattr(args, "local_server", None))
@@ -189,7 +196,7 @@ def cmd_init_noninteractive(args):
             "gemini": BackendType.GOOGLE,
         }.get(provider, BackendType.OPENAI)
 
-        levels, variants = distortion_preset(args.preset or "full")
+        levels, variants = distortion_preset(args.preset, media_server=media_server)
         if args.miu is not None:
             levels = validate_miu_values(args.miu, seed=getattr(args, "mu_seed", 42))
         generation = mu_generation_config(args.miu, seed=getattr(args, "mu_seed", 42))
@@ -213,6 +220,7 @@ def cmd_init_noninteractive(args):
             from chameleon.kernel import BenchmarkKernel
             from chameleon.models.providers import PROVIDER_SPECS
             _validate_direct_answers(data)
+            validate_media_connection({"provider": provider, "model": model, "base_url": base_url}, modality, data.question_type)
             parameters = getattr(args, "parameters", None)
             if parameters is not None:
                 try:
@@ -286,6 +294,10 @@ def cmd_init_noninteractive(args):
     print(f"μ levels {', '.join(map(str, levels))} with N={variants} variant(s) per question per nonzero level")
     print(f"Request plan: {len(data):,} questions × (1 baseline + {len(levels) - 1:,} nonzero μ levels × N={variants:,})")
     print(f"Planned evaluation rows {planned_rows:,} (including one baseline per question)")
+    if media_server:
+        from chameleon.preflight import media_server_command
+        print(f"Local multiple-choice target {model} at {base_url}")
+        print("Start it separately with " + media_server_command(modality, base_url))
     print("\nNext steps")
     for command in ("validate", "doctor", "distort"):
         print(f"  {project_command(command, name, projects_dir)}")
@@ -370,6 +382,7 @@ def cmd_doctor(args):
 
     project_env = {}
     is_demo = False
+    media_only = False
     provider = "openai"
     target_key = PROVIDER_SPECS[provider]["api_key_env"]
     generator = "mistral"
@@ -393,7 +406,7 @@ def cmd_doctor(args):
             user_config = project.get_user_config()
             if not isinstance(user_config, dict):
                 raise ValueError(f"{user_config_path} must contain a YAML mapping.")
-            for section in ("target_model", "distortion"):
+            for section in ("target_model", "distortion", "experiment"):
                 if not isinstance(user_config.get(section, {}), dict):
                     raise ValueError(f"The {section} section in {user_config_path} must contain a YAML mapping.")
             target = user_config.get("target_model", {})
@@ -408,6 +421,7 @@ def cmd_doctor(args):
             else:
                 from chameleon.media.assets import load_media_original_files
                 from chameleon.kernel import BenchmarkKernel
+                media_only = user_config.get("experiment", {}).get("axis") == "media"
                 data = load_media_original_files(files, asset_root=project.project_dir)
                 from chameleon.media.assets import project_asset
                 for _, row in data.iterrows():
@@ -438,12 +452,15 @@ def cmd_doctor(args):
     keys = []
     if not is_demo:
         generator_label = "Mistral" if generator == "mistral" else PROVIDER_SPECS[generator]["label"]
-        print(f"Paraphrase provider {generator_label}")
+        if media_only:
+            print("Asset transformations run locally. No generator credentials are needed.")
+        else:
+            print(f"Paraphrase provider {generator_label}")
         print(f"Target provider {PROVIDER_SPECS[provider]['label']}")
-        keys = list(dict.fromkeys(key for key in (generator_key, target_key) if key))
+        keys = list(dict.fromkeys(key for key in (None if media_only else generator_key, target_key) if key))
         if not target_key:
             print("For a custom evaluation endpoint that requires a key, pass --api-key-env to evaluate.")
-        if not generator_key:
+        if not media_only and not generator_key:
             print("For a custom paraphrase endpoint that requires a key, pass --api-key-env to distort.")
     for key in keys:
         configured = (os.getenv(key) or "").strip() or (project_env.get(key) or "").strip()

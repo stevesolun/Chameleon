@@ -40,7 +40,7 @@ def parse_parameters(value):
     return parsed
 
 
-def _connection_options(args, prefix):
+def _connection_options(args, prefix, modality=None):
     result = {}
     for field in ("provider", "model", "base_url", "api_key_env"):
         value = getattr(args, f"{prefix}_{field}", None)
@@ -50,6 +50,9 @@ def _connection_options(args, prefix):
     if preset is not None:
         from chameleon.cli.journeys import apply_local_preset
         result["provider"], result["base_url"] = apply_local_preset(result.get("provider"), result.get("base_url"), preset)
+        if preset == "media":
+            from chameleon.preflight import media_preset_model
+            result["model"] = media_preset_model(modality, result.get("model"), result["base_url"])
     return result or None
 
 
@@ -65,7 +68,7 @@ def cmd_settings(args):
             "parameters": parse_parameters(args.parameters),
             "transport": parse_parameters(args.transport),
             "generator": _connection_options(args, "generator"),
-            "target": _connection_options(args, "target"),
+            "target": _connection_options(args, "target", project.config.modality),
             "scoring": {key: value for key, flag in (("aggregation", "aggregation"), ("weighting", "mu_weighting"), ("answer_policy", "answer_format"))
                         if (value := getattr(args, flag, None)) is not None} or None,
         }
@@ -195,6 +198,14 @@ def cmd_connect(args):
             provider, endpoint, key_name = direct_target_settings(prior, provider=provider, base_url=endpoint, api_key_env=args.api_key_env)
         connection = {"provider": provider, "base_url": endpoint,
                       "model": args.model or settings[args.role]["model"], "api_key_env": key_name}
+        if getattr(args, "local_server", None) == "media":
+            from chameleon.preflight import media_preset_model
+            if args.role != "target":
+                raise ValueError("Chameleon local media is a target only. Use a text model for generation.")
+            connection["model"] = media_preset_model(settings["modality"], args.model, endpoint)
+        if args.role == "target":
+            from chameleon.preflight import validate_media_connection
+            validate_media_connection(connection, settings["modality"], project=project)
         quiet = getattr(args, "json", False)
         if not quiet:
             print("Sending one diagnostic request. Hosted provider charges may apply.", flush=True)

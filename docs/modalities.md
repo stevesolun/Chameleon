@@ -74,6 +74,63 @@ Structural preservation does not establish that the answer remains correct. Ever
 
 A named review decision records a reason and is bound to the variant content. Reject or repair an invalid variant; do not change the answer key to make it pass. Exploratory evaluation with `--allow-unreviewed` remains visibly provisional in the report.
 
+## Local media models
+
+From the checkout, install `python -m pip install -e '.[ui,local-media]'` in a native
+Python 3.11 or 3.12 environment. Start `python -m chameleon.media.server --modality image`
+on the same machine as the native dashboard or CLI. Use `audio` or `video` to load
+a different model. The server downloads one pinned model on first start. Use
+`--offline` to require the cached revision. The local endpoint is
+`http://127.0.0.1:8090/v1`. To run servers side by side, assign each a different
+`--port` and edit the project URL accordingly. An isolated Docker container has
+its own loopback address. Use the native dashboard for the local preset.
+
+| Input | Model ID | Input presented to the model |
+| --- | --- | --- |
+| Image | `openai/clip-vit-base-patch32` | EXIF-oriented RGB image with transparency composited onto white, then model-specific resizing and cropping |
+| Audio | `laion/clap-htsat-unfused` | Up to 10 seconds of PCM WAV at up to 192 kHz. Channels are averaged and resampled to 48 kHz. The model pads short recordings. |
+| Video | `microsoft/xclip-base-patch32` | Eight RGB frames closest to evenly spaced timestamps from first to last. Short clips may repeat frames. Frames are padded to preserve aspect ratio. Audio is ignored. |
+
+The server receives the full asset, up to 8 MiB. For each choice, it pairs
+the question, one space and the choice text, then selects the label with the
+largest similarity score. Exact ties use the first choice in input order.
+The server receives no answer key, review notes, file paths or invariant text.
+It rejects inputs longer than the model context instead of trimming the question.
+The scores describe relative similarity, not calibrated probabilities.
+Token usage is unavailable for these classifiers.
+
+The preset uses Chameleon's structured request format on the chat completions
+endpoint. Other servers should use their own model IDs. Use a generative endpoint
+to answer open questions. To vary the wording with a classifier as target,
+select a separate generator that can produce text.
+
+The three revisions are pinned in [local.py](../chameleon/media/local.py).
+The client checks the returned revision and the report records the scoring rule.
+Use `--audit PATH.jsonl` to retain local asset hashes, response IDs, frame indices
+and per-choice similarity scores. Keep that file private with the project.
+The [release instructions](release-verification.md#media-inference) show how to
+reconcile the audit with a complete run.
+
+## Numeric table models
+
+For recorded time series and sensor data, place the CSV file beside the question
+manifest and give its relative path in `asset_path`. Each numeric file needs a
+time column followed by one or more numeric data columns. Start a text model
+and adjust the model ID and address below to match the server.
+
+```bash
+chameleon init --name readings --modality time_series --data questions.csv \
+  --provider openai-compatible --base-url http://127.0.0.1:8080/v1 --model chameleon-ci \
+  --axis media --transform jitter --mu 0,0.5,1 --variants 1 --yes
+chameleon connect -p readings
+chameleon distort -p readings --yes
+chameleon review -p readings --export readings-review.csv
+```
+
+For a sensor project, choose `--modality sensor`. Check the measured event or
+ordering on each saved table before approval. Then evaluate with the same
+[CLI or dashboard](../README.md#4-evaluate-and-read-the-report) as other inputs.
+
 ## Provider transport matrix
 
 These entries describe implemented request transports. The exact model still needs to accept that input type, and provider size/context limits still apply.
@@ -89,7 +146,7 @@ These entries describe implemented request transports. The exact model still nee
 | OpenAI-compatible server | Requires `image_url` support | Requires `input_audio` support | Requires `video_url` support | Text representation |
 | Python callback | Your implementation | Your implementation | Your implementation | Your implementation |
 
-For video, Chameleon sends the full file bytes through the selected transport. It does not silently substitute a few extracted images. Provider-internal processing or frame sampling remains outside Chameleon's control and must be considered for short events and exact counts.
+For video, Chameleon sends the full file through the selected transport. The bundled X-CLIP server samples eight frames, including the first and last, and ignores the soundtrack. External providers control their own sampling. Check that the target can observe brief events before using exact counts.
 
 Numeric tables are sent as an explicit text representation with the question and choices. This supports language models that can reason over serialized measurements; it is not a native numeric-tensor model integration. Tables and media that exceed the adapter's limits are rejected without truncation. The default limits are 8 MiB per asset and 100,000 characters for a serialized numeric table.
 

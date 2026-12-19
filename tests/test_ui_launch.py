@@ -101,6 +101,39 @@ def test_local_presets_are_editable_and_docker_substitution_is_explicit(launch_w
     assert not app.exception
 
 
+def test_media_preset_tracks_modality_and_restores_the_edited_setup(launch_wizard, monkeypatch):
+    from chameleon.media.local import MODELS, ENDPOINT
+
+    app, directory = launch_wizard
+    app.radio(key="setup_mode").set_value("All settings").run(timeout=30)
+    app.selectbox(key="create_provider").select("openai-compatible").run(timeout=30)
+    assert app.number_input(key="new_variants").value == 10
+    assert "Chameleon local media" not in app.selectbox(key="create_target_preset").options
+    app.selectbox(key="new_modality").select("image").run(timeout=30)
+    app.selectbox(key="create_target_preset").select("media").run(timeout=30)
+    for modality, transform in (("image", "brightness"), ("audio", "gain"), ("video", "brightness")):
+        if modality != "image":
+            app.selectbox(key="new_modality").select(modality).run(timeout=30)
+        assert not app.exception
+        assert app.text_input(key="create_url").value == ENDPOINT
+        assert app.text_input(key="create_model_openai-compatible").value == MODELS[modality]
+        assert app.selectbox(key="new_axis").value == "media"
+        assert app.selectbox(key="new_transform").value == transform
+        assert app.number_input(key="new_variants").value == 1
+    app.number_input(key="new_variants").set_value(10).run(timeout=30)
+    app.text_input(key="create_url").set_value("http://localhost:9090/v1")
+    app.selectbox(key="new_transform").select("blur").run(timeout=30)
+    restored = start(directory, monkeypatch)
+    assert not restored.error
+    assert restored.selectbox(key="create_target_preset").value == "media"
+    assert restored.text_input(key="create_url").value == "http://localhost:9090/v1"
+    assert restored.selectbox(key="new_transform").value == "blur"
+    assert restored.number_input(key="new_variants").value == 10
+    restored.selectbox(key="new_axis").select("joint").run(timeout=30)
+    assert any("separate text generator" in error.value for error in restored.error)
+    assert restored.button(key="launch_submit").disabled
+
+
 def test_operation_transition_cleans_unmounted_keys_without_stale_widget_tree(tmp_path, monkeypatch):
     pytest.importorskip("streamlit")
     from streamlit.testing.v1 import AppTest

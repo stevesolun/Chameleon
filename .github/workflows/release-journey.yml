@@ -16,6 +16,29 @@ permissions:
   contents: read
 
 jobs:
+  distribution:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build source distribution and wheel from that source
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+          python -m scripts.check_release distribution dist
+          (cd dist && sha256sum -- *.whl *.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chameleon-distribution
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
   provider-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -61,6 +84,7 @@ jobs:
           retention-days: 30
 
   small-model-and-browser:
+    needs: distribution
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -81,13 +105,17 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: source/pyproject.toml
-      - name: Build and verify the installed release wheel outside the checkout
+      - uses: actions/download-artifact@v4
+        with:
+          name: chameleon-distribution
+          path: .release-test/dist
+      - name: Install and verify the installed release wheel outside the checkout
         id: wheel
         shell: bash
         run: |
           cp -R source/scripts source/tests .
           mkdir -p .release-test/evidence
-          python -m pip wheel ./source --no-deps --wheel-dir .release-test/dist
+          (cd .release-test/dist && sha256sum --check SHA256SUMS)
           wheels=(.release-test/dist/*.whl)
           test "${#wheels[@]}" -eq 1
           python -m pip install "${wheels[0]}[dev,analysis,ui,media]" playwright
@@ -113,7 +141,7 @@ jobs:
         shell: bash
         run: |
           nohup python scripts/release_model.py serve --root .release-test >.release-test/evidence/server.log 2>&1 &
-          for attempt in {1..60}; do
+          for _ in {1..60}; do
             if curl --fail --silent http://127.0.0.1:8080/health; then
               exit 0
             fi
@@ -132,6 +160,17 @@ jobs:
         run: |
           python -m pytest tests/browser -v --junitxml=.release-test/browser-junit.xml
           python -m scripts.check_release browser .release-test/browser-junit.xml
+      - name: Evaluate complete time series and sensor tables in Chromium
+        if: ${{ !cancelled() && steps.model-server.outcome == 'success' }}
+        env:
+          CHAMELEON_MEDIA_TEST: "1"
+        run: |
+          for modality in time_series sensor; do
+            export CHAMELEON_MEDIA_MODALITY="$modality" CHAMELEON_BROWSER_ARTIFACTS=".release-test/browser/$modality"
+            report=".release-test/$modality-junit.xml"
+            python -m pytest tests/browser/test_media_inference.py -v --junitxml="$report"
+            python -m scripts.check_release media-browser "$report"
+          done
       - name: Exercise recovery of 10,100 saved response slots with a controlled target
         if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
         env:
@@ -156,4 +195,93 @@ jobs:
             .release-test/*metadata*.json
           if-no-files-found: warn
           include-hidden-files: true
+          retention-days: 30
+
+  local-media:
+    needs: distribution
+    name: Local inference and Chromium (${{ matrix.modality }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        modality: [image, audio, video]
+    env:
+      CHAMELEON_MEDIA_MODALITY: ${{ matrix.modality }}
+      CHAMELEON_MODEL_BASE_URL: http://127.0.0.1:8090/v1
+      CHAMELEON_BROWSER_TESTS: "1"
+      CHAMELEON_BROWSER_ARTIFACTS: .release-test/browser
+      CHAMELEON_MEDIA_TEST: "1"
+      HF_HUB_DISABLE_XET: "1"
+      HF_HUB_DOWNLOAD_TIMEOUT: "120"
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: source/pyproject.toml
+      - uses: actions/download-artifact@v4
+        with:
+          name: chameleon-distribution
+          path: .release-test/dist
+      - name: Install and verify the local media wheel outside the checkout
+        run: |
+          cp -R source/scripts source/tests .
+          mkdir -p .release-test/evidence
+          (cd .release-test/dist && sha256sum --check SHA256SUMS)
+          wheels=(.release-test/dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python -m pip install 'torch>=2.6,<3' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "${wheels[0]}[dev,ui,local-media]" playwright
+          python -m pip check
+          python -m scripts.check_release wheel "${wheels[0]}" | tee .release-test/evidence/wheel.json
+          python -m pip list --format=json > .release-test/evidence/installed-versions.json
+          echo "CHAMELEON_MODEL_ID=$(python -c 'import os; from chameleon.media.local import MODELS; print(MODELS[os.environ["CHAMELEON_MEDIA_MODALITY"]])')" >> "$GITHUB_ENV"
+      - name: Install Chromium and FFmpeg
+        run: |
+          python -m playwright install --with-deps chromium
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: chameleon-media-${{ matrix.modality }}-${{ hashFiles('source/chameleon/media/local.py') }}
+      - name: Load pinned CPU model on loopback
+        id: server
+        run: |
+          nohup python -u -m chameleon.media.server --modality "$CHAMELEON_MEDIA_MODALITY" \
+            --audit .release-test/inference.jsonl >.release-test/server.log 2>&1 &
+          pid=$!
+          for _ in {1..300}; do
+            if curl -fs "$CHAMELEON_MODEL_BASE_URL/models"; then
+              exit 0
+            fi
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 2
+          done
+          tail -80 .release-test/server.log
+          exit 1
+      - name: Verify six predictions, independent media scores, resume and exports
+        run: |
+          python -m scripts.release_media --modality "$CHAMELEON_MEDIA_MODALITY" --audit .release-test/inference.jsonl
+          test "$(wc -l < .release-test/inference.jsonl)" -eq 6
+      - name: Exercise media in the dashboard and verify its downloads against the CLI
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        run: |
+          python -m pytest tests/browser/test_media_inference.py -v --junitxml=.release-test/browser.xml
+          python -m scripts.check_release media-browser .release-test/browser.xml
+      - name: Retain media reports, revision, inference audit and browser traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-${{ matrix.modality }}-evidence
+          path: .release-test/
+          include-hidden-files: true
+          if-no-files-found: error
           retention-days: 30
