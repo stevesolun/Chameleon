@@ -3,3 +3,5 @@ include Start*Chameleon.*
 recursive-include docs *.md *.png *.pdf *.csv *.json
 recursive-include scripts *.py
 recursive-include tests *.py *.md
+
+include docs/chameleon-inputs.zip

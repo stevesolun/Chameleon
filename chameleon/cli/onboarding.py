@@ -282,7 +282,7 @@ def cmd_init_noninteractive(args):
             except (Exception, KeyboardInterrupt):
                 rmtree(project.project_dir)
                 raise
-    except (OSError, ValueError, TypeError, NotImplementedError, ValidationError) as error:
+    except (ImportError, OSError, ValueError, TypeError, subprocess.TimeoutExpired, NotImplementedError, ValidationError) as error:
         print(f"Could not create project. {error}", file=sys.stderr)
         return 1
 
@@ -299,15 +299,17 @@ def cmd_init_noninteractive(args):
         print(f"Local multiple-choice target {model} at {base_url}")
         print("Start it separately with " + media_server_command(modality, base_url))
     print("\nNext steps")
-    for command in ("validate", "doctor", "distort"):
+    for command in ("validate", "doctor", "settings", "distort", "review"):
         print(f"  {project_command(command, name, projects_dir)}")
+    print("Check that each variant preserves the correct answer. Record approval in the dashboard")
+    print("or use review --approve with selected IDs, --reviewer and --reason.")
     print(f"  {project_command('ui', None, projects_dir)}")
+    print("After review")
     print(f"  {project_command('evaluate', name, projects_dir)}")
     if mode == "batch":
         print(f"  {project_command('analyze', name, projects_dir)}")
-    print(f"  {project_command('settings', name, projects_dir)}")
-    print(f"  {project_command('review', name, projects_dir)}")
-    print("Review variants in the terminal or interface before evaluating the model.")
+    else:
+        print(f"  {project_command('report', name, projects_dir)}")
     return 0
 
 
@@ -321,6 +323,8 @@ def _validate_direct_answers(data):
 
 
 def _validate_batch_answers(data):
+    from chameleon.modules.text import validate_text_assets
+    validate_text_assets(data)
     if "question_type" in data and data["question_type"].eq("reference_answer").any():
         raise ValueError("Reference-answer questions require direct evaluation. Legacy OpenAI Batch supports multiple-choice text questions only.")
 
@@ -344,7 +348,10 @@ def cmd_validate(args):
         files = args.data
         modality = getattr(args, "modality", None) or "text"
         asset_root = None
+        time_column = getattr(args, "time_column", None)
         if args.project is not None:
+            if time_column is not None:
+                raise ValueError("Use --time-column only with --data. A project uses its saved time column.")
             project_name = validate_project_name(args.project)
             kernel = BenchmarkKernel(args.projects_dir)
             project = kernel.load_project(project_name)
@@ -353,18 +360,27 @@ def cmd_validate(args):
             asset_root = project.project_dir
         else:
             kernel = BenchmarkKernel(args.projects_dir)
+        if time_column is not None and modality not in ("time_series", "sensor"):
+            raise ValueError("--time-column applies only to time_series and sensor inputs.")
         if modality == "text":
+            from chameleon.modules.text import validate_text_assets
             data = load_original_files(files)
             # Legacy text imports may have multiple answer labels for Batch.
+            validate_text_assets(data)
         else:
             from chameleon.media.assets import load_media_original_files
+            from chameleon.media.transforms import validate_asset
             data = load_media_original_files(files, asset_root=asset_root)
+            parameters = {"time_column": time_column} if time_column is not None else {}
             if asset_root is not None:
                 from chameleon.media.assets import project_asset
+                parameters = kernel.get_settings(project)["parameters"]
                 for _, row in data.iterrows():
                     project_asset(project, row.asset_path, row.get("asset_sha256"))
             data = kernel.validate_input(data, modality=modality)
-    except (OSError, ValueError, TypeError, NotImplementedError, ValidationError) as error:
+            for path in data.asset_path.unique():
+                validate_asset(path, modality, parameters)
+    except (ImportError, OSError, ValueError, TypeError, subprocess.TimeoutExpired, NotImplementedError, ValidationError) as error:
         print(f"Input validation failed. {error}", file=sys.stderr)
         return 1
     print(f"Valid {modality} input structure for {len(data):,} questions across {len(files):,} file(s).")
@@ -417,7 +433,9 @@ def cmd_doctor(args):
                 generator, _, generator_key = generator_target_settings(engine)
             modality = getattr(project.config.modality, "value", project.config.modality)
             if modality == "text":
+                from chameleon.modules.text import validate_text_assets
                 data = load_original_files(files)
+                validate_text_assets(data)
             else:
                 from chameleon.media.assets import load_media_original_files
                 from chameleon.kernel import BenchmarkKernel
@@ -477,7 +495,10 @@ def cmd_doctor(args):
         ("Local interface", ("streamlit",), "ui"),
     ]
     if not is_demo:
-        for role, selected in (("Model evaluation", provider), ("Paraphrase generation", generator)):
+        roles = [("Model evaluation", provider)]
+        if not media_only:
+            roles.append(("Paraphrase generation", generator))
+        for role, selected in roles:
             if PROVIDER_SPECS[selected]["adapter"] == "litellm":
                 module, extra = "litellm", "providers"
             else:

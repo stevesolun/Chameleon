@@ -12,6 +12,74 @@ from chameleon.ui import create_benchmark_project, validate_reviewed_variants
 
 
 class TestUIInputs(unittest.TestCase):
+    def test_uploaded_manifests_route_to_selected_modality_before_staging(self):
+        from chameleon.kernel import BenchmarkKernel
+        from chameleon.ui import _read_questions_csv
+
+        kernel = BenchmarkKernel()
+        text = io.StringIO("question_id,question,correct_answer\n001,Identifier?,0001\n")
+        self.assertEqual(_read_questions_csv(kernel, text, "text").correct_answer[0], "0001")
+        media = io.StringIO("question_id,question,correct_answer,asset_path,invariants\n"
+                            "001,Identifier?,0001,records/item,Keep the identifier.\n")
+        for modality in ("image", "audio", "video", "time_series", "sensor"):
+            row = _read_questions_csv(kernel, media, modality).iloc[0]
+            self.assertEqual((row.question_id, row.correct_answer, row.asset_path),
+                             ("001", "0001", "records/item"))
+        with self.assertRaisesRegex(ValueError, "asset_path"):
+            _read_questions_csv(kernel, media, "text")
+
+    def test_shared_transform_names_keep_separate_parameters_and_restore_old_drafts(self):
+        from unittest.mock import MagicMock, Mock
+        from chameleon.ui import _experiment_controls, _initialize_draft
+
+        st = MagicMock(session_state={})
+        store = Mock()
+        store.load.return_value = {"state": {"new_modality": "image", "new_transform": "blur",
+                                             "new_parameters_blur": '{"max_radius": 3}'}}
+        _initialize_draft(st, store)
+        st.selectbox.side_effect = lambda label, *a, **kw: "media" if label == "What changes?" else "blur"
+        st.text_area.side_effect = lambda label, default, key, **kw: st.session_state.setdefault(key, default)
+        st.number_input.return_value = 42
+        self.assertEqual(_experiment_controls(st, "image", "new")["parameters"], {"max_radius": 3.0})
+        self.assertEqual(_experiment_controls(st, "video", "new")["parameters"], {"max_sigma": 1.5})
+        st.text_area.side_effect = None
+        st.text_area.return_value = '{"max_sigma": 1000}'
+        with self.assertRaisesRegex(ValueError, "max_sigma"):
+            _experiment_controls(st, "video", "new")
+
+    def test_numeric_preview_keeps_index_labels_and_decimal_precision(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from chameleon.ui import _preview_asset
+
+        with tempfile.TemporaryDirectory() as root:
+            project = SimpleNamespace(project_dir=Path(root))
+            table = Path(root) / "measurements.csv"
+            table.write_text("timestamp,x\n001,9007199254740993.0\nNA,2.00\nNULL,1e3\n" +
+                             "".join(f"{i},4\n" for i in range(3, 205)), encoding="utf-8")
+            for modality in ("time_series", "sensor"):
+                st = Mock()
+                _preview_asset(st, project, table.name, modality, "Original asset")
+                frame = st.dataframe.call_args.args[0]
+                self.assertEqual(len(frame), 200)
+                self.assertEqual(frame.timestamp[:3].tolist(), ["001", "NA", "NULL"])
+                self.assertEqual(frame.x[:3].tolist(), ["9007199254740993.0", "2.00", "1e3"])
+
+    def test_review_uses_the_original_video_container_and_offers_the_file(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from chameleon.ui import _preview_asset
+
+        with tempfile.TemporaryDirectory() as root:
+            project = SimpleNamespace(project_dir=Path(root))
+            for name, mime in (("a.MOV", "video/quicktime"), ("b.webm", "video/webm"), ("c.mp4", "video/mp4")):
+                st = Mock()
+                (Path(root) / name).write_bytes(b"fixture")
+                _preview_asset(st, project, name, "video", "Presented asset")
+                st.video.assert_called_once_with(b"fixture", format=mime)
+                self.assertEqual(st.download_button.call_args.kwargs["file_name"], name)
+                self.assertEqual(st.download_button.call_args.kwargs["mime"], mime)
+
     def test_launch_table_preserves_literal_references_and_asset_paths(self):
         from chameleon.ui import _launch_questions
         from chameleon.core.datasets import questions_document

@@ -240,13 +240,12 @@ class BenchmarkKernel:
         return self.load_project(project.config.project_name)
 
     def load_variants(self, project):
-        import pandas as pd
+        from chameleon.media.assets import read_variants
+
         path = project.distorted_data_dir / "distortions_complete.csv"
         if not path.is_file():
             raise FileNotFoundError("Generate or import variants before review or evaluation.")
-        return pd.read_csv(path, keep_default_na=False, dtype={key: str for key in (
-            "question_id", "distortion_id", "answer", "options_json", "question_type",
-            "raw_model_answer", "target_model_answer")}, float_precision="round_trip")
+        return read_variants(path)
 
     @guarded_project_method
     def save_variants(self, project, data, question_ids=None, *, allow_incomplete=False):

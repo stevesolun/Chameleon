@@ -140,7 +140,7 @@ def test_direct_evaluation_selects_custom_endpoint_and_routes_credentials(tmp_pa
     project = base / "Pilot"
     evaluation = ["evaluate", "-p", "Pilot", "--projects-dir", str(base)]
     assert main(evaluation) == 1
-    assert "Generate and review the paraphrases" in capsys.readouterr().err
+    assert "Generate and review the variants" in capsys.readouterr().err
 
     (project / "distorted_data" / "distortions_complete.csv").touch()
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test-secret")

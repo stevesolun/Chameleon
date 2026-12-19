@@ -102,7 +102,7 @@ def cmd_questions(args):
             kernel = BenchmarkKernel(args.projects_dir)
             project = kernel.load_project(args.project)
             data = load_project_questions(project)
-            if "asset_path" in data:
+            if "asset_path" in data and project.config.modality != "text":
                 from chameleon.media.assets import project_asset
                 data["asset_path"] = [str(project_asset(project, row.asset_path, row.get("asset_sha256"))) for _, row in data.iterrows()]
         else:

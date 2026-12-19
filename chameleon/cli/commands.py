@@ -58,6 +58,9 @@ from chameleon.cli.onboarding import (
 # Flag to enable browser lookups (can be disabled for testing)
 ENABLE_BROWSER_LOOKUPS = True
 
+# OTHER is a storage value for plugins, without a built-in CLI module.
+CLI_MODALITIES = tuple(m.value for m in Modality if m != Modality.OTHER)
+
 
 def fetch_models_with_browser(vendor: str) -> Tuple[List[str], bool]:
     """
@@ -116,8 +119,8 @@ def print_banner():
      ╚═════╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚══════╝╚══════╝ ╚═════╝ ╚═╝  ╚═══╝{RESET}
 
 {CYAN}    ╔═══════════════════════════════════════════════════════════════════════════╗
-    ║                        LLM Robustness Benchmark:                          ║
-    ║        Evaluate model performance under lexical & LLM distortion          ║
+    ║{"Multimodal Robustness Benchmark":^75}║
+    ║{"Text, images, audio, video, time series and recorded sensor data":^75}║
     ╚═══════════════════════════════════════════════════════════════════════════╝{RESET}
     """
     print(banner)
@@ -144,7 +147,7 @@ def cmd_init(args):
     try:
         print("Create a Chameleon benchmark. Enter q to cancel. No model requests are made during setup.")
         prepared.name = validate_project_name(prompt("Project name", args.name))
-        supported = [m.value for m in Modality]
+        supported = CLI_MODALITIES
         prepared.modality = prompt("Modality (" + ", ".join(supported) + ")", args.modality, "text")
         if prepared.modality not in supported:
             raise ValidationError("Choose an available modality: " + ", ".join(supported))
@@ -248,7 +251,7 @@ def _cmd_init_legacy(args):
             modality = Modality(args.modality)
             print(f"   Using provided modality: {modality.value}")
         else:
-            modality_choices = [m.value for m in Modality]
+            modality_choices = CLI_MODALITIES
             modality_str = get_choice(
                 "\n   Select input modality:",
                 modality_choices,
@@ -793,7 +796,7 @@ def _cmd_init_legacy(args):
                         break
             
             elif choice == "modality":
-                modality_choices = [m.value for m in Modality]
+                modality_choices = CLI_MODALITIES
                 modality_str = get_choice("\n   Select input modality:", modality_choices)
                 modality = Modality(modality_str)
             
@@ -1075,6 +1078,7 @@ def cmd_list(args):
         else:
             config = project.get("config", {})
             project_path = projects_dir / name
+            settings = None
             if config.get("backend_type") != "dummy":
                 # The editable configuration is authoritative after settings changes.
                 # list_projects supplies discovery metadata, not the effective run design.
@@ -1137,8 +1141,11 @@ def cmd_list(args):
             print(f"   │")
             engine_type = distortion_engine.get('engine_type', 'api')
             print(f"   │  🔀 Distortion Engine")
-            print(f"   │     • Type: {engine_type.upper()}")
-            print(f"   │     • Model: {distortion_vendor}/{distortion_model}")
+            if settings and settings["axis"] in ("media", "joint"):
+                print(f"   │     • Local transform: {settings['transform']} (seed {settings['seed']})")
+            if not settings or settings["axis"] != "media":
+                print(f"   │     • Type: {engine_type.upper()}")
+                print(f"   │     • Model: {distortion_vendor}/{distortion_model}")
             if engine_type == "local":
                 # Only show local-specific settings for local engine
                 print(f"   │     • Max Workers: {distortion_engine.get('max_workers', 4)}")
@@ -1427,8 +1434,9 @@ def _cmd_evaluate_direct(args, project_path, target):
     from chameleon.cli.reporting import execution_observer, export_reports, prepare_exports, render_report
     quiet = getattr(args, "json", False)
     if not (project_path / "distorted_data" / "distortions_complete.csv").is_file():
-        print("Generate and review the paraphrases before direct evaluation.", file=sys.stderr)
-        print(f"   {project_command('distort', project_path.name, project_path.parent)}", file=sys.stderr)
+        print("Generate and review the variants before direct evaluation.", file=sys.stderr)
+        for command in ("distort", "review"):
+            print(f"   {project_command(command, project_path.name, project_path.parent)}", file=sys.stderr)
         return 1
     observer, state = execution_observer(quiet=quiet)
     provider = "openai"
@@ -2044,7 +2052,7 @@ def main(argv: Optional[List[str]] = None):
 
     parser = argparse.ArgumentParser(
         prog="chameleon",
-        description="Benchmark model robustness to meaning-preserving text and media distortions.",
+        description="Benchmark model robustness across text, images, audio, video, time series and recorded sensor data.",
         epilog=(
             "Start with `chameleon init --help`, then inspect `chameleon settings -p NAME`.\n"
             "UI and CLI share the same experiments, variants, review decisions, and reports."
@@ -2076,13 +2084,13 @@ def main(argv: Optional[List[str]] = None):
     demo_parser.add_argument("--name", "-n", "--project", "-p", default="demo", help="New project name (default: demo)")
     demo_parser.set_defaults(func=cmd_demo)
 
-    ui_parser = add_command("ui", "Open the local setup, paraphrase review, and results interface")
+    ui_parser = add_command("ui", "Open the local dashboard to set up, review and run benchmarks")
     ui_parser.add_argument("--port", type=int, default=8501, help="Local server port (default: 8501)")
     ui_parser.set_defaults(func=cmd_ui)
 
     init_parser = add_command("init", "Create a project interactively or from local data")
     init_parser.add_argument("--name", "-n", help="Project name")
-    init_parser.add_argument("--modality", "-m", choices=[m.value for m in Modality], help="Input modality")
+    init_parser.add_argument("--modality", "-m", choices=CLI_MODALITIES, help="Input type for this project")
     init_parser.add_argument("--model", help="Exact model ID. The media preset selects the model for the chosen modality.")
     init_parser.add_argument("--provider", choices=providers, type=provider_name, help="Target provider for direct evaluation (default: openai, grok aliases xai)")
     init_parser.add_argument("--evaluation-mode", choices=("direct", "batch"), help="Evaluation mode for --yes (default: direct)")
@@ -2127,7 +2135,8 @@ def main(argv: Optional[List[str]] = None):
     validate_source = validate_parser.add_mutually_exclusive_group(required=True)
     validate_source.add_argument("--data", action="append", type=Path, metavar="FILE", help="Questions file (repeatable)")
     validate_source.add_argument("--project", "-p", help="Validate a project's original_data CSV files")
-    validate_parser.add_argument("--modality", choices=[m.value for m in Modality], default="text", help="Modality for --data; project settings are used with --project")
+    validate_parser.add_argument("--modality", choices=CLI_MODALITIES, default="text", help="Input type for --data. With --project, use its saved settings.")
+    validate_parser.add_argument("--time-column", help="First time/index column for numeric --data assets (default: time)")
     validate_parser.set_defaults(func=cmd_validate)
 
     doctor_parser = add_command("doctor", "Check local setup and which live-run credentials are available")
@@ -2158,7 +2167,7 @@ def main(argv: Optional[List[str]] = None):
     analyze_parser.set_defaults(func=cmd_analyze)
     
     # distort command
-    distort_parser = add_command("distort", "Generate paraphrases with Mistral or a selected model")
+    distort_parser = add_command("distort", "Rewrite questions, transform assets locally, or do both")
     distort_parser.add_argument("--project", "-p", required=True, help="Project name")
     distort_parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation")
     distort_parser.add_argument("--provider", choices=generator_providers, type=distortion_provider_id, help="Paraphrase provider (defaults to project settings)")

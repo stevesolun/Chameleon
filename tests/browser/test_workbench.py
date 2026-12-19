@@ -265,7 +265,7 @@ def wait_for_operation(page, statuses, timeout=240000):
     expect(page.get_by_test_id("stException")).to_have_count(0)
 
 
-def test_text_upload_generation_review_real_inference_and_downloads(workbench):
+def test_text_upload_generation_review_real_inference_and_downloads(workbench, capsys):
     from scripts.release_model import verify_binary_results, verify_report_exports
 
     page, evidence, scratch, _ = workbench
@@ -506,7 +506,8 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
     again = subprocess.run([*prefix, "evaluate", "-p", "browser-real-model", "--mode", "direct", "--json"],
                            capture_output=True, text=True, encoding="utf-8", timeout=120)
     assert again.returncode == 0, again.stderr
-    repeat_id = json.loads(again.stdout)["summary"]["execution"]["run_id"]
+    repeat = json.loads(again.stdout)["summary"]
+    repeat_id = repeat["execution"]["run_id"]
     assert run_id != repeat_id
     tab(page, "Runs & activity")
     page.get_by_role("button", name="Refresh run history", exact=True).click()
@@ -534,9 +535,12 @@ def test_text_upload_generation_review_real_inference_and_downloads(workbench):
         transcript_page.close()
     # Do not require a high score: poor model answers are legitimate benchmark
     # findings. The release gate is complete, real, attributed requests/reporting.
-    print("REAL_UI_MODEL_RESULT", json.dumps({"model": MODEL, "score": summary["chameleon_score"],
-          "coverage": summary["coverage"], "ui_exports": ui_exports, "cli_exports": cli_exports,
-          "same_run_parity": True, "run_id": run_id}))
+    with capsys.disabled():
+        print("REAL_UI_MODEL_RESULT=" + json.dumps({
+            "modality": "text", "model": MODEL, "score": summary["chameleon_score"],
+            "repeat_score": repeat["chameleon_score"], "correct": int(results.is_correct.sum()),
+            "paired_responses": paired["paired_responses"], "same_run_parity": True, "run_id": run_id,
+        }), flush=True)
 
 
 def test_image_upload_transform_preview_review_and_archive(workbench):

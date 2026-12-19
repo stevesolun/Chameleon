@@ -1,25 +1,88 @@
 """Exercise one live local modality per matrix job, outside the text suite."""
 
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 import os
 from pathlib import Path
 import re
-import subprocess
-import sys
 import zipfile
 
 import pandas as pd
 
 from scripts import release_numeric
-from scripts.release_model import sha256, verify_binary_results, verify_report_exports
+from scripts.release_model import sha256, verify_report_exports
+from tests.browser import media_cli
 
 
 # Keep this out of the text-only server job. Its gate rejects even skipped
 # test cases. Each separate media job must collect and pass this exact test.
 __test__ = os.environ.get("CHAMELEON_MEDIA_TEST") == "1"
 if __test__:
+    import pytest
     from tests.browser import test_workbench as browser
     from tests.browser.test_workbench import expect, workbench  # noqa: F401
+
+
+    @pytest.fixture
+    def numeric_calls(monkeypatch):
+        """Compare the actual JSON sent by both clients to the local text model."""
+        endpoint = browser.ENDPOINT
+        if os.environ["CHAMELEON_MEDIA_MODALITY"] not in release_numeric.FIXTURES:
+            yield None
+            return
+        if urlsplit(endpoint).hostname not in {"127.0.0.1", "localhost", "::1"}:
+            pytest.fail("Numeric release checks require a local model server")
+        calls = []
+
+        class Recorder(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                request = Request(endpoint.rstrip("/") + "/chat/completions", body,
+                                  {"Content-Type": "application/json", "Authorization": "Bearer local-release"})
+                with urlopen(request, timeout=120) as response:
+                    payload = response.read()
+                    reply = json.loads(payload)["choices"][0]["message"]["content"]
+                    calls.append((json.loads(body), reply))
+                    self.send_response(response.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Recorder) as proxy:
+            thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+            thread.start()
+            monkeypatch.setattr(browser, "ENDPOINT", f"http://127.0.0.1:{proxy.server_port}/v1")
+            try:
+                yield calls
+            finally:
+                proxy.shutdown()
+                thread.join(timeout=10)
+
+
+def _compare_numeric_requests(calls, evidence):
+    # A probe, two dashboard answers, two CLI answers, then a fresh CLI probe and two answers.
+    assert len(calls) == 8
+    groups = [calls[1:3], calls[3:5], calls[6:8]]
+    bodies = [[request for request, reply in group] for group in groups]
+    assert bodies[0] == bodies[1] == bodies[2], "Scored requests differed across clients"
+    assert bodies[0][0]["messages"] != bodies[0][1]["messages"]
+    with zipfile.ZipFile(evidence / "run.zip") as bundle:
+        data = [bundle.read("results.csv"), (evidence / "repeat.csv").read_bytes(),
+                (evidence / "fresh.csv").read_bytes()]
+    replies = []
+    for group, csv_bytes in zip(groups, data):
+        rows = media_cli.verify_binary_results(csv_bytes.decode("utf-8"), expected=2, completed=2)
+        observed = [reply.strip() for request, reply in group]
+        assert observed == [row["raw_model_answer"].strip() for row in rows]
+        replies.append(observed)
+    return {"identical_requests": True, "replies_in_run_order": replies}
 
 
 def _fixture(scratch, modality):
@@ -32,28 +95,6 @@ def _fixture(scratch, modality):
                 "asset_path": str(path), "invariants": fixture["invariant"]}
     from scripts.release_media import fixture_rows
     return fixture_rows(scratch, modality)[0]
-
-
-def _check_variants(project, manifest, modality, downloaded):
-    """Read the actual files referenced by the dashboard before approving."""
-    rows = pd.read_csv(downloaded, keep_default_na=False).sort_values("miu")
-    assert rows.miu.tolist() == [0, 1] and rows.media_mu.tolist() == [0, 1]
-    assert rows.semantic_review.tolist() == ["baseline", "unreviewed"]
-    assert rows.question_mu.eq(0).all() and rows.distorted_question.eq(manifest["question"]).all()
-    assert rows.answer.eq(manifest["correct_answer"]).all()
-    assert all(json.loads(v) == json.loads(manifest["answer_options"]) for v in rows.options_json)
-    paths = [project / path for path in rows.asset_path]
-    hashes = [sha256(path) for path in paths]
-    assert hashes == rows.asset_sha256.tolist() and hashes[0] != hashes[1]
-    assert hashes[0] == sha256(manifest["asset_path"])
-    if modality in release_numeric.FIXTURES:
-        signals = [release_numeric._inspect(modality, path.read_text(encoding="utf-8")) for path in paths]
-        assert signals[0] != signals[1]
-    else:
-        from scripts.release_media import inspect_fixture
-        original, changed = [inspect_fixture(path, modality, manifest["correct_answer"]) for path in paths]
-        assert 0 < changed < original
-    return hashes
 
 
 def _check_exports(evidence, manifest, modality, hashes):
@@ -74,21 +115,34 @@ def _check_exports(evidence, manifest, modality, hashes):
         events = [json.loads(line) for line in archive.read("events.jsonl").splitlines()]
         ids = [e["telemetry"]["response_id"] for e in events if e["event"] == "row_completed"]
         assert len(ids) == len(set(ids)) == 2 and all(ids)
-        rows = verify_binary_results(archive.read("results.csv").decode(), expected=2, completed=2)
-        rows.sort(key=lambda row: float(row["mu"]))
-        assert [float(row["mu"]) for row in rows] == [0, 1]
-        assert [row["asset_sha256"] for row in rows] == hashes
-        for row in rows:
-            assert row["target_model_name"] == browser.MODEL and row["response_source"] == "target_evaluation"
-            assert row["expected_answer"] == manifest["correct_answer"]
-            if modality not in release_numeric.FIXTURES:
-                assert row["model_answer"] in json.loads(manifest["answer_options"])
-        # One original, one transformed asset, equal weights, no scored probe.
-        assert summary["chameleon_score"] == 50 * sum(int(row["is_correct"]) for row in rows)
-        return summary["execution"]["run_id"], exports
+        measured = media_cli.measure(archive.read("results.csv").decode(), summary, manifest,
+                                     modality, hashes, browser.MODEL)
+        return summary["execution"]["run_id"], exports, measured
 
 
-def test_media_benchmark_inference(workbench):
+def _play_previews(page, modality, hashes, evidence):
+    """Test both players, including the download path on Chromium without H.264."""
+    if modality == "video":
+        for label, digest in zip(("original", "presented"), hashes):
+            path = browser.download(page, f"Download {label} asset", evidence / f"{label}.mp4")
+            assert sha256(path) == digest
+        if not page.evaluate("""() => document.createElement('video').canPlayType('video/mp4; codecs="avc1.64001F"')"""):
+            return "download only (H.264 unavailable)"
+    players = page.locator(modality).filter(visible=True)
+    expect(players).to_have_count(2)
+    for player in players.all():
+        player.scroll_into_view_if_needed()
+        player.evaluate("""el => {
+            el.muted = true;
+            return Promise.race([el.play(), new Promise((_, reject) =>
+                setTimeout(() => reject(new Error("Playback failed to start")), 15000))]);
+        }""")
+        page.wait_for_function("el => el.error || el.currentTime > 0.1", arg=player.element_handle(), timeout=15000)
+        assert player.evaluate("(el) => { el.pause(); return !el.error && Math.abs(el.duration - 2) < 0.1; }")
+    return "played"
+
+
+def test_media_benchmark_inference(workbench, capsys, numeric_calls):
     page, evidence, scratch, _ = workbench
     modality = os.environ["CHAMELEON_MEDIA_MODALITY"]
     name = f"browser-{modality}"
@@ -132,7 +186,10 @@ def test_media_benchmark_inference(workbench):
         # The review table followed by the original and transformed tables.
         expect(page.get_by_test_id("stDataFrame").filter(visible=True).nth(2)).to_be_visible()
     variants = browser.download(page, "Download variants for external review", evidence / "variants.csv")
-    hashes = _check_variants(scratch / "Projects" / name, manifest, modality, variants)
+    project = scratch / "Projects" / name
+    hashes = media_cli.check_variants(project, manifest, modality, variants)
+    playback = _play_previews(page, modality, hashes, evidence) if modality in ("audio", "video") else None
+    browser.capture_top(page, evidence / "review.png")
     browser.review(page, "Checked both decoded fixtures. " + manifest["invariants"])
 
     browser.tab(page, "3 · Evaluate")
@@ -154,31 +211,25 @@ def test_media_benchmark_inference(workbench):
     expect(page.get_by_role("button", name="Download PDF", exact=True)).to_be_enabled(timeout=60000)
     browser.download(page, "Download PDF", evidence / "REPORT.pdf")
     browser.download(page, "Download complete run", evidence / "run.zip")
-    run_id, exports = _check_exports(evidence, manifest, modality, hashes)
-    cli = subprocess.run([sys.executable, "-m", "chameleon", "--projects-dir", str(scratch / "Projects"),
-                          "verify", "-p", name, "--run", run_id, "--json"],
-                         text=True, capture_output=True, encoding="utf-8", timeout=90)
-    assert cli.returncode == 0, (cli.stdout, cli.stderr)
-    verified = json.loads(cli.stdout)
-    assert verified["ok"] and verified["run_id"] == run_id
-    assert verified["completed"] == verified["rows"] == 2 and verified["score"] == exports["score"]
-    # Repeat the reviewed inputs through the installed CLI. A second run may
-    # answer differently. Compare inputs and pairings, never force equal scores.
-    prefix = [sys.executable, "-m", "chameleon", "--projects-dir", str(scratch / "Projects")]
-    repeated = subprocess.run([*prefix, "evaluate", "-p", name, "--mode", "direct", "--json",
-                               "--markdown", str(evidence / "repeat.md"), "--pdf", str(evidence / "repeat.pdf")],
-                              text=True, capture_output=True, encoding="utf-8", timeout=180)
-    assert repeated.returncode == 0, (repeated.stdout, repeated.stderr)
-    report = json.loads(repeated.stdout)["summary"]
-    second = report["execution"]["run_id"]
-    assert second != run_id and report["coverage"]["completed"] == 2
-    verify_report_exports(evidence / "repeat.md", evidence / "repeat.pdf", report)
-    compared = subprocess.run([*prefix, "compare", "-p", name, "--reference", run_id, "--candidate", second, "--json"],
-                              text=True, capture_output=True, encoding="utf-8", timeout=90)
-    assert compared.returncode == 0, (compared.stdout, compared.stderr)
-    pair = json.loads(compared.stdout)
+    run_id, exports, dashboard = _check_exports(evidence, manifest, modality, hashes)
+    verified = media_cli.verify(project, run_id, exports["score"])
+    # Pair only runs on the same reviewed project. A fresh run may answer differently.
+    inputs = (manifest, modality, hashes, browser.ENDPOINT, browser.MODEL)
+    second, repeated = media_cli.evaluate(project, evidence / "repeat", *inputs)
+    assert second != run_id
+    pair = media_cli.cli(project, "compare", "--reference", run_id, "--candidate", second)
     assert pair["paired_responses"] == 2 and pair["question_count"] == 1
-    result = {"modality": modality, "model": browser.MODEL, "exports": exports,
-              "verification": verified, "comparison": pair}
+    assert pair["reference"]["score"] == dashboard["score"] and pair["candidate"]["score"] == repeated["score"]
+    fresh_id, fresh = media_cli.fresh_project(project.with_name(f"cli-{modality}"), csv, evidence, *inputs)
+    assert fresh_id not in (run_id, second)
+    measured = {"modality": modality, "model": browser.MODEL, "mu": [0, 1],
+                "dashboard": dashboard, "repeat_cli": repeated, "fresh_cli": fresh}
+    if numeric_calls is not None:
+        measured["numeric_inference"] = _compare_numeric_requests(numeric_calls, evidence)
+    if playback:
+        measured["playback"] = playback
+    result = {**measured, "exports": exports, "verification": verified, "comparison": pair,
+              "fresh_run_id": fresh_id}
     (evidence / "verification.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    print("REAL_UI_MEDIA_RESULT=" + json.dumps(result))
+    with capsys.disabled():
+        print("REAL_UI_MEDIA_RESULT=" + json.dumps(measured), flush=True)

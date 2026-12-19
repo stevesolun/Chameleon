@@ -172,7 +172,7 @@ def main():
         print(f"Loading {MODELS[args.modality]} at {REVISIONS[args.modality]} on CPU.", flush=True)
         model = LocalModel(args.modality, args.offline)
     except ImportError as exc:
-        parser.error(f"Install '.[ui,local-media]' with Python 3.11 or 3.12. {exc}")
+        parser.error(f'{exc}\nWith Python 3.11 or 3.12, run python -m pip install "chameleon-eval[ui,local-media]"')
     web.run_app(application(model, args.audit), host="127.0.0.1", port=args.port, access_log=None)
 
 

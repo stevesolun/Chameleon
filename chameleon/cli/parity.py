@@ -93,9 +93,8 @@ def cmd_review(args):
     try:
         kernel, project = _project(args)
         if args.import_file:
-            frame = pd.read_csv(args.import_file, keep_default_na=False, dtype={key: str for key in (
-                "question_id", "distortion_id", "answer", "raw_model_answer", "target_model_answer", "options_json", "question_type")})
-            kernel.save_variants(project, frame)
+            from chameleon.media.assets import read_variants
+            kernel.save_variants(project, read_variants(args.import_file))
             if not args.json:
                 print("Imported variants. Changed content requires a new review; approval claims in the import are not trusted.")
         if args.approve or args.reject:

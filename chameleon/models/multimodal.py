@@ -137,6 +137,8 @@ def _read_asset(assets, modality, limit):
             with wave.open(io.BytesIO(data), "rb") as recording:
                 if recording.getcomptype() != "NONE" or not recording.getnframes():
                     raise ValueError("Audio must contain uncompressed PCM samples.")
+                if recording.getframerate() <= 0:
+                    raise ValueError("Audio must have a positive sample rate.")
                 expected = recording.getnframes() * recording.getnchannels() * recording.getsampwidth()
                 if len(recording.readframes(recording.getnframes())) != expected:
                     raise ValueError("The WAV asset is truncated.")
@@ -146,6 +148,11 @@ def _read_asset(assets, modality, limit):
     elif modality == "video":
         mime = _VIDEO_TYPES.get(suffix)
         valid = data[4:8] == b"ftyp" if suffix in (".mp4", ".mov") else data.startswith(b"\x1aE\xdf\xa3")
+        if suffix == ".mov" and not valid:
+            from chameleon.media.decoding import validate_legacy_mov
+
+            validate_legacy_mov(data)
+            valid = True
         if not mime or not valid:
             raise ValueError("Video transport requires an MP4, MOV, or WebM file with matching contents.")
     else:
@@ -248,6 +255,8 @@ class MultimodalAdapter:
         path, data, mime = _read_asset(assets, self.modality, limit)
         if self.local == "audio":
             with wave.open(io.BytesIO(data), "rb") as audio:
+                if audio.getsampwidth() not in (1, 2, 4):
+                    raise ValueError("Local CLAP requires an 8-, 16- or 32-bit PCM WAV.")
                 if audio.getnframes() > 10 * audio.getframerate() or audio.getframerate() > 192000:
                     raise ValueError("Local CLAP accepts up to 10 seconds of WAV at up to 192 kHz.")
         return path, data, mime

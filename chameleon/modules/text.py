@@ -6,6 +6,15 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 
+def validate_text_assets(data):
+    """A text-only run cannot use the evidence referenced by an asset manifest."""
+    if "asset_path" in data and data.asset_path.fillna("").astype(str).str.strip().ne("").any():
+        raise ValueError(
+            "Text projects cannot use asset_path. Select the matching input type "
+            "(--modality image, audio, video, time_series or sensor) or remove the asset references."
+        )
+
+
 class TextModule:
     module_id = "text"
     title = "Text questions"
@@ -14,6 +23,7 @@ class TextModule:
     def validate_input(self, data):
         from chameleon.core.datasets import normalize_original_data
         data = normalize_original_data(data)
+        validate_text_assets(data)
         if (data.question_type.eq("multiple_choice") & data.correct_answer.str.contains(",", regex=False)).any():
             raise ValueError("The direct benchmark requires exactly one correct answer per question.")
         return data
@@ -136,8 +146,6 @@ class TextModule:
         api_key=None, answer_fn=None, progress_callback=None, require_review=True,
         resume_run_id=None, event_callback=None, cost_estimate=None,
     ):
-        import pandas as pd
-        from chameleon.benchmark import write_benchmark_report
         from chameleon.evaluation.direct import evaluate_dataframe
         from chameleon.core.experiment import get_experiment_settings
 
@@ -152,10 +160,11 @@ class TextModule:
                 base_url = target.get("base_url")
         model = model or target.get("name") or project.config.model_name
         if data is None:
+            from chameleon.media.assets import read_variants
             source = project.distorted_data_dir / "distortions_complete.csv"
             if not source.is_file():
                 raise FileNotFoundError(f"Generate and review paraphrases first. Missing: {source}")
-            data = pd.read_csv(source, dtype={"question_id": str}, keep_default_na=False, float_precision="round_trip")
+            data = read_variants(source)
         data = self.validate_variants(project, data)
         if require_review and not data.semantic_review.isin(["approved", "baseline"]).all():
             raise ValueError("Approve every variant before running this benchmark, or explicitly choose exploratory unreviewed evaluation.")

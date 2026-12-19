@@ -117,6 +117,7 @@ def test_media_preset_tracks_modality_and_restores_the_edited_setup(launch_wizar
         assert not app.exception
         assert app.text_input(key="create_url").value == ENDPOINT
         assert app.text_input(key="create_model_openai-compatible").value == MODELS[modality]
+        assert any('pip install "chameleon-eval[ui,local-media]"' in item.value for item in app.code)
         assert app.selectbox(key="new_axis").value == "media"
         assert app.selectbox(key="new_transform").value == transform
         assert app.number_input(key="new_variants").value == 1
@@ -132,6 +133,38 @@ def test_media_preset_tracks_modality_and_restores_the_edited_setup(launch_wizar
     restored.selectbox(key="new_axis").select("joint").run(timeout=30)
     assert any("separate text generator" in error.value for error in restored.error)
     assert restored.button(key="launch_submit").disabled
+
+
+def test_numeric_question_only_accepts_named_index(launch_wizard):
+    app, _ = launch_wizard
+    app.radio(key="setup_mode").set_value("All settings").run(timeout=30)
+    for modality in ("time_series", "sensor"):
+        app.selectbox(key="new_modality").select(modality).run(timeout=30)
+        app.selectbox(key="new_axis").select("question").run(timeout=30)
+        parameters = app.text_area(key=f"new_parameters_{modality}_jitter")
+        assert not parameters.disabled
+        parameters.set_value('{"time_column":"timestamp"}').run(timeout=30)
+        assert "timestamp" in app.text_area(key=f"new_parameters_{modality}_jitter").value
+        assert not app.exception
+
+
+def test_video_setup_without_ffmpeg_remains_editable(tmp_path, monkeypatch):
+    from chameleon.storage import DraftStore
+
+    questions = b"question_id,question,correct_answer,asset_path,invariants\nv1,Color?,Red,clip.mp4,Keep the color\n"
+    DraftStore(tmp_path).save({"setup_mode": "All settings", "new_modality": "video",
+        "new_project_name": "missing-tools", "new_axis": "media", "create_provider": "openai-compatible",
+        "create_url": "http://localhost:8080/v1", "create_model_openai-compatible": "vision-model"},
+        uploads=[{"slot": "questions", "name": "questions.csv", "data": questions},
+                 {"slot": "assets", "name": "clip.mp4", "data": b"test"}])
+    monkeypatch.setenv("PATH", "")
+    app = start(tmp_path, monkeypatch)
+    app.button(key="create_submit").click().run(timeout=30)
+    assert not app.exception
+    assert any("ffmpeg" in error.value.lower() for error in app.error)
+    assert not (tmp_path / "missing-tools").exists()
+    assert app.selectbox(key="new_modality").value == "video"
+    assert not app.button(key="create_submit").disabled
 
 
 def test_operation_transition_cleans_unmounted_keys_without_stale_widget_tree(tmp_path, monkeypatch):

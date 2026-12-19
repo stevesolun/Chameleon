@@ -53,6 +53,12 @@ def media_server_command(modality, endpoint):
 
 def validate_media_connection(connection, modality, question_types=(), *, project=None):
     """Check all question types before probing a single row or starting a run."""
+    from chameleon.models.multimodal import provider_capabilities
+    provider = connection.get("provider", "openai")
+    if modality != "text" and not provider_capabilities(provider).get(modality, {}).get("supported"):
+        raise ValueError(
+            f"Chameleon does not support this combination. The {provider} adapter does not implement {modality}."
+        )
     if not local_modality(connection.get("provider"), connection.get("model"), connection.get("base_url")):
         return
     if modality == "text":
