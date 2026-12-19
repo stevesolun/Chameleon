@@ -171,25 +171,30 @@ def select(page, label, option):
     control = container.locator("input")
     dropdown = page.get_by_test_id("stSelectboxVirtualDropdown")
     try:
-        # Match Streamlit's own selectbox helper: focus/click followed by
-        # ArrowDown opens a freshly mounted searchable dropdown reliably.
-        # Only retry opening the menu; never replace or force an option choice.
+        # Opening the virtual menu and filtering are separate renders. A
+        # newly expanded wizard panel can move and close an already visible
+        # popup. Wait for the exact option to be actionable before committing
+        # one real selection. A missing or disabled choice still fails.
+        choice = dropdown.get_by_role("option", name=option, exact=isinstance(option, str))
         for attempt in range(3):
+            container.scroll_into_view_if_needed()
+            expect(control).to_be_enabled()
             if control.get_attribute("aria-expanded") != "true":
                 control.click()
                 if control.get_attribute("aria-expanded") != "true":
                     control.press("ArrowDown")
             try:
-                expect(dropdown).to_be_visible(timeout=2000)
+                expect(dropdown).to_be_visible(timeout=3000)
+                if isinstance(option, str):
+                    control.fill(option)
+                choice.click(trial=True, timeout=4000)
                 break
-            except AssertionError:
+            except (AssertionError, playwright.TimeoutError):
                 if attempt == 2:
                     raise
                 control.press("Escape")
                 settled(page)
-        if isinstance(option, str):
-            control.fill(option)
-        dropdown.get_by_role("option", name=option, exact=isinstance(option, str)).click()
+        choice.click()
     except Exception:
         print("SELECT_DIAGNOSTIC", label, str(option), "options=", page.get_by_role("option").all_text_contents(),
               "widget=", container.inner_text())
