@@ -5,6 +5,9 @@ import hashlib
 from importlib import metadata
 import json
 import os
+import tarfile
+import zipfile
+from email.parser import BytesParser
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -49,10 +52,49 @@ def check_wheel(path):
             "commit": os.getenv("GITHUB_SHA")}
 
 
+def check_distribution(directory):
+    """Allow only the package and this checkout's intended public sources."""
+    import chameleon
+
+    version = chameleon.__version__
+    stem = "chameleon_eval-" + version
+    files = {path.name for path in directory.iterdir()}
+    if files != {stem + "-py3-none-any.whl", stem + ".tar.gz"}:
+        raise ValueError("Expected one wheel and source archive for " + version)
+    with tarfile.open(directory / (stem + ".tar.gz")) as archive:
+        names = set()
+        for member in archive:
+            path = Path(member.name)
+            if (not (member.isfile() or member.isdir()) or not path.parts or path.parts[0] != stem
+                    or ".." in path.parts or any(part.startswith(".") for part in path.parts)
+                    or "Projects" in path.parts or "__pycache__" in path.parts):
+                raise ValueError("Unexpected source archive member")
+            if member.isfile():
+                names.add(path.relative_to(stem).as_posix())
+        if not {"LICENSE", "README.md", "pyproject.toml", "start.py", "scripts/release_media.py",
+                "docs/general-availability.md", "chameleon/media/server.py"} <= names:
+            raise ValueError("Incomplete source distribution")
+        source = archive.extractfile(stem + "/PKG-INFO").read()
+    with zipfile.ZipFile(directory / (stem + "-py3-none-any.whl")) as wheel:
+        dist = stem + ".dist-info/"
+        payload = set(wheel.namelist())
+        if any(not name.startswith(dist) and name not in names for name in payload):
+            raise ValueError("Wheel contains files missing from the source archive")
+        if {name for name in names if name.startswith("chameleon/")} != {name for name in payload if not name.startswith(dist)}:
+            raise ValueError("Wheel contents differ from source package")
+        binary = wheel.read(dist + "METADATA")
+    for raw in (source, binary):
+        meta = BytesParser().parsebytes(raw)
+        if meta["Name"] != "chameleon-eval" or meta["Version"] != version or "local-media" not in meta.get_all("Provides-Extra", []):
+            raise ValueError("Expected matching project, version and media extra")
+    return {"version": version, "files": sorted(files)}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=["wheel", *REQUIRED])
+    parser.add_argument("kind", choices=["wheel", "distribution", *REQUIRED])
     parser.add_argument("path", type=Path)
     args = parser.parse_args()
-    result = check_wheel(args.path) if args.kind == "wheel" else check_junit(args.kind, args.path)
+    check = {"wheel": check_wheel, "distribution": check_distribution}.get(args.kind)
+    result = check(args.path) if check else check_junit(args.kind, args.path)
     print(json.dumps(result, indent=2))

@@ -103,8 +103,37 @@ class CliJourneyTests(unittest.TestCase):
             questions.append(dict(questions[0], question="Name the sound.", question_type="reference_answer",
                                   answer_options={}, correct_answer="tone"))
         source.write_text(json.dumps(questions), encoding="utf-8")
-        return ("init", "--name", "run", "--data", str(source), "--modality", "audio", "--mu", "0,1",
-                "--variants", "1", "--yes")
+        return ("init", "--name", "run", "--data", str(source), "--modality", "audio", "--mu", "0,1", "--yes")
+
+    def test_media_default_count_and_explicit_overrides(self):
+        args = self.media_questions()
+        for name, extra, expected in (("standard", (), 1), ("full", ("--preset", "full"), 10),
+                                      ("custom", ("--variants", "4"), 4), ("ten", ("--variants", "10"), 10)):
+            self.ok(*args, "--name", name, "--local-server", "media", *extra)
+            self.assertEqual(self.kernel.get_settings(self.kernel.load_project(name))["variants"], expected)
+        with patch("builtins.input", return_value=""):
+            self.ok(*args[:-1], "--local-server", "media")
+        self.assertEqual(self.kernel.get_settings(self.kernel.load_project("run"))["variants"], 1)
+
+    def test_media_axis_requires_a_wording_model_before_archiving(self):
+        self.ok(*self.media_questions(), "--local-server", "media")
+        self.ok("distort", "-p", "run", "--yes")
+        self.ok("review", "-p", "run", "--approve", "--all", "--reviewer", "Fixture",
+                "--reason", "The same tone is audible at reduced gain.")
+        project = self.kernel.load_project("run")
+        source = project.distorted_data_dir / "distortions_complete.csv"
+        before = source.read_bytes()
+        for axis in ("joint", "question"):
+            code, _, error = self.invoke("settings", "-p", "run", "--axis", axis, "--reset-variants")
+            self.assertEqual(code, 1)
+            self.assertIn("separate text generator", error)
+            self.assertEqual(source.read_bytes(), before)
+            self.assertFalse((project.project_dir / "variant_history").exists())
+            self.assertEqual(self.kernel.get_settings(self.kernel.load_project("run"))["axis"], "media")
+        self.ok("settings", "-p", "run", "--axis", "joint", "--reset-variants",
+                "--generator-model", "text-model", "--generator-local-server", "llama_cpp")
+        archive, = (project.project_dir / "variant_history").glob("*/distortions_complete.csv")
+        self.assertEqual(archive.read_bytes(), before)
 
     def test_local_media_preset_selects_a_real_target_and_skips_the_generator(self):
         from chameleon.media.local import MODELS, ENDPOINT

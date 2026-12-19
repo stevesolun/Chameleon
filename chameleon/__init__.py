@@ -12,7 +12,7 @@ Main modules:
 - chameleon.cli: Command-line interface
 """
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 def __getattr__(name):
     """Load workflow dependencies only when their public API is used."""

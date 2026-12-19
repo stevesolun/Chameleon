@@ -162,6 +162,23 @@ def test_media_benchmark_inference(workbench):
     verified = json.loads(cli.stdout)
     assert verified["ok"] and verified["run_id"] == run_id
     assert verified["completed"] == verified["rows"] == 2 and verified["score"] == exports["score"]
-    result = {"modality": modality, "model": browser.MODEL, "exports": exports, "verification": verified}
+    # Repeat the reviewed inputs through the installed CLI. A second run may
+    # answer differently. Compare inputs and pairings, never force equal scores.
+    prefix = [sys.executable, "-m", "chameleon", "--projects-dir", str(scratch / "Projects")]
+    repeated = subprocess.run([*prefix, "evaluate", "-p", name, "--mode", "direct", "--json",
+                               "--markdown", str(evidence / "repeat.md"), "--pdf", str(evidence / "repeat.pdf")],
+                              text=True, capture_output=True, encoding="utf-8", timeout=180)
+    assert repeated.returncode == 0, (repeated.stdout, repeated.stderr)
+    report = json.loads(repeated.stdout)["summary"]
+    second = report["execution"]["run_id"]
+    assert second != run_id and report["coverage"]["completed"] == 2
+    verify_report_exports(evidence / "repeat.md", evidence / "repeat.pdf", report)
+    compared = subprocess.run([*prefix, "compare", "-p", name, "--reference", run_id, "--candidate", second, "--json"],
+                              text=True, capture_output=True, encoding="utf-8", timeout=90)
+    assert compared.returncode == 0, (compared.stdout, compared.stderr)
+    pair = json.loads(compared.stdout)
+    assert pair["paired_responses"] == 2 and pair["question_count"] == 1
+    result = {"modality": modality, "model": browser.MODEL, "exports": exports,
+              "verification": verified, "comparison": pair}
     (evidence / "verification.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print("REAL_UI_MEDIA_RESULT=" + json.dumps(result))

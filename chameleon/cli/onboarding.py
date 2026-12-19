@@ -40,10 +40,10 @@ def project_command(command: str, project_name: Optional[str], projects_dir: Pat
     return subprocess.list2cmdline(parts) if os.name == "nt" else shlex.join(parts)
 
 
-def distortion_preset(name: str) -> tuple[list[float], int]:
+def distortion_preset(name: Optional[str], *, media_server=False) -> tuple[list[float], int]:
     if name == "quick":
         return [0.0, 0.3, 0.6, 1.0], 1
-    return parse_mu_levels(), DEFAULT_VARIANTS
+    return parse_mu_levels(), 1 if media_server and name is None else DEFAULT_VARIANTS
 
 
 def write_user_config(
@@ -196,7 +196,7 @@ def cmd_init_noninteractive(args):
             "gemini": BackendType.GOOGLE,
         }.get(provider, BackendType.OPENAI)
 
-        levels, variants = distortion_preset(args.preset or "full")
+        levels, variants = distortion_preset(args.preset, media_server=media_server)
         if args.miu is not None:
             levels = validate_miu_values(args.miu, seed=getattr(args, "mu_seed", 42))
         generation = mu_generation_config(args.miu, seed=getattr(args, "mu_seed", 42))
@@ -255,8 +255,6 @@ def cmd_init_noninteractive(args):
                     generator["api_key_env"] = getattr(args, "generator_api_key_env", None)
                     if getattr(args, "generator_model", None) is None:
                         raise ValidationError("Supply --generator-model when choosing a different generator provider.")
-                if experiment.get("axis") != "media":
-                    validate_media_connection(generator, "text")
                 kernel.configure(project, target=target, generator=generator)
                 if args.description:
                     project.config.description = args.description

@@ -582,7 +582,7 @@ def _saved_run_connection(record):
 def _draft_field(key):
     """Allow only setup values; credentials, file widgets and sessions stay out."""
     exact = {"setup_mode", "setup_step", "setup_input_method", "questions_csv", "new_modality",
-             "new_project_name", "new_variants", "new_axis", "new_transform", "new_seed",
+             "new_project_name", "new_variants", "new_variants_edited", "new_axis", "new_transform", "new_seed",
              "create_provider", "create_url", "create_same_generator", "create_generator_provider", "create_generator_url",
              "create_target_preset", "create_generator_preset", "setup_builder_questions", "setup_builder_edit_id"}
     prefixes = ("new_mu", "new_scoring_", "new_parameters_", "create_model_", "create_generator_model_")
@@ -635,7 +635,7 @@ def _validate_draft_values(values):
             valid = type(value) is int and 0 <= value < 2**32
         elif key.endswith(("_input_tokens", "_output_tokens")):
             valid = type(value) is int and 0 <= value <= (2**53 - 1)
-        elif key == "create_same_generator" or key.endswith("_manual"):
+        elif key in ("create_same_generator", "new_variants_edited") or key.endswith("_manual"):
             valid = type(value) is bool
         else:
             valid = isinstance(value, str)
@@ -1597,7 +1597,19 @@ def main():
                 experiment = None
                 st.error(design_error)
             from chameleon.core.design import DEFAULT_VARIANTS
-            variants = st.number_input("Variants per question per nonzero μ (N)", min_value=1, value=DEFAULT_VARIANTS, step=1, key="new_variants")
+            # Preserve actual edits and older drafts, even if N is explicitly 10.
+            edited_n = st.session_state.setdefault("new_variants_edited", "new_variants" in st.session_state)
+            default_n = 1 if local_preset == "media" else DEFAULT_VARIANTS
+            if not edited_n and st.session_state.get("new_variants") != default_n:
+                st.session_state["new_variants"] = default_n
+
+            def mark_variants_edited():
+                st.session_state["new_variants_edited"] = True
+
+            variants = st.number_input("Variants per question per nonzero μ (N)", min_value=1, step=1,
+                                       key="new_variants", on_change=mark_variants_edited)
+            if local_preset == "media":
+                st.caption("Start with N=1. Similar strengths can produce identical pixels or audio samples. Chameleon rejects duplicate variants.")
             st.caption("μ=0 is the unchanged baseline. Higher μ asks for a stronger change under the selected transform.")
             with st.expander("Scoring settings", expanded=True):
                 new_scoring = _scoring_controls(st, "new_scoring", new_project=True)
@@ -1769,9 +1781,6 @@ def main():
                 if has_variants:
                     st.caption("Changing μ, variant count, axis, transform, parameters or seed requires new variants. Saved result runs remain available.")
                 if st.button("Save experiment settings", type="primary", key="save_settings"):
-                    validate_media_connection(target_settings, settings["modality"], project=project)
-                    if settings_experiment["axis"] != "media":
-                        validate_media_connection(generator_settings, "text")
                     kernel.configure(project, levels=settings_levels, variants=int(settings_variants),
                         **settings_experiment, generator=generator_settings, target=target_settings,
                         transport=transport_settings, reset_variants=reset,

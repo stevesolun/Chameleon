@@ -280,7 +280,10 @@ class MultimodalAdapter:
         finally:
             observed = getattr(self.delegate, "last_call", None)
             if isinstance(observed, dict) and observed is not previous:
+                status = self.last_call["status"]
                 self.last_call.update(observed)
+                if status != "completed":
+                    self.last_call["status"] = status
             self.last_call.update(self._response_telemetry)
             self.last_call["latency_seconds"] = time.perf_counter() - started
 
@@ -332,10 +335,13 @@ class MultimodalAdapter:
             media = {"type": "input_audio", "input_audio": {"data": encoded, "format": "wav"}}
         else:
             media = {"type": "video_url", "video_url": {"url": data_url}}
-        return self.delegate.complete([
+        answer = self.delegate.complete([
             {"role": "system", "content": system},
             {"role": "user", "content": [{"type": "text", "text": prompt}, media]},
         ])
+        if self.local and answer not in choices:
+            raise ValueError("The local media server did not return one of the supplied labels.")
+        return answer
 
     def close(self):
         if self.delegate is not None:

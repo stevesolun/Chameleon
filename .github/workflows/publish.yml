@@ -1,0 +1,140 @@
+name: Publish Chameleon
+
+on:
+  push:
+    branches: [main]
+    paths: [pyproject.toml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chameleon-publication
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    if: >-
+      github.repository == 'stevesolun/Chameleon' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Release Chameleon v2.2.0 (#4)'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.ready.outputs.run }}
+    steps:
+      - name: Require both successful main workflows on this commit
+        id: ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for _ in {1..170}; do
+            success=0
+            for workflow in ci.yml release-journey.yml; do
+              result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?branch=main&event=push&head_sha=$GITHUB_SHA" --jq '.workflow_runs[0] | [.id,.status,.conclusion] | @tsv')
+              read -r run status conclusion <<< "$result"
+              if [[ "$status" == completed ]]; then
+                if [[ "$conclusion" != success ]]; then
+                  echo "::error::$workflow run $run ended in $conclusion. No publication."
+                  exit 1
+                fi
+                success=$((success+1))
+                if [[ "$workflow" == release-journey.yml ]]; then models_run="$run"; fi
+              fi
+            done
+            if [[ "$success" == 2 ]]; then
+              test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+              echo "run=$models_run" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "::error::Timed out waiting for the two main checks."
+          exit 1
+
+  github-release:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: chameleon-distribution
+          run-id: ${{ needs.checks.outputs.run }}
+          github-token: ${{ github.token }}
+          path: dist
+      - name: Publish the exact tested packages and verify the tag and downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v2.2.0
+          (cd dist && sha256sum --check SHA256SUMS)
+          test -f dist/chameleon_eval-2.2.0-py3-none-any.whl
+          test -f dist/chameleon_eval-2.2.0.tar.gz
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              echo "::error::Release tag already exists. Refusing to move or repurpose it."
+              exit 1
+            fi
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/docs/releases/2.2.0.md?ref=$GITHUB_SHA" > notes.md
+            gh release create "$tag" --target "$GITHUB_SHA" --title "Chameleon 2.2.0 · Multimodal benchmarks" --notes-file notes.md dist/*.whl dist/*.tar.gz dist/SHA256SUMS
+          fi
+          for _ in {1..12}; do
+            if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha); then
+              break
+            fi
+            sleep 5
+          done
+          test "$tag_sha" = "$GITHUB_SHA"
+          gh release view "$tag" --json isDraft,isPrerelease | jq -e '.isDraft == false and .isPrerelease == false'
+          gh release download "$tag" --dir downloaded
+          (cd downloaded && sha256sum --check ../dist/SHA256SUMS)
+          cmp dist/SHA256SUMS downloaded/SHA256SUMS
+          gh release view "$tag" --json url --jq .url
+
+  pypi:
+    needs: [checks, github-release]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/chameleon-eval/2.2.0/
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: chameleon-distribution
+          run-id: ${{ needs.checks.outputs.run }}
+          github-token: ${{ github.token }}
+          path: dist
+      - name: Verify distribution and separate checksums
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          mv dist/SHA256SUMS .
+      - name: Upload with PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+      - name: Verify both public package digests
+        run: |
+          for _ in {1..12}; do
+            if curl -fsSL https://pypi.org/pypi/chameleon-eval/2.2.0/json -o release.json; then
+              jq -r '.urls[] | .digests.sha256 + "  " + .filename' release.json | sort > published
+              if diff -u <(sort SHA256SUMS) published; then exit 0; fi
+            fi
+            sleep 5
+          done
+          exit 1

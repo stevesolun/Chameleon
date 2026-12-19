@@ -231,9 +231,14 @@ def create_target_adapter(
                 options["max_completion_tokens" if provider == "openai" else "max_tokens"] = max_output_tokens
             response = client.chat.completions.create(model=model, messages=messages, **options)
             if media:
-                item = response if isinstance(response, dict) else vars(response)
+                item = response if isinstance(response, dict) else response.model_dump()
                 if item.get("model") != model or item.get("system_fingerprint") != PROTOCOL + ":" + REVISIONS[media]:
                     raise ValueError("The response does not match the requested local media model revision.")
+                predictions = item.get("choices")
+                facts = response_telemetry(item)
+                if (not isinstance(predictions, list) or len(predictions) != 1
+                        or facts.get("finish_reason") != "stop" or not facts["response_id"]):
+                    raise ValueError("Expected exactly one complete and identified local media prediction.")
             observed.update(response_telemetry(response))
             return _response_text(response)
 

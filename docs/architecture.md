@@ -11,6 +11,7 @@ A **modality module** owns input validation, transformations and the checks requ
 | Kernel | Register modules; create/load projects; read and change settings; generate, review and evaluate; locate reports | [`kernel.py`](../chameleon/kernel.py) |
 | Text module | Fixed-choice question import, wording changes and text evaluation | [`modules/text.py`](../chameleon/modules/text.py) |
 | Media modules | Image, audio, video, time-series and sensor inputs; paired assets; media transformations and multimodal evaluation | [`modules/media.py`](../chameleon/modules/media.py), [`media/`](../chameleon/media/) |
+| Local media server | Load one pinned CPU model, decode the complete upload, rank supplied choices and optionally log per-choice scores | [`server.py`](../chameleon/media/server.py), [`decoding.py`](../chameleon/media/decoding.py) |
 | Provider adapters | Selected provider credentials, model requests and transport capability checks | [`models/providers.py`](../chameleon/models/providers.py), [`models/multimodal.py`](../chameleon/models/multimodal.py) |
 | Scoring | Question-balanced accuracy, coverage, uncertainty, paired failure evidence and experiment fingerprints | [`benchmark.py`](../chameleon/benchmark.py) |
 | Run records | Persist inputs, attempts, responses and events; validate and resume interrupted evaluations | [`runs.py`](../chameleon/runs.py) |

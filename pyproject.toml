@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chameleon-eval"
-version = "2.1.0"
-description = "LLM Robustness Testing Framework - Evaluate model performance under distortion conditions"
+version = "2.2.0"
+description = "Multimodal robustness benchmarks for text, images, audio, video and numeric tables"
 readme = "README.md"
 license = {text = "MIT"}
 authors = [

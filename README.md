@@ -2,13 +2,13 @@
 
 Chameleon benchmarks whether a model keeps answering correctly when the presentation of the same task changes. Start with your questions and known answers: multiple-choice questions have fixed choices, while reference-answer questions have a literal expected response. Vary the wording, the accompanying media, or both. Review that each variant still has the same correct answer, then evaluate your model and inspect one **Chameleon Score from 0 to 100**, its uncertainty and the individual failures.
 
-The same kernel powers the **browser dashboard, CLI and Python API**. Executable modules cover **text, images, audio, video, time series and sensor tables**. Model connections reuse OpenAI and LiteLLM clients or an existing local server. Chameleon does not download or run a local model for you.
+The same kernel powers the **browser dashboard, CLI and Python API**. Executable modules cover **text, images, audio, video, time series and sensor tables**. Use an existing model server or start Chameleon's optional CPU server for multiple-choice image, audio and video tasks. Each project pairs a question with one input type.
 
 **Inspect a real run** · [Markdown report](docs/example-report.md) · [PDF report](docs/example-report.pdf) · [All 15 responses](docs/example-results.csv) · [Score JSON](docs/example-score.json) · [Verification record](docs/example-evidence.json)
 
 Qwen2.5-0.5B-Instruct ran locally through llama.cpp with 676 MB of weights. It answered the capital and planet questions correctly every time and missed all five versions of the arithmetic question. The result was **66.67/100** at each μ and overall. Three questions are enough to check the software but too few to rank models. The CSV identifies which rewrites came from the generator and which a reviewer supplied. Read [how the score works](docs/scoring.md) and [how to resume a run or estimate costs](docs/run-management.md).
 
-**Release scope** · Start with a [local text evaluation](docs/general-availability.md) using an OpenAI-compatible server. The release suite also exercises real image and numeric-table inference. Check the support matrix before planning a hosted, audio or video study.
+**Local benchmarks** · [Try a real media model](#run-a-media-benchmark) · [Choose a model for each input](docs/general-availability.md) · [Check how each modality is tested](docs/release-verification.md)
 
 ## Start the dashboard
 
@@ -60,7 +60,14 @@ The browser test used a two-choice arithmetic question with **μ = 0 and 1, N = 
 
 ## Install the CLI
 
-The dashboard and CLI operate on the same project directories. To install the CLI and all dashboard/provider dependencies from this checkout:
+The dashboard and CLI operate on the same project directories. For a packaged install, download the wheel from [GitHub Releases](https://github.com/stevesolun/Chameleon/releases) and run the following in a Python 3.11 or 3.12 virtual environment.
+
+```bash
+python -m pip install './chameleon_eval-2.2.0-py3-none-any.whl[ui,local-media]'
+chameleon ui
+```
+
+To install from this checkout with the dashboard and hosted provider adapters, use the following commands.
 
 ```bash
 python3 -m venv .venv
@@ -228,6 +235,35 @@ Both commands work from saved evidence without sending model requests. Verificat
 
 ## Run a media benchmark
 
+For local multiple choice, run the dashboard and model in the same native Python environment on the same machine. Use Python 3.11 or 3.12. Install FFmpeg and FFprobe for video. From this checkout, activate your environment and start one server.
+
+```bash
+python -m pip install -e '.[ui,local-media]' 'pypdf>=6.1,<7'
+python -m chameleon.media.server --modality audio
+```
+
+Use `image`, `audio` or `video`. The first start downloads the selected model weights. Wait for port 8090, then open another terminal with the same environment. These commands generate two public WAV fixtures, run six real predictions with one interruption and resume, verify the result, and open the dashboard on the resulting project.
+
+```bash
+python -m scripts.release_media --modality audio --root trial
+chameleon ui --projects-dir trial/evidence/audio/projects
+```
+
+Select **media-check** and open **Results**. Use a fresh root to repeat the check. For images or video, replace `audio` in both commands and the project path, and restart the model server for that modality. [Model inputs, limits and replay instructions](docs/modalities.md#local-media-models) explain how the targets choose a label.
+
+For your own files, select the modality in setup, upload the manifest and assets, and choose **Local / OpenAI-compatible → Chameleon local media**. The preset fills the model ID, server address and asset-only settings. It starts with one variant per nonzero μ to reduce duplicate changes on short clips or small images. You can adjust this count. Check the connection, launch, inspect each changed asset and record your review before continuing. The equivalent CLI setup for your own WAV files is below.
+
+```bash
+chameleon init --name sounds --data audio.csv --modality audio --local-server media --mu 0,0.5,1 --variants 1 --yes
+chameleon connect -p sounds
+chameleon distort -p sounds --yes
+chameleon review -p sounds --export audio-review.csv
+```
+
+Check each transformed file against its original and record your decision with `chameleon review`. Then [evaluate and export](#4-evaluate-and-read-the-report) using `sounds` as the project name. Time series and recorded sensor projects use a text-capable endpoint and complete CSV data. [See the numeric setup](docs/modalities.md#numeric-table-models).
+
+### Other media endpoints
+
 Add `asset_path` and a nonblank `invariants` description to each question row. Relative paths resolve against the manifest's directory. The importer copies each asset into the project and records its content hash. See the [media manifest example and format requirements](docs/modalities.md#input-manifest).
 
 For a reviewed image dataset in `image_questions.csv`, this experiment changes the images while keeping question wording unchanged:
@@ -280,10 +316,11 @@ chameleon connect -p local-run
 
 The dashboard's local-server presets fill editable URLs. CLI initialization and
 connection checks accept `--local-server PRESET`; use it with the compatible
-provider and your exact loaded model ID.
+provider and your exact loaded model ID. The `media` preset selects the ID from the project modality.
 
 | Preset | Suggested local base URL | Server documentation |
 | --- | --- | --- |
+| `media` | `http://127.0.0.1:8090/v1` | [Chameleon local media](docs/modalities.md#local-media-models) |
 | `lmstudio` | `http://localhost:1234/v1` | [LM Studio](https://lmstudio.ai/docs/developer/openai-compat) |
 | `llama_cpp` | `http://localhost:9931/v1` | [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) |
 | `vllm` | `http://localhost:8000/v1` | [vLLM](https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/) |
@@ -330,8 +367,8 @@ The optional `chameleon demo` command is an explicitly synthetic offline fixture
 
 Run `python -m pytest tests` for the regression suite. The separate
 [real model release journey](docs/release-verification.md) downloads a pinned
-Qwen model and a small SmolVLM vision model, uses local inference, exercises the CLI and
-Chromium dashboard, and saves reports, generated questions and browser traces.
+Qwen model, SmolVLM, CLIP, CLAP and X-CLIP in separate jobs. It exercises the CLI and
+Chromium dashboard and saves reports, prediction evidence and browser traces.
 It also documents the tested actions and the limits of that evidence.
 
 ## Architecture, research and license

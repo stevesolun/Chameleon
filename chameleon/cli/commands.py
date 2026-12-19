@@ -168,7 +168,7 @@ def cmd_init(args):
             prepared.model = validate_model_name(prompt("Exact model ID", args.model))
         if prepared.provider == "openai-compatible":
             prepared.base_url = prompt("OpenAI-compatible server URL", prepared.base_url, "http://localhost:1234/v1")
-        default_levels, default_variants = distortion_preset(args.preset or "full")
+        default_levels, default_variants = distortion_preset(args.preset, media_server=media_server)
         prepared.miu = prompt("μ levels (list, range, or random:COUNT)", args.miu, ",".join(map(str, default_levels)))
         prepared.distortions_per_question = validate_integer(prompt("N: variants per question per nonzero μ", args.distortions_per_question, str(default_variants)), min_val=1)
         prepared.axis = prompt("Distortion axis (question, media, joint)", args.axis, "media" if media_server else "question") if prepared.modality != "text" else "question"
@@ -2097,13 +2097,13 @@ def main(argv: Optional[List[str]] = None):
     init_parser.add_argument("--description", "-d", help="Project description")
     init_parser.add_argument("--mu", "--miu", dest="miu", help="μ list, range (0-1:0.1), or random:COUNT; default ten nonzero levels plus baseline")
     init_parser.add_argument("--mu-seed", type=int, default=42, help="Seed for random μ sampling; the realized grid is saved (default: 42)")
-    init_parser.add_argument("--distortions-per-question", "--variants", "--n", "-N", type=int, help="N variants per question per nonzero μ; positive integer (default: 10)")
+    init_parser.add_argument("--distortions-per-question", "--variants", "--n", "-N", type=int, help="N variants per question per nonzero μ. Defaults to 1 with --local-server media and 10 otherwise.")
     init_parser.add_argument("--aggregation", choices=("trial_median", "mean", "question_median"), help="How to aggregate repeated variants (default: trial_median)")
     init_parser.add_argument("--mu-weighting", choices=("uniform", "severity"), help="How μ levels contribute to the score (default: uniform)")
     init_parser.add_argument("--answer-format", choices=("choice", "strict"), help="Accept an unambiguous choice or require an exact label (default: choice)")
     init_parser.add_argument(
         "--preset", choices=("quick", "full"),
-        help="Optional preset: full (default) uses ten nonzero μ levels and N=10; quick uses three and N=1",
+        help="Full uses ten nonzero μ levels and N=10. Quick uses three and N=1. The media server defaults to ten levels and N=1.",
     )
     init_parser.add_argument(
         "--data", action="append", type=Path, metavar="FILE",

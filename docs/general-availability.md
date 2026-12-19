@@ -1,21 +1,30 @@
 # General availability and support boundaries
 
-The supported workflow for **Chameleon 2.1** is a local, single-operator text
-benchmark. Run the dashboard or CLI from a tested Git checkout, use a local
-OpenAI-compatible endpoint and keep the project on persistent storage. Both
-interfaces use the same questions, reviewed variants, saved responses and score.
-There is no account system. Keep the dashboard on a trusted machine.
+Chameleon supports **six local benchmark types** in the dashboard and CLI.
+Use a trusted single-operator machine and keep projects on persistent storage.
+Each project fixes one input type and one reviewed transformation schedule.
+Questions, reviewed inputs, raw responses and scores are shared across interfaces.
 
 ## What to rely on
 
-| Area | Release evidence | Boundary |
+| Input | Tested local target | Scope |
 | --- | --- | --- |
-| Local text | Qwen2.5-0.5B-Instruct on llama.cpp CPU, CLI and Chromium. Multiple choice, literal reference answers, pause and recovery, Markdown and PDF exports. | Test a new model with **Check connection**. A model may generate unusable rewrites or ignore the requested answer format. |
-| Packaging | Installed wheel, Linux Docker dashboard, native Python tests on Linux, Windows and macOS. | Use Python 3.11 or 3.12 for a new installation. Desktop Docker variants and other browsers need their own validation. |
-| Images | SmolVLM-256M receives six images with controlled brightness changes. | Preview. Two solid colors exercise the transport and scoring only. Inspect raw answers and model format compliance. |
-| Time series and sensors | Qwen receives complete numeric CSV tables. The checks independently verify the answer after transformation. | Preview. No real-time streams or native sensor model inference. |
-| Audio and video | Actual WAV and FFmpeg assets, transformations, review and adapter tests. | Preview pending a real audio or video model journey. |
-| Hosted providers | Offline SDK tests and a separate opt-in matrix for exact provider and model selections. | Confirm each specific route against a live account before relying on it. Skipped routes give no evidence of service availability. |
+| Text | Qwen2.5-0.5B-Instruct through llama.cpp | Multiple choice and literal reference answers. Review generated wording before scoring. |
+| Image | CLIP ViT-B/32 | Multiple-choice classification of a single still. A separate SmolVLM test records generative answers and output cutoffs. |
+| Audio | CLAP HTSAT unfused | Multiple-choice sound recognition, up to 10 seconds of PCM WAV mixed to mono at 48 kHz. |
+| Video | X-CLIP base patch32 | Multiple-choice recognition using eight frames across the full timeline. It ignores sound and can miss brief events. |
+| Time series | Qwen through llama.cpp | The question and complete numeric CSV are sent as text. |
+| Sensors | Qwen through llama.cpp | Recorded measurements and optional units. Live device control is outside this workflow. |
+
+[Start the local models](modalities.md#local-media-models) using the native Python installation.
+The three media classifiers rank a fixed set of choices. A generative model is required for
+free-form answers or rewriting question text. The web app has no account system.
+Keep it local. The optional media server listens on loopback and handles one prediction at a time.
+
+The test suite exercises Chromium on Linux, the Linux Docker dashboard, and
+native Python tests on Linux, Windows and macOS. Use Python 3.11 or 3.12 for the
+model server. Test other browsers, custom endpoints and every hosted provider/model
+combination on the intended setup. Hosted checks are opt-in and may incur charges.
 
 See [release verification](release-verification.md) for commands and the exact
 coverage in the two GitHub Actions workflows. A successful test run establishes

@@ -72,11 +72,6 @@ def cmd_settings(args):
             "scoring": {key: value for key, flag in (("aggregation", "aggregation"), ("weighting", "mu_weighting"), ("answer_policy", "answer_format"))
                         if (value := getattr(args, flag, None)) is not None} or None,
         }
-        if updates["target"]:
-            from chameleon.core.experiment import normalize_connection
-            from chameleon.preflight import validate_media_connection
-            target = normalize_connection(updates["target"], kernel.get_settings(project)["target"])
-            validate_media_connection(target, project.config.modality, project=project)
         if any(value is not None for value in updates.values()):
             kernel.configure(project, **updates, reset_variants=args.reset_variants)
             project = kernel.load_project(args.project)
