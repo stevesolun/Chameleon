@@ -125,6 +125,17 @@ class _RunLock:
             self.stream = None
             raise
 
+    def acquire_with_timeout(self, timeout):
+        """Bound contention retries to lock acquisition, before any journal I/O."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return self.acquire()
+            except RunBusyError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.01)
+
     def close(self):
         if self.stream is None:
             return
@@ -323,7 +334,12 @@ class RunJournal:
         else:
             self.directory.mkdir(parents=True, exist_ok=False)
         self.lock = _RunLock(self.directory / ".writer.lock")
-        self.lock.acquire()
+        if self.resume:
+            # History refreshes briefly take this same lock in run_status.
+            # The kernel already excludes other writers at the project level.
+            self.lock.acquire_with_timeout(.5)
+        else:
+            self.lock.acquire()
         try:
             if self.resume:
                 self._load_checkpoint(repair_tail=True)

@@ -14,7 +14,7 @@ from chameleon.models.providers import TargetAdapter
 from chameleon.operations import (continue_operation, list_operations, operation_events,
                                   operation_status, project_mutation, request_pause, start_operation, wait_operation,
                                   validate_continuation)
-from chameleon.runs import RunBusyError
+from chameleon.runs import RunBusyError, _RunLock
 from tests.test_kernel import questions, variants
 from tests import test_release_invariants as media_fixtures
 
@@ -158,6 +158,49 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertNotIn("PRIVATE", json.dumps(operation_events(self.project, paused["operation_id"])))
         self.assertNotIn("PRIVATE", json.dumps(self.kernel.run_events(self.project, paused["run_id"])))
+
+    def test_history_poll_during_resume_retries_only_the_failed_request(self):
+        calls = []
+
+        def answer(question, options):
+            calls.append(question)
+            if len(calls) == 2:
+                raise ConnectionError()
+            return "B"
+
+        paused = self.finished(start_operation(self.kernel, self.project, stage="evaluation", answer_fn=answer))
+        self.assertEqual(paused["status"], "paused")
+        run_id = paused["run_id"]
+        directory = Path(self.kernel.run_status(self.project, run_id)["run_directory"])
+        # Hold the same short-lived lock as run_status until the worker
+        # actually encounters it. No assumptions about thread scheduling.
+        probe = _RunLock(directory / ".writer.lock")
+        probe.acquire()
+        self.addCleanup(probe.close)
+        collided = threading.Event()
+        acquire = _RunLock.acquire
+
+        def observe_attempt(lock):
+            try:
+                acquire(lock)
+            except RunBusyError:
+                if lock.path == probe.path:
+                    collided.set()
+                raise
+
+        with patch.object(_RunLock, "acquire", observe_attempt):
+            resumed = start_operation(self.kernel, self.project, stage="evaluation",
+                                      resume_run_id=run_id, answer_fn=answer)
+            try:
+                self.assertTrue(collided.wait(5))
+            finally:
+                probe.close()
+            finished = self.finished(resumed)
+        self.assertEqual(finished["status"], "completed", finished)
+        self.assertEqual(finished["run_id"], run_id)
+        self.assertEqual(len(calls), 3)
+        self.assertNotEqual(calls[0], calls[1])
+        self.assertEqual(calls[1], calls[2])
 
     def test_pause_before_submission_defers_row_and_replay_has_no_indeterminate_request(self):
         calls = []

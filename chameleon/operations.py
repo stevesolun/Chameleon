@@ -101,15 +101,7 @@ def _paths(project, operation_id=None):
 @contextmanager
 def _state_lock(project):
     lock = _RunLock(_paths(project) / ".state.lock")
-    deadline = time.monotonic() + 2
-    while True:
-        try:
-            lock.acquire()
-            break
-        except RunBusyError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(.01)
+    lock.acquire_with_timeout(2)
     try:
         yield
     finally:
