@@ -992,9 +992,14 @@ def _preview_asset(st, project, value, modality, caption):
     elif modality == "audio":
         st.audio(path.read_bytes(), format="audio/wav")
     elif modality == "video":
-        st.video(path.read_bytes())
+        mime = {".mov": "video/quicktime", ".webm": "video/webm"}.get(path.suffix.lower(), "video/mp4")
+        data = path.read_bytes()
+        st.video(data, format=mime)
+        st.download_button(f"Download {caption.lower()}", data, file_name=path.name, mime=mime,
+                           on_click="ignore", help="Open the file in a local player if the browser cannot play it.")
     else:
-        st.dataframe(pd.read_csv(path).head(200), hide_index=True, use_container_width=True)
+        preview = pd.read_csv(path, dtype=str, keep_default_na=False, nrows=200)
+        st.dataframe(preview, hide_index=True, use_container_width=True)
         st.caption("Preview: first 200 rows. The evaluator reads the full asset within its size limit.")
 
 
@@ -1012,11 +1017,17 @@ def _experiment_controls(st, modality, prefix, current=None):
     saved = current.get("transform") or default_transform(modality)
     transform = st.selectbox("Asset distortion", names, index=names.index(saved) if saved in names else 0,
         format_func=lambda t: transforms[t]["label"], key=f"{prefix}_transform", disabled=axis == "question")
-    st.caption("μ=0 keeps the exact original. Joint sweeps use μ for both question and asset. μ=1 applies the configured maximum; semantic preservation still requires review.")
+    if axis == "question":
+        st.caption("Only the wording changes. The asset stays identical at every μ.")
+    else:
+        st.caption("μ=0 keeps the original. Each changed asset uses a seeded strength between 0.75 × μ and μ. Review each variant to confirm the answer still holds.")
+    numeric = modality in {"time_series", "sensor"}
+    if numeric:
+        st.caption("Set time_column to the first CSV column name, even when only the wording changes.")
     defaults = {name: spec["default"] for name, spec in transforms[transform].get("parameters", {}).items()}
     parameters = current.get("parameters") if transform == saved and current.get("parameters") else defaults
     raw = st.text_area("Asset distortion parameters (JSON)", json.dumps(parameters, indent=2),
-        key=f"{prefix}_parameters_{transform}", disabled=axis == "question")
+        key=f"{prefix}_parameters_{transform}", disabled=axis == "question" and not numeric)
     with st.expander("Parameter meanings and limits"):
         st.json(transforms[transform].get("parameters", {}))
     seed = st.number_input("Media transform seed", min_value=0, max_value=4294967295,
@@ -1503,7 +1514,7 @@ def main():
             elif input_method == "Paste CSV":
                 pasted_key = f"questions_csv_reset{setup_epoch}" if setup_epoch else "questions_csv"
                 pasted = st.text_area("Paste your questions CSV", value=st.session_state.get("questions_csv", ""), height=180, key=pasted_key,
-                    help="Use the same columns as the downloadable template. Your data stays local until you run generation or evaluation.")
+                    help="Use the template columns. A connection check can send a sample input to the selected endpoint before generation or evaluation.")
                 if setup_epoch:
                     st.session_state["questions_csv"] = pasted
                 uploaded = io.StringIO(pasted) if pasted.strip() else None
@@ -1570,7 +1581,7 @@ def main():
                 new_target = normalize_connection({"provider": create_provider, "model": model, "base_url": create_url})
                 if local_preset == "media":
                     media_preset_model(modality, model, create_url)
-                    st.code('python -m pip install ".[ui,local-media]"\n' + media_server_command(modality, create_url), language="bash")
+                    st.code('python -m pip install "chameleon-eval[ui,local-media]"\n' + media_server_command(modality, create_url), language="bash")
                 validate_media_connection(new_target, modality, frame.question_type if frame is not None else ())
                 new_generator = normalize_connection(new_generator, generator=True)
             except ValueError as exc:

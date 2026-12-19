@@ -146,6 +146,11 @@ def _read_asset(assets, modality, limit):
     elif modality == "video":
         mime = _VIDEO_TYPES.get(suffix)
         valid = data[4:8] == b"ftyp" if suffix in (".mp4", ".mov") else data.startswith(b"\x1aE\xdf\xa3")
+        if suffix == ".mov" and not valid:
+            from chameleon.media.decoding import validate_legacy_mov
+
+            validate_legacy_mov(data)
+            valid = True
         if not mime or not valid:
             raise ValueError("Video transport requires an MP4, MOV, or WebM file with matching contents.")
     else:

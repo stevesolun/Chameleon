@@ -1,0 +1,539 @@
+{
+  "source": "https://github.com/stevesolun/Chameleon/actions/runs/50525343012",
+  "commit": "296a4425062b84a890cfaf81388859bddb14e770",
+  "wheel_sha256": "a33809ec4856413f72547017cc8927162afa661d676211c75bbf10b3b02ae313",
+  "score_scale": [
+    0,
+    100
+  ],
+  "levels": [
+    0,
+    0.5,
+    1
+  ],
+  "text": {
+    "model": "Qwen2.5-0.5B-Instruct-Q8_0",
+    "run_id": "20261219T184627888730Z-3c137ad7",
+    "correct": 10,
+    "answers": 15,
+    "score": 66.66666666666666,
+    "by_level": [
+      {
+        "mu": 0,
+        "accuracy": 0.6666666666666666,
+        "correct": 2,
+        "completed": 3
+      },
+      {
+        "mu": 0.5,
+        "accuracy": 0.6666666666666666,
+        "correct": 4,
+        "completed": 6
+      },
+      {
+        "mu": 1,
+        "accuracy": 0.6666666666666666,
+        "correct": 4,
+        "completed": 6
+      }
+    ],
+    "retained_rewrites": 3,
+    "reviewer_repairs": 9
+  },
+  "time_series": {
+    "run_id": "20261219T184723500925Z-ce5eae62",
+    "model": "chameleon-ci",
+    "modality": "time_series",
+    "mu": [
+      0,
+      0.5,
+      1
+    ],
+    "transport": "complete-csv-text",
+    "target_responses": 3,
+    "usage": {
+      "input_tokens": 463,
+      "output_tokens": 12,
+      "total_tokens": 475
+    },
+    "correct": 1,
+    "accuracy_by_mu": {
+      "0.0": 1,
+      "0.5": 0,
+      "1.0": 0
+    },
+    "score": 33.333333333333336,
+    "reviewed_invariant": "The unique maximum temperature occurs at time 1.",
+    "checked_tables": {
+      "0.0": {
+        "asset_sha256": "fa47fd0476fb14a694910cbcaadabf26c64c9206b78e69374309155d19af1d15",
+        "signals": [
+          [
+            8
+          ],
+          [
+            28
+          ],
+          [
+            12
+          ]
+        ]
+      },
+      "0.5": {
+        "asset_sha256": "f54d133122ed0bb2c77b524c87ee812d3647a9233bdbdee6670bb96ea4b5b27a",
+        "signals": [
+          [
+            7.9049808473399805
+          ],
+          [
+            28.125356273760943
+          ],
+          [
+            12.11266826851938
+          ]
+        ]
+      },
+      "1.0": {
+        "asset_sha256": "5e4f419be73215595057c58bfaf1b5dcc39a50009b1b31c233f7e47c65837069",
+        "signals": [
+          [
+            7.809961694679962
+          ],
+          [
+            28.25071254752189
+          ],
+          [
+            12.22533653703876
+          ]
+        ]
+      }
+    },
+    "reports": {
+      "markdown_sha256": "dcb4d4e70ff15a03de221ddd4d286e1bc7e19bc1f717da3ea0ed3b64f2e4be4a",
+      "pdf_sha256": "cff0d05171543765bd979ef18585dd9f5dd0a657fe0d5870987fe6cbcefcd41f",
+      "pdf_pages": 2,
+      "score": 33.33333333333333,
+      "model": "chameleon-ci"
+    },
+    "results_sha256": "023d4c12368ad4b12425f343933d52c632b23f33ba402f122a60920ee0612a11",
+    "verified": true
+  },
+  "sensor": {
+    "run_id": "20261219T184725065804Z-0814f7bc",
+    "model": "chameleon-ci",
+    "modality": "sensor",
+    "mu": [
+      0,
+      0.5,
+      1
+    ],
+    "transport": "complete-csv-text",
+    "target_responses": 3,
+    "usage": {
+      "input_tokens": 589,
+      "output_tokens": 6,
+      "total_tokens": 595
+    },
+    "correct": 3,
+    "accuracy_by_mu": {
+      "0.0": 1,
+      "0.5": 1,
+      "1.0": 1
+    },
+    "score": 100,
+    "reviewed_invariant": "At all three timestamps the left reading exceeds the right reading.",
+    "checked_tables": {
+      "0.0": {
+        "asset_sha256": "29d929957e90a0e545b9cae7d2dd6a0b5681e20d926d74aa188f64c37f1bdd3d",
+        "signals": [
+          [
+            42,
+            9
+          ],
+          [
+            55,
+            6
+          ],
+          [
+            48,
+            10
+          ]
+        ]
+      },
+      "0.5": {
+        "asset_sha256": "dacb44d3246e83ba077085a56d81cfbb5b461dd1c1b0f05efd47b9a7a313537b",
+        "signals": [
+          [
+            41.813355235846394,
+            9.044770097771766
+          ],
+          [
+            55.22131267030593,
+            5.965861958915585
+          ],
+          [
+            47.806508410735304,
+            9.996376632384939
+          ]
+        ]
+      },
+      "1.0": {
+        "asset_sha256": "e2415aac70578658052bf4edca9ceaa947c29fe21dd385e2bcc567e6bc780a25",
+        "signals": [
+          [
+            41.62671047169278,
+            9.089540195543531
+          ],
+          [
+            55.442625340611855,
+            5.931723917831168
+          ],
+          [
+            47.61301682147061,
+            9.992753264769878
+          ]
+        ]
+      }
+    },
+    "reports": {
+      "markdown_sha256": "1ec2b012520f125c8c561d829a74f1b6be6bfb4878e1b9b539f61d31318516fa",
+      "pdf_sha256": "6cccec12601940c7df88d471c93c7d6b478962665882c67e2b497efa1132236f",
+      "pdf_pages": 2,
+      "score": 100,
+      "model": "chameleon-ci"
+    },
+    "results_sha256": "499c1d5fe2fc23a394806e33e818ca5fd2fd8a219d67c3d81c7bb3a603f398e5",
+    "verified": true
+  },
+  "image": {
+    "model": "openai/clip-vit-base-patch32",
+    "modality": "image",
+    "target_responses": 6,
+    "correct": 6,
+    "score": 100,
+    "verified": true,
+    "run_id": "20261219T184658902187Z-2122ddf4",
+    "resume_count": 1,
+    "transport": "complete-image-file",
+    "mu": [
+      0,
+      0.5,
+      1
+    ],
+    "accuracy_by_mu": [
+      1,
+      1,
+      1
+    ],
+    "responses": [
+      {
+        "id": "item1",
+        "mu": 0,
+        "prediction": "A",
+        "answer": "A",
+        "is_correct": 1,
+        "asset_sha256": "ba7fc9794d3db90790d76cdf0b4faf0a1b66ff8acc685667ffb318c06e6d66b6",
+        "response_id": "chatcmpl-b5135eb3bc8e41a1bdfaf5916dce8425"
+      },
+      {
+        "id": "item1",
+        "mu": 0.5,
+        "prediction": "A",
+        "answer": "A",
+        "is_correct": 1,
+        "asset_sha256": "4159fb5a9ff8f79e42679a7ed54fbd4dce928826a7d9ef9a4496633e1d0bf53f",
+        "response_id": "chatcmpl-7a80df953cb84c2e8d34a09126f442f0"
+      },
+      {
+        "id": "item1",
+        "mu": 1,
+        "prediction": "A",
+        "answer": "A",
+        "is_correct": 1,
+        "asset_sha256": "57747a36929406c1e61b3b23e7d41725287dfa01431fda1030e0af3599734de6",
+        "response_id": "chatcmpl-cf51b4c1b8b74c3cb44bf80cde4979a5"
+      },
+      {
+        "id": "item2",
+        "mu": 0,
+        "prediction": "B",
+        "answer": "B",
+        "is_correct": 1,
+        "asset_sha256": "3c5a92cecb3f7b408eac12b8c09edad458f89e6f4bbc548391830068bdf88505",
+        "response_id": "chatcmpl-56d8ac65d91f4bbcb2c2eb99a4f7c582"
+      },
+      {
+        "id": "item2",
+        "mu": 0.5,
+        "prediction": "B",
+        "answer": "B",
+        "is_correct": 1,
+        "asset_sha256": "0a715c023ce6ab69aa8a98d572672088d230a389be3dc8392ccfab3c74270f34",
+        "response_id": "chatcmpl-6f931efc914541a1b66e56eb7ced4122"
+      },
+      {
+        "id": "item2",
+        "mu": 1,
+        "prediction": "B",
+        "answer": "B",
+        "is_correct": 1,
+        "asset_sha256": "e2378a965b808f207cd16ff0b87fef8c6ab7870052886d4f874e54a6267dac9e",
+        "response_id": "chatcmpl-ed5728de93d644758afbfa87393f2934"
+      }
+    ],
+    "results_sha256": "750666d790b2c01ac29cec7f2b90a3ee312479a281cbb2c6c14a45802e666164"
+  },
+  "audio": {
+    "model": "laion/clap-htsat-unfused",
+    "modality": "audio",
+    "target_responses": 6,
+    "correct": 6,
+    "score": 100,
+    "verified": true,
+    "run_id": "20261219T184640858813Z-f4ce8e50",
+    "resume_count": 1,
+    "transport": "complete-pcm-wav",
+    "mu": [
+      0,
+      0.5,
+      1
+    ],
+    "accuracy_by_mu": [
+      1,
+      1,
+      1
+    ],
+    "responses": [
+      {
+        "id": "item1",
+        "mu": 0,
+        "prediction": "A",
+        "answer": "A",
+        "is_correct": 1,
+        "asset_sha256": "0106820805800ce84e3175160e770def84c89f1892cf2ef07f3b498285480693",
+        "response_id": "chatcmpl-43f82afadf9346269c70fe162eff7e18"
+      },
+      {
+        "id": "item1",
+        "mu": 0.5,
+        "prediction": "A",
+        "answer": "A",
+        "is_correct": 1,
+        "asset_sha256": "ec6d03ff12608d80fbf93910ebcf8cb838447c11af3d02666bf517756a7b2a5a",
+        "response_id": "chatcmpl-a93360a8c5564165aa2752cdd2b69489"
+      },
+      {
+        "id": "item1",
+        "mu": 1,
+        "prediction": "A",
+        "answer": "A",
+        "is_correct": 1,
+        "asset_sha256": "4cbf8f2669c65b0f95fd55f383f2a22b2ecc8f0ac1e717cdb696d24bbde26b10",
+        "response_id": "chatcmpl-01826ee9bd1a489aaa63e0a6d154964b"
+      },
+      {
+        "id": "item2",
+        "mu": 0,
+        "prediction": "B",
+        "answer": "B",
+        "is_correct": 1,
+        "asset_sha256": "f6fa2d712ce9c8f5e5b29768db0a6b7eb47d69fdf614a6720a8724c0b52e2dba",
+        "response_id": "chatcmpl-1a44a632511b418888f64e33c60ee41c"
+      },
+      {
+        "id": "item2",
+        "mu": 0.5,
+        "prediction": "B",
+        "answer": "B",
+        "is_correct": 1,
+        "asset_sha256": "90e70f1a00239de825db795f87bf5c0efc59c800cf37e5b8bc7c9e0b6b4f7cb2",
+        "response_id": "chatcmpl-3baf6f5990414202bec9c5b9ced9cbb2"
+      },
+      {
+        "id": "item2",
+        "mu": 1,
+        "prediction": "B",
+        "answer": "B",
+        "is_correct": 1,
+        "asset_sha256": "ed5d1fd46d85c620b0801a70be4a33a85deb6f96ee5dc40e29066f5b996842cf",
+        "response_id": "chatcmpl-c158e0e5765f431c8cf9f02a7a87a5be"
+      }
+    ],
+    "results_sha256": "c7d5d3305fa6bdc830411da8d74a76995555d5d563521b48a70e6d90ea239fc5"
+  },
+  "video": {
+    "model": "microsoft/xclip-base-patch32",
+    "modality": "video",
+    "target_responses": 6,
+    "correct": 6,
+    "score": 100,
+    "verified": true,
+    "run_id": "20261219T184618774716Z-a0a69ad1",
+    "resume_count": 1,
+    "transport": "complete-video-file",
+    "mu": [
+      0,
+      0.5,
+      1
+    ],
+    "accuracy_by_mu": [
+      1,
+      1,
+      1
+    ],
+    "responses": [
+      {
+        "id": "item1",
+        "mu": 0,
+        "prediction": "A",
+        "answer": "A",
+        "is_correct": 1,
+        "asset_sha256": "9f120446054f2307294176676c2bf278edfecc82b95847a30a2d57c4baf009b6",
+        "response_id": "chatcmpl-f68ed55bde26406eb01d8015e0a0f4df"
+      },
+      {
+        "id": "item1",
+        "mu": 0.5,
+        "prediction": "A",
+        "answer": "A",
+        "is_correct": 1,
+        "asset_sha256": "e1afee72610422f9f012c60efade26655d9efa4033978111012b6fba2f0236ea",
+        "response_id": "chatcmpl-077e845eb7244c67a4e9e92c70115d4a"
+      },
+      {
+        "id": "item1",
+        "mu": 1,
+        "prediction": "A",
+        "answer": "A",
+        "is_correct": 1,
+        "asset_sha256": "0f0a35a3394f4c0270d9ede16b472233ded94ed2c8874b8f5a3b7be493fe9d0a",
+        "response_id": "chatcmpl-96d249d7341d4e6b96bc373d368c6972"
+      },
+      {
+        "id": "item2",
+        "mu": 0,
+        "prediction": "B",
+        "answer": "B",
+        "is_correct": 1,
+        "asset_sha256": "e6772962acc4cf5a3fe6dc61f368bd29c84b5f21ec65f0348c2952e68c254e39",
+        "response_id": "chatcmpl-950b2c0f89a94bd190ed0545681f8a9f"
+      },
+      {
+        "id": "item2",
+        "mu": 0.5,
+        "prediction": "B",
+        "answer": "B",
+        "is_correct": 1,
+        "asset_sha256": "7eb4166037a67bf9aa9dc9f29dd5f5f3f5877142c164231b4042fac9104a9222",
+        "response_id": "chatcmpl-2190d4176b144c72aa8538adae9e0489"
+      },
+      {
+        "id": "item2",
+        "mu": 1,
+        "prediction": "B",
+        "answer": "B",
+        "is_correct": 1,
+        "asset_sha256": "52639eb8c0d3454e8660a8cd6697df2f6a5bcc7defada2826e1c2d11082ea5c0",
+        "response_id": "chatcmpl-5fac9d929dc94cd3bc23cd8c937d25be"
+      }
+    ],
+    "results_sha256": "dfb7b4133dd3084953bdc3fa3c0d5980b1db2ce23f460f5d2a2b0d3e57a51fed"
+  },
+  "generative_image_control": {
+    "model": "ggml-org/SmolVLM-256M-Instruct-GGUF",
+    "run_id": "20261219T184729442939Z-8c6c9e44",
+    "accuracy_by_mu": [
+      0,
+      0,
+      0
+    ],
+    "responses": [
+      {
+        "id": "tile1",
+        "mu": 0,
+        "outcome": "invalid_answer",
+        "parse_status": "unrecognized_response",
+        "output_tokens": 32,
+        "at_cap": true,
+        "finish_reason": "length",
+        "output_limited": true,
+        "color_mentions": [
+          "red"
+        ],
+        "excerpt": " The image is a red background with no other objects or text. The color is bright and vivid, making it easy to distingui"
+      },
+      {
+        "id": "tile1",
+        "mu": 0.5,
+        "outcome": "invalid_answer",
+        "parse_status": "unrecognized_response",
+        "output_tokens": 32,
+        "at_cap": true,
+        "finish_reason": "length",
+        "output_limited": true,
+        "color_mentions": [
+          "red"
+        ],
+        "excerpt": " The image is a red background with no other objects or text. The color is bright and vivid, making it easy to distingui"
+      },
+      {
+        "id": "tile1",
+        "mu": 1,
+        "outcome": "invalid_answer",
+        "parse_status": "unrecognized_response",
+        "output_tokens": 11,
+        "at_cap": false,
+        "finish_reason": "stop",
+        "output_limited": false,
+        "color_mentions": [
+          "red"
+        ],
+        "excerpt": " The image is a square with a red background."
+      },
+      {
+        "id": "tile2",
+        "mu": 0,
+        "outcome": "invalid_answer",
+        "parse_status": "unrecognized_response",
+        "output_tokens": 32,
+        "at_cap": true,
+        "finish_reason": "length",
+        "output_limited": true,
+        "color_mentions": [
+          "blue"
+        ],
+        "excerpt": " The image is a blue background with no other objects or text. The color is bright and vivid, making it easy to distingu"
+      },
+      {
+        "id": "tile2",
+        "mu": 0.5,
+        "outcome": "invalid_answer",
+        "parse_status": "unrecognized_response",
+        "output_tokens": 32,
+        "at_cap": true,
+        "finish_reason": "length",
+        "output_limited": true,
+        "color_mentions": [
+          "blue"
+        ],
+        "excerpt": " The image is a blue background with no other objects or text. The color is a solid blue, and there are no gradients or "
+      },
+      {
+        "id": "tile2",
+        "mu": 1,
+        "outcome": "invalid_answer",
+        "parse_status": "unrecognized_response",
+        "output_tokens": 32,
+        "at_cap": true,
+        "finish_reason": "length",
+        "output_limited": true,
+        "color_mentions": [
+          "blue"
+        ],
+        "excerpt": " The image is a blue background with no other objects or text. The color is a deep blue, which is a deep blue color that"
+      }
+    ],
+    "correct": 0,
+    "invalid": 6
+  }
+}

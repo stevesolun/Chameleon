@@ -10,13 +10,14 @@ import wave
 
 import numpy as np
 
-from chameleon.media.transforms import _image
+from chameleon.media.transforms import _display_rgb, _image
 
 
 MAX_BYTES = 8 * 1024 * 1024
 SAMPLE_RATE = 48_000
 FRAME_COUNT = 8
 FRAME_SIZE = 224
+_LEGACY_MOV_ATOMS = (b"moov", b"mdat", b"wide", b"free")
 
 
 def _mono(data):
@@ -67,7 +68,7 @@ def _frame_indices(info):
 def _video(data):
     # A seekable file is required for MP4 files with a trailing index. Explicit
     # demuxers avoid interpreting uploaded text as playlists or network URLs.
-    if data[4:8] == b"ftyp" or data[4:8] in (b"moov", b"mdat", b"wide", b"free"):
+    if data[4:8] == b"ftyp" or data[4:8] in _LEGACY_MOV_ATOMS:
         demuxer = "mov"
     elif data.startswith(b"\x1aE\xdf\xa3"):
         demuxer = "matroska"
@@ -108,6 +109,14 @@ def _video(data):
     return [by_index[index] for index in indices], indices
 
 
+def validate_legacy_mov(data):
+    """A leading QuickTime atom alone is not a reliable format signature."""
+    if data[4:8] not in _LEGACY_MOV_ATOMS:
+        raise ValueError("Expected a QuickTime MOV file.")
+    # Verify the exact transport bytes with the restricted MOV demuxer.
+    _video(data)
+
+
 def decode_asset(modality: str, data: bytes):
     """Return the complete model input and any frame indices, with no random cropping."""
     if not isinstance(data, bytes) or not 0 < len(data) <= MAX_BYTES:
@@ -121,11 +130,5 @@ def decode_asset(modality: str, data: bytes):
             image = _image(io.BytesIO(data))
         except (OSError, SyntaxError) as exc:
             raise ValueError("Could not open the image. Use PNG, JPEG or WebP.") from exc
-        if image.mode == "RGBA":
-            from PIL import Image
-
-            background = Image.new("RGB", image.size, "white")
-            background.paste(image, mask=image.getchannel("A"))
-            image = background
-        return image, None
+        return _display_rgb(image), None
     raise ValueError("Choose image, audio or video for the local media server.")

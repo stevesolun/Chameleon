@@ -6,6 +6,7 @@ from pathlib import Path
 import pandas as pd
 
 from chameleon.core.datasets import load_original_files
+from chameleon.core.experiment import INPUT_FIELDS, REVIEW_FIELDS
 
 MAX_ASSET_BYTES = 512 * 1024 * 1024
 
@@ -77,5 +78,10 @@ def atomic_csv(path, data):
 
 
 def read_variants(path):
-    return pd.read_csv(path, dtype={"question_id": str, "distortion_id": str},
-                       keep_default_na=False, float_precision="round_trip")
+    """Read a checkpoint or review export without reinterpreting literal inputs."""
+    # A reference like "001" or "1e3" can be the only answer in the file.
+    # Preserve all review-bound strings, but keep the grid and trial indices numeric.
+    fields = (*INPUT_FIELDS, *REVIEW_FIELDS, "generator_provider", "generator_model",
+              "question_origin", "raw_model_answer", "target_model_answer")
+    literals = {key: str for key in fields if key not in ("miu", "question_mu", "media_mu", "trial_index")}
+    return pd.read_csv(path, dtype=literals, keep_default_na=False, float_precision="round_trip")

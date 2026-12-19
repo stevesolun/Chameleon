@@ -111,9 +111,22 @@ def _image(path):
                     raise ValueError("Images must not exceed 40 million pixels.")
                 # Preserve displayed EXIF orientation before reporting dimensions.
                 from PIL import ImageOps
-                return ImageOps.exif_transpose(source).convert("RGBA" if "A" in source.getbands() else "RGB")
+                # PNG tRNS can encode transparency without an explicit alpha band.
+                has_alpha = "A" in source.getbands() or "transparency" in source.info
+                return ImageOps.exif_transpose(source).convert("RGBA" if has_alpha else "RGB")
     except (Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
         raise ValueError("Images must not exceed 40 million pixels.") from exc
+
+
+def _display_rgb(image):
+    """Compare transformed pixels on the same white background used by CLIP."""
+    if image.mode == "RGB":
+        return image
+    from PIL import Image
+
+    background = Image.new("RGB", image.size, "white")
+    background.paste(image, mask=image.getchannel("A"))
+    return background
 
 
 def _audio(path):
@@ -257,8 +270,15 @@ def transform_asset(source, destination, modality, transform, mu, seed, paramete
         if modality == "image":
             from PIL import ImageChops, ImageEnhance, ImageFilter
             image = _image(source)
-            changed = image.filter(ImageFilter.GaussianBlur(parameters["max_radius"] * strength)) if transform == "blur" else ImageEnhance.Brightness(image).enhance(1 - parameters["max_change"] * strength)
-            if ImageChops.difference(image.convert("RGB"), changed.convert("RGB")).getbbox() is None:
+            if transform == "blur":
+                # Premultiply alpha so hidden colors cannot bleed across edges.
+                pixels = image.convert("RGBa") if image.mode == "RGBA" else image
+                changed = pixels.filter(ImageFilter.GaussianBlur(parameters["max_radius"] * strength))
+                if changed.mode == "RGBa":
+                    changed = changed.convert("RGBA")
+            else:
+                changed = ImageEnhance.Brightness(image).enhance(1 - parameters["max_change"] * strength)
+            if ImageChops.difference(_display_rgb(image), _display_rgb(changed)).getbbox() is None:
                 raise ValueError("This transform did not change image pixels. Choose another transform or stronger parameters.")
             changed.save(destination, format="PNG")
             metadata = {"width": image.width, "height": image.height}

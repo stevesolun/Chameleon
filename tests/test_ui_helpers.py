@@ -12,6 +12,39 @@ from chameleon.ui import create_benchmark_project, validate_reviewed_variants
 
 
 class TestUIInputs(unittest.TestCase):
+    def test_numeric_preview_keeps_index_labels_and_decimal_precision(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from chameleon.ui import _preview_asset
+
+        with tempfile.TemporaryDirectory() as root:
+            project = SimpleNamespace(project_dir=Path(root))
+            table = Path(root) / "measurements.csv"
+            table.write_text("timestamp,x\n001,9007199254740993.0\nNA,2.00\nNULL,1e3\n" +
+                             "".join(f"{i},4\n" for i in range(3, 205)), encoding="utf-8")
+            for modality in ("time_series", "sensor"):
+                st = Mock()
+                _preview_asset(st, project, table.name, modality, "Original asset")
+                frame = st.dataframe.call_args.args[0]
+                self.assertEqual(len(frame), 200)
+                self.assertEqual(frame.timestamp[:3].tolist(), ["001", "NA", "NULL"])
+                self.assertEqual(frame.x[:3].tolist(), ["9007199254740993.0", "2.00", "1e3"])
+
+    def test_review_uses_the_original_video_container_and_offers_the_file(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from chameleon.ui import _preview_asset
+
+        with tempfile.TemporaryDirectory() as root:
+            project = SimpleNamespace(project_dir=Path(root))
+            for name, mime in (("a.MOV", "video/quicktime"), ("b.webm", "video/webm"), ("c.mp4", "video/mp4")):
+                st = Mock()
+                (Path(root) / name).write_bytes(b"fixture")
+                _preview_asset(st, project, name, "video", "Presented asset")
+                st.video.assert_called_once_with(b"fixture", format=mime)
+                self.assertEqual(st.download_button.call_args.kwargs["file_name"], name)
+                self.assertEqual(st.download_button.call_args.kwargs["mime"], mime)
+
     def test_launch_table_preserves_literal_references_and_asset_paths(self):
         from chameleon.ui import _launch_questions
         from chameleon.core.datasets import questions_document

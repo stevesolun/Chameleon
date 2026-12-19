@@ -299,15 +299,17 @@ def cmd_init_noninteractive(args):
         print(f"Local multiple-choice target {model} at {base_url}")
         print("Start it separately with " + media_server_command(modality, base_url))
     print("\nNext steps")
-    for command in ("validate", "doctor", "distort"):
+    for command in ("validate", "doctor", "settings", "distort", "review"):
         print(f"  {project_command(command, name, projects_dir)}")
+    print("Check that each variant preserves the correct answer. Record approval in the dashboard")
+    print("or use review --approve with selected IDs, --reviewer and --reason.")
     print(f"  {project_command('ui', None, projects_dir)}")
+    print("After review")
     print(f"  {project_command('evaluate', name, projects_dir)}")
     if mode == "batch":
         print(f"  {project_command('analyze', name, projects_dir)}")
-    print(f"  {project_command('settings', name, projects_dir)}")
-    print(f"  {project_command('review', name, projects_dir)}")
-    print("Review variants in the terminal or interface before evaluating the model.")
+    else:
+        print(f"  {project_command('report', name, projects_dir)}")
     return 0
 
 
@@ -477,7 +479,10 @@ def cmd_doctor(args):
         ("Local interface", ("streamlit",), "ui"),
     ]
     if not is_demo:
-        for role, selected in (("Model evaluation", provider), ("Paraphrase generation", generator)):
+        roles = [("Model evaluation", provider)]
+        if not media_only:
+            roles.append(("Paraphrase generation", generator))
+        for role, selected in roles:
             if PROVIDER_SPECS[selected]["adapter"] == "litellm":
                 module, extra = "litellm", "providers"
             else:

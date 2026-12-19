@@ -1,16 +1,53 @@
 # Chameleon
 
-Chameleon benchmarks whether a model keeps answering correctly when the presentation of the same task changes. Start with your questions and known answers: multiple-choice questions have fixed choices, while reference-answer questions have a literal expected response. Vary the wording, the accompanying media, or both. Review that each variant still has the same correct answer, then evaluate your model and inspect one **Chameleon Score from 0 to 100**, its uncertainty and the individual failures.
+**Does a model still get the answer right when only the input changes?** Chameleon tests that question across text, images, audio, video, time series and recorded sensor data. Run a benchmark in the **dashboard**, **CLI** or **Python API**. Each project uses one input type and one answer key. You can switch interfaces without losing the review, checkpoints or results.
 
-The same kernel powers the **browser dashboard, CLI and Python API**. Executable modules cover **text, images, audio, video, time series and sensor tables**. Use an existing model server or start Chameleon's optional CPU server for multiple-choice image, audio and video tasks. Each project pairs a question with one input type.
+For example, a temperature series peaks at second 1. After two small changes to the measurements, the peak still occurs at second 1. In our local test, Qwen answered correctly on the original and missed both variants. Chameleon shows the three responses and scores the run **33.33/100**.
 
-**Inspect a real run** · [Markdown report](docs/example-report.md) · [PDF report](docs/example-report.pdf) · [All 15 responses](docs/example-results.csv) · [Score JSON](docs/example-score.json) · [Verification record](docs/example-evidence.json)
+[Try all six inputs](#try-all-six-inputs) · [Run results](docs/multimodal-walkthrough.md) · [Scoring](docs/scoring.md) · [Resume a run](docs/run-management.md) · [Model support](docs/general-availability.md)
 
-Qwen2.5-0.5B-Instruct ran locally through llama.cpp with 676 MB of weights. It answered the capital and planet questions correctly every time and missed all five versions of the arithmetic question. The result was **66.67/100** at each μ and overall. Three questions are enough to check the software but too few to rank models. The CSV identifies which rewrites came from the generator and which a reviewer supplied. Read [how the score works](docs/scoring.md) and [how to resume a run or estimate costs](docs/run-management.md).
+## Try all six inputs
 
-**Local benchmarks** · [Try a real media model](#run-a-media-benchmark) · [Choose a model for each input](docs/general-availability.md) · [Check how each modality is tested](docs/release-verification.md)
+Use a fresh Python 3.11 or 3.12 virtual environment. Install [chameleon-eval from PyPI](https://pypi.org/project/chameleon-eval/) and open the dashboard.
+
+```bash
+python -m pip install "chameleon-eval[ui]"
+chameleon modules
+chameleon ui
+```
+
+[Get the six example datasets](docs/chameleon-inputs.zip) and extract the ZIP into a folder named `inputs`. Choose one folder below. Upload its `questions.csv` and, for non-text projects, the files beside it. The ZIP contains original inputs and answer keys. You supply the model and review the changes.
+
+| Folder | Example task | What changes | Local target we tested |
+| --- | --- | --- | --- |
+| `text` | Answer three arithmetic, geography and science questions | Reword the question | Qwen2.5-0.5B-Instruct |
+| `image` | Identify a red or blue tile | Reduce brightness | CLIP ViT-B/32 |
+| `audio` | Distinguish a 440 Hz tone from static | Reduce gain | CLAP HTSAT |
+| `video` | Identify the moving square’s color | Reduce brightness | X-CLIP base |
+| `time_series` | Find the time of peak temperature | Perturb signal values | Qwen2.5-0.5B-Instruct |
+| `sensor` | Find which light sensor reads higher at every sample | Perturb both signals | Qwen2.5-0.5B-Instruct |
+
+**Start with images.** In a second terminal with the same environment, install the media extras and start the CPU server. The first start downloads the model. Wait for the server on port 8090.
+
+```bash
+python -m pip install "chameleon-eval[ui,local-media]"
+python -m chameleon.media.server --modality image
+```
+
+1. Choose **Images**, upload `inputs/image/questions.csv` and both PNGs, and select **Local / OpenAI-compatible** then **Chameleon local media**.
+2. Choose **Asset only**, **Reduced brightness**, μ values `0,0.5,1`, seed `7` and one variant per nonzero level. Two originals plus four variants make six scored requests.
+3. Create the project. In **Distortion & review**, generate the variants. Check that the color of each tile survives dimming, then record your review.
+4. In **Evaluate**, test the connection, confirm the destination and run the benchmark. Open **Results** to verify the saved run and download its Markdown, PDF and CSV evidence.
+
+[Repeat this experiment from the CLI](docs/multimodal-walkthrough.md#run-the-image-example) or [start a text project](#run-a-text-benchmark-in-the-terminal). The three local media classifiers rank two to eight choices. For video, install FFmpeg and FFprobe. X-CLIP reads eight frames and ignores audio. Text and numeric projects use a separate text model. Numeric inputs reach it as complete CSV text.
+
+**Inspect a saved text run** · [Markdown](docs/example-report.md) · [PDF](docs/example-report.pdf) · [All 15 responses](docs/example-results.csv) · [Score JSON](docs/example-score.json) · [Verification record](docs/example-evidence.json)
+
+In this earlier example, Qwen2.5-0.5B-Instruct ran locally through llama.cpp with 676 MB of weights. It answered the capital and planet questions correctly every time and missed all five versions of the arithmetic question. The score was **66.67/100**. The CSV identifies generator rewrites and reviewer corrections. This sample is too small to rank models.
 
 ## Start the dashboard
+
+If you prefer a source checkout, use the launcher below.
 
 ```bash
 git clone https://github.com/stevesolun/Chameleon.git
@@ -43,7 +80,7 @@ Setup drafts and uploads survive browser and server restarts. The sidebar's opti
 | Setting | Meaning |
 | --- | --- |
 | μ grid | Values from 0 to 1, including the unchanged baseline at 0. Use a preset or enter a custom grid. |
-| Variants per level | N rewrites or transformed assets per question at each nonzero μ. Default N = 10; any positive integer is accepted. Baseline runs once per question. |
+| Variants per level | N rewrites or transformed assets per question at each nonzero μ. The standard default is 10. The Chameleon local media preset starts at 1. Any positive integer is accepted. Baseline runs once per question. |
 | Axis | `question` changes wording; `media` changes the asset; `joint` changes both at the same μ. Text uses `question`. |
 | Transform and parameters | The modality-specific operation and its severity limit. Media variants sample a seeded effective strength from 0.75 × μ to μ; the exact strength is recorded. |
 | Seed | Reproducibility for local random media transformations. Hosted model generation is not made deterministic by this seed. |
@@ -56,7 +93,7 @@ In **Distortion & review**, generate variants or import prepared ones, compare e
 
 ![Actual Chameleon dashboard showing the saved score, coverage, usage and cost](docs/images/dashboard-results.png)
 
-The browser test used a two-choice arithmetic question with **μ = 0 and 1, N = 2**. In this run Qwen missed the original and got one of two rewrites right. The level accuracies were 0% and 50%, so equal weighting gave **25.0/100**. Reopening that exact run in the CLI returned the same score and identical Markdown without sending any new model requests. The three-question example above uses different inputs.
+The browser test pictured above used a two-choice arithmetic question with **μ = 0 and 1, N = 2**. In this run Qwen missed the original and got one of two rewrites right. The level accuracies were 0% and 50%, so equal weighting gave **25.0/100**. Reopening that exact run in the CLI returned the same score and identical Markdown without sending any new model requests. The three-question example above uses different inputs.
 
 ## Install the CLI
 
@@ -144,7 +181,7 @@ questions with `questions -p NAME --json`; project question export is read-only.
 
 ### 2. Create and inspect the experiment
 
-Set `MODEL_ID` to the exact model ID available in your account. The example uses OpenAI; other providers are listed below. Use a configured environment variable or project `.env` for credentials. To use encrypted storage, run `chameleon keys set --provider openai` and add `--vault` to the connection, generation and evaluation commands below. See [key storage and priority](docs/storage.md#credential-priority-and-backups).
+Set `MODEL_ID` to the exact model ID available in your account. The example uses OpenAI and may incur charges. For local examples see the [walkthrough](docs/multimodal-walkthrough.md). Use a configured environment variable or project `.env` for credentials. To use encrypted storage, run `chameleon keys set --provider openai` and add `--vault` to the connection, generation and evaluation commands below. See [key storage and priority](docs/storage.md#credential-priority-and-backups).
 
 ```bash
 chameleon validate --data questions.csv
@@ -157,7 +194,7 @@ chameleon doctor -p first-run
 
 `--mu` and the original `--miu` spelling are aliases. Lists, ranges such as `0-1:0.1`, and seeded random grids such as `--mu random:1000 --mu-seed 42` are accepted. The baseline is added if omitted. `--variants`, `--n` and `-N` alias `--distortions-per-question`.
 
-New projects default to **ten nonzero μ levels (0.1 through 1.0), plus μ=0, and N=10**. Total target requests per model are `questions × (1 + nonzero_levels × N)`: 100 questions with the defaults require **10,100 responses**. The explicit example above uses two variants at four nonzero levels, so its two questions require 18 responses. Generation requests are additional. The quick preset remains an explicit smaller option.
+The standard setup defaults to **ten nonzero μ levels (0.1 through 1.0), plus μ=0, and N=10**. Total target requests per model are `questions × (1 + nonzero_levels × N)`: 100 questions with the defaults require **10,100 responses**. The explicit example above uses two variants at four nonzero levels, so its two questions require 18 responses. Generation requests are additional. The quick preset remains an explicit smaller option.
 
 Inspect or change the same settings used by the dashboard:
 
@@ -246,10 +283,12 @@ Use `image`, `audio` or `video`. The first start downloads the selected model we
 
 ```bash
 python -m scripts.release_media --modality audio --root trial
+chameleon --projects-dir trial/evidence/audio/projects runs -p media-check
+chameleon --projects-dir trial/evidence/audio/projects report -p media-check --markdown --pdf
 chameleon ui --projects-dir trial/evidence/audio/projects
 ```
 
-Select **media-check** and open **Results**. Use a fresh root to repeat the check. For images or video, replace `audio` in both commands and the project path, and restart the model server for that modality. [Model inputs, limits and replay instructions](docs/modalities.md#local-media-models) explain how the targets choose a label.
+Select **media-check** and open **Results**. Use a fresh root to repeat the check. For images or video, replace `audio` in the commands and project paths, and restart the model server for that modality. [Model inputs, limits and replay instructions](docs/modalities.md#local-media-models) explain how the targets choose a label.
 
 For your own files, select the modality in setup, upload the manifest and assets, and choose **Local / OpenAI-compatible → Chameleon local media**. The preset fills the model ID, server address and asset-only settings. It starts with one variant per nonzero μ to reduce duplicate changes on short clips or small images. You can adjust this count. Check the connection, launch, inspect each changed asset and record your review before continuing. The equivalent CLI setup for your own WAV files is below.
 
@@ -366,8 +405,7 @@ The optional `chameleon demo` command is an explicitly synthetic offline fixture
 ## Verify a release
 
 Run `python -m pytest tests` for the regression suite. The separate
-[real model release journey](docs/release-verification.md) downloads a pinned
-Qwen model, SmolVLM, CLIP, CLAP and X-CLIP in separate jobs. It exercises the CLI and
+[real model release journey](docs/release-verification.md) runs Qwen and SmolVLM in one CPU job. Three additional jobs run CLIP, CLAP and X-CLIP. It exercises the CLI and
 Chromium dashboard and saves reports, prediction evidence and browser traces.
 It also documents the tested actions and the limits of that evidence.
 
@@ -379,7 +417,7 @@ The project is inspired by [Cohen-Inger et al., *Forget What You Know about LLMs
 
 ```bibtex
 @software{chameleon2025,
-  title={Chameleon: LLM Robustness Testing Framework},
+  title={Chameleon: Multimodal Robustness Benchmark},
   author={Steve Solun},
   year={2025},
   url={https://github.com/stevesolun/Chameleon}
