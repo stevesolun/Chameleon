@@ -508,6 +508,9 @@ class MediaModule:
         result = validate_review_bindings(result, strict=require_review)
         if result.semantic_review.eq("rejected").any() or (require_review and not result.semantic_review.isin(["approved", "baseline"]).all()):
             raise ValueError("Approve every media variant against its task invariants before running.")
+        from chameleon.preflight import validate_media_connection
+        validate_media_connection({"provider": provider, "model": model, "base_url": base_url},
+                                  self.module_id, result.question_type.unique())
         from chameleon.runs import RunJournal, run_directory, evaluation_configuration, finalize_evaluation, evaluate_rows, checkpoint_adapter
         configuration = evaluation_configuration(project, model, provider, base_url, answer_policy, require_review)
         from chameleon.runs import validate_run_estimate

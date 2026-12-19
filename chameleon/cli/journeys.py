@@ -287,7 +287,7 @@ def cmd_continue(args):
 
 def _run_operation(args, *, continuing):
     try:
-        from chameleon.preflight import build_plan
+        from chameleon.preflight import build_plan, validate_media_connection
         from chameleon.operations import start_operation, continue_operation, operation_status, validate_continuation
         kernel = BenchmarkKernel(args.projects_dir)
         project = kernel.load_project(args.project)
@@ -297,6 +297,7 @@ def _run_operation(args, *, continuing):
         if quiet and not args.yes:
             raise ValueError("Use --yes with --json; JSON launch output never prompts.")
         settings = kernel.get_settings(project)
+        validate_media_connection(settings["target"], settings["modality"], project=project)
         state = operation_status(project, args.operation) if continuing else None
         if not continuing:
             latest = operation_status(project)

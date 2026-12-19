@@ -217,7 +217,9 @@ def create_target_adapter(
             raise ImportError("Install the API client with: pip install 'chameleon-eval[openai]'") from exc
         # Passing the official base explicitly also avoids an ambient URL
         # changing the destination while reusing an OpenAI credential.
+        from chameleon.media.local import local_modality, PROTOCOL, REVISIONS
         endpoint = base_url or "https://api.openai.com/v1"
+        media = local_modality(provider, model, endpoint)
         client = OpenAI(api_key=key, base_url=endpoint, timeout=timeout_seconds, max_retries=0)
         metadata["endpoint"] = endpoint
         observed = {}
@@ -228,6 +230,10 @@ def create_target_adapter(
             if max_output_tokens is not None:
                 options["max_completion_tokens" if provider == "openai" else "max_tokens"] = max_output_tokens
             response = client.chat.completions.create(model=model, messages=messages, **options)
+            if media:
+                item = response if isinstance(response, dict) else vars(response)
+                if item.get("model") != model or item.get("system_fingerprint") != PROTOCOL + ":" + REVISIONS[media]:
+                    raise ValueError("The response does not match the requested local media model revision.")
             observed.update(response_telemetry(response))
             return _response_text(response)
 

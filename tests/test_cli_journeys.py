@@ -90,6 +90,70 @@ class CliJourneyTests(unittest.TestCase):
         self.assertEqual(adapter.call_args.kwargs["base_url"], "http://localhost:8000/v1")
         self.assertIsNone(adapter.call_args.kwargs["api_key"])
 
+    def media_questions(self, *, mixed=False):
+        import wave
+        with wave.open(str(self.root / "tone.wav"), "wb") as sound:
+            sound.setparams((1, 2, 16000, 0, "NONE", ""))
+            sound.writeframes(b"\x00\x20\x00\xe0" * 8000)
+        source = self.root / "audio.json"
+        questions = [{"question": "Which sound is present?", "question_type": "multiple_choice",
+                      "answer_options": {"A": "Tone", "B": "Speech"}, "correct_answer": "A",
+                      "asset_path": "tone.wav", "invariants": "The sound is a tone."}]
+        if mixed:
+            questions.append(dict(questions[0], question="Name the sound.", question_type="reference_answer",
+                                  answer_options={}, correct_answer="tone"))
+        source.write_text(json.dumps(questions), encoding="utf-8")
+        return ("init", "--name", "run", "--data", str(source), "--modality", "audio", "--mu", "0,1",
+                "--variants", "1", "--yes")
+
+    def test_local_media_preset_selects_a_real_target_and_skips_the_generator(self):
+        from chameleon.media.local import MODELS, ENDPOINT
+        self.ok(*self.media_questions(), "--local-server", "media", "--generator-provider", "openai",
+                "--generator-model", "unused")
+        settings = json.loads(self.ok("settings", "-p", "run", "--json"))
+        self.assertEqual(settings["target"], {"provider": "openai-compatible", "model": MODELS["audio"],
+                                              "base_url": ENDPOINT, "api_key_env": None})
+        self.assertEqual((settings["axis"], settings["transform"]), ("media", "gain"))
+        self.assertNotIn("OPENAI_API_KEY", self.ok("doctor", "-p", "run"))
+        with patch("chameleon.preflight.check_connection", side_effect=self.probe) as probes, \
+             patch("chameleon.distortion.generator.create_target_adapter", side_effect=AssertionError("Called a generator")):
+            launched = json.loads(self.ok("launch", "-p", "run", "--yes", "--json"))
+        self.assertEqual(launched["operation"]["status"], "needs_review")
+        self.assertEqual(launched["plan"]["cost_estimate"]["generator"]["requests"], 0)
+        self.assertEqual(probes.call_count, 1)
+        self.assertEqual(probes.call_args.kwargs["modality"], "audio")
+        self.assertEqual(probes.call_args.kwargs["sample"]["choices"], {"A": "Tone", "B": "Speech"})
+        self.assertNotIn("correct_answer", probes.call_args.kwargs["sample"])
+        self.ok("settings", "-p", "run", "--target-model", "other")
+        with patch("chameleon.preflight.check_connection", side_effect=self.probe):
+            checked = json.loads(self.ok("connect", "-p", "run", "--local-server", "media", "--json"))
+        self.assertEqual(checked["model"], MODELS["audio"])
+        updated = json.loads(self.ok("settings", "-p", "run", "--target-local-server", "media",
+                                     "--target-base-url", "http://localhost:8888/v1", "--json"))
+        self.assertEqual(updated["target"]["base_url"], "http://localhost:8888/v1")
+        self.assertEqual(updated["target"]["model"], MODELS["audio"])
+
+    def test_local_media_rejects_unsupported_designs_and_mixed_questions_before_requests(self):
+        from chameleon.media.local import MODELS
+        with patch("socket.socket.connect", side_effect=AssertionError("No network")):
+            args = self.media_questions()
+            for options, message in ((("--axis", "joint"), "text generator"),
+                                     (("--model", MODELS["image"]), MODELS["audio"]),
+                                     (("--base-url", "https://example.org/v1"), "loopback URL")):
+                code, _, error = self.invoke(*args, "--local-server", "media", *options)
+                self.assertEqual(code, 1)
+                self.assertIn(message, error)
+                self.assertFalse((self.projects / "run").exists())
+            mixed = self.media_questions(mixed=True)
+            code, _, error = self.invoke(*mixed, "--local-server", "media")
+            self.assertEqual(code, 1)
+            self.assertIn("multiple-choice", error)
+            self.ok(*mixed, "--model", MODELS["audio"], "--base-url", "https://example.org/v1", "--axis", "media")
+            for operation in (("connect", "--local-server"), ("settings", "--target-local-server")):
+                code, _, error = self.invoke(*operation, "media", "-p", "run")
+                self.assertEqual(code, 1)
+                self.assertIn("multiple-choice", error)
+
     def test_launch_review_continue_and_report_preserve_accepted_quote(self):
         project = self.create()
         quote = self.root / "accepted.json"

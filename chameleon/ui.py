@@ -599,6 +599,7 @@ def _draft_digest(state, files):
 
 def _validate_draft_values(values):
     from chameleon.models.providers import PROVIDER_SPECS
+    from chameleon.preflight import LOCAL_SERVER_PRESETS
     enums = {
         "setup_mode": {"Guided setup", "All settings"}, "setup_input_method": {"Upload CSV", "Paste CSV", "Build questions manually"},
         "new_modality": {"text", "image", "audio", "video", "time_series", "sensor"},
@@ -625,7 +626,7 @@ def _validate_draft_values(values):
         elif key == "builder_correct_choice":
             valid = isinstance(value, str) and value in "ABCDEFGH" and len(value) == 1
         elif key in ("create_target_preset", "create_generator_preset"):
-            valid = value in ("custom", "lmstudio", "llama_cpp", "vllm", "ollama")
+            valid = isinstance(value, str) and value in LOCAL_SERVER_PRESETS and not (key == "create_generator_preset" and value == "media")
         elif key == "setup_step":
             valid = type(value) is int and 0 <= value <= 3
         elif key in ("new_variants", "new_mu_random_count"):
@@ -663,7 +664,7 @@ def _initialize_draft(st, store):
         _clear_launch_credentials(st)
         st.session_state["_setup_epoch"] = int(st.session_state.get("_setup_epoch", 0)) + 1
         for key in list(st.session_state):
-            if _draft_field(key) or key.startswith(("_draft_", "new_assets_", "setup_questions_upload", "questions_csv_reset", "cost_setup_")):
+            if _draft_field(key) or key.startswith(("_draft_", "_last_create_", "new_assets_", "setup_questions_upload", "questions_csv_reset", "cost_setup_")):
                 del st.session_state[key]
     if not st.session_state.get("_draft_initialized"):
         try:
@@ -1147,16 +1148,37 @@ def _question_builder(st, modality):
     return normalize_original_data(pd.DataFrame(rows)) if rows else None
 
 
-def _local_server_controls(st, role, url_key):
+def _local_server_controls(st, role, url_key, modality=None):
+    from chameleon.media.local import MODELS, VIDEO_SAMPLING
+    from chameleon.media.transforms import default_transform
     from chameleon.preflight import LOCAL_SERVER_PRESETS
     key = f"create_{role}_preset"
-    preset = st.selectbox(f"{role.title()} local server preset", list(LOCAL_SERVER_PRESETS),
+    options = [name for name in LOCAL_SERVER_PRESETS if name != "media" or (role == "target" and modality in MODELS)]
+    if st.session_state.get(key) == "media" and "media" not in options:
+        st.session_state[key] = "custom"
+    preset = st.selectbox(f"{role.title()} local server preset", options,
         format_func=lambda value: LOCAL_SERVER_PRESETS[value]["label"], key=key)
     marker = "_last_" + key
-    if preset != st.session_state.get(marker):
-        if preset != "custom" and (marker in st.session_state or url_key not in st.session_state):
+    selection = (preset, modality if preset == "media" else None)
+    previous = st.session_state.get(marker)
+    if selection != previous:
+        if preset != "custom" and ((previous is not None and previous[0] != preset) or url_key not in st.session_state):
             st.session_state[url_key] = LOCAL_SERVER_PRESETS[preset]["base_url"]
-        st.session_state[marker] = preset
+        model_key = "create_model_openai-compatible"
+        if preset == "media" and (previous is not None or not st.session_state.get(model_key)):
+            st.session_state[model_key] = MODELS[modality]
+            st.session_state["new_axis"] = "media"
+            st.session_state["new_transform"] = "brightness" if modality == "image" else default_transform(modality)
+        elif previous and previous[0] == "media" and st.session_state.get(model_key) in MODELS.values():
+            st.session_state[model_key] = ""
+        st.session_state[marker] = selection
+    if preset == "media":
+        st.caption("This server ranks multiple-choice answers. Use files up to 8 MiB and a separate text generator for wording changes.")
+        if modality == "video":
+            st.caption(VIDEO_SAMPLING)
+        elif modality == "audio":
+            st.caption("Use PCM WAV clips up to 10 seconds long. The model receives the whole waveform.")
+        return preset
     if st.button(f"Use Docker host for {role}", key=f"create_{role}_docker_host"):
         from urllib.parse import urlsplit, urlunsplit
         parsed = urlsplit(st.session_state.get(url_key, LOCAL_SERVER_PRESETS[preset].get("base_url") or "http://localhost:1234/v1"))
@@ -1165,6 +1187,7 @@ def _local_server_controls(st, role, url_key):
         else:
             st.info("The current endpoint is not a loopback address. Edit it explicitly if the model runs on your Docker host.")
     st.caption("Presets fill an editable endpoint. Start your own server and use its exact loaded model ID. Docker host substitution is explicit.")
+    return preset
 
 
 def _setup_connection_check(st, role, connection, *, modality, data_fingerprint, sample_factory=None, transport=None, disabled=False):
@@ -1519,16 +1542,21 @@ def main():
                         "questions.json", "application/json", key="setup_questions_json", on_click="ignore")
 
         with st.expander("2 · Model connections", expanded=not guided or step == 1):
+            from chameleon.preflight import media_preset_model, media_server_command, validate_media_connection
             st.caption("Choose your target model and the model that rewrites question wording. Save API keys in the encrypted sidebar vault, enter them later for one session, or use environment variables. Setup drafts never contain secret values.")
             create_provider = st.selectbox("Target provider", ui_providers, format_func=lambda p: PROVIDER_SPECS[p]["label"], key="create_provider")
+            local_preset = None
             if create_provider == "openai-compatible":
-                _local_server_controls(st, "target", "create_url")
+                local_preset = _local_server_controls(st, "target", "create_url", modality)
             create_url = st.text_input("Target API base URL", "http://localhost:1234/v1", key="create_url") if create_provider == "openai-compatible" else None
             model = st.text_input("Target model name", key=f"create_model_{create_provider}", help="Use the exact model ID served by your provider or local server.")
             same_generator = st.checkbox("Use the target connection for generation", value=True, key="create_same_generator")
             if same_generator:
                 new_generator = {"provider": create_provider, "model": model, "base_url": create_url}
-                st.caption("Generation and evaluation use the same connection. You can choose a separate generator here or change either connection later in Settings.")
+                if local_preset == "media":
+                    st.caption("Asset-only transformations run locally without a generator. Uncheck this box to use a separate model for paraphrasing.")
+                else:
+                    st.caption("Generation and evaluation use the same connection. You can choose a separate generator here or change either connection later in Settings.")
             else:
                 generator_provider_new = st.selectbox("Generator provider", ui_providers, format_func=lambda p: PROVIDER_SPECS[p]["label"], key="create_generator_provider")
                 generator_model_new = st.text_input("Generator model name", key=f"create_generator_model_{generator_provider_new}")
@@ -1540,6 +1568,10 @@ def main():
             try:
                 from chameleon.core.experiment import normalize_connection
                 new_target = normalize_connection({"provider": create_provider, "model": model, "base_url": create_url})
+                if local_preset == "media":
+                    media_preset_model(modality, model, create_url)
+                    st.code('python -m pip install ".[ui,local-media]"\n' + media_server_command(modality, create_url), language="bash")
+                validate_media_connection(new_target, modality, frame.question_type if frame is not None else ())
                 new_generator = normalize_connection(new_generator, generator=True)
             except ValueError as exc:
                 connection_error = str(exc)
@@ -1558,8 +1590,11 @@ def main():
             try:
                 levels, mu_generation = _mu_controls(st, "new")
                 experiment = _experiment_controls(st, modality, "new")
+                if not connection_error and experiment["axis"] != "media":
+                    validate_media_connection(new_generator, "text")
             except (ValueError, KeyError) as exc:
                 design_error = str(exc)
+                experiment = None
                 st.error(design_error)
             from chameleon.core.design import DEFAULT_VARIANTS
             variants = st.number_input("Variants per question per nonzero μ (N)", min_value=1, value=DEFAULT_VARIANTS, step=1, key="new_variants")
@@ -1718,6 +1753,11 @@ def main():
                     generator_choices = ui_providers
                     generator_settings = _connection_settings(st, "Generator", generator_choices, settings["generator"], f"{settings_key}_generator")
                 with st.expander("Target connection", expanded=True):
+                    from chameleon.media.local import ENDPOINT, MODELS
+                    if settings["modality"] in MODELS and st.button("Use Chameleon local media", key=f"{settings_key}_local_media"):
+                        st.session_state[f"{settings_key}_target_provider"] = "openai-compatible"
+                        st.session_state[f"{settings_key}_target_url"] = ENDPOINT
+                        st.session_state[f"{settings_key}_target_model_openai-compatible"] = MODELS[settings["modality"]]
                     target_settings = _connection_settings(st, "Target", ui_providers, settings["target"], f"{settings_key}_target")
                 transport_settings = None
                 if settings["modality"] != "text":
@@ -1729,6 +1769,9 @@ def main():
                 if has_variants:
                     st.caption("Changing μ, variant count, axis, transform, parameters or seed requires new variants. Saved result runs remain available.")
                 if st.button("Save experiment settings", type="primary", key="save_settings"):
+                    validate_media_connection(target_settings, settings["modality"], project=project)
+                    if settings_experiment["axis"] != "media":
+                        validate_media_connection(generator_settings, "text")
                     kernel.configure(project, levels=settings_levels, variants=int(settings_variants),
                         **settings_experiment, generator=generator_settings, target=target_settings,
                         transport=transport_settings, reset_variants=reset,
@@ -1926,12 +1969,18 @@ def main():
             if st.session_state.pop("run_connection_loaded", False):
                 st.success("Saved run connection loaded. Enter its key if needed and enable evaluation consent before resuming in Runs & activity.")
             compatible = True
+            try:
+                validate_media_connection({"provider": provider, "model": target.strip(), "base_url": base_url},
+                                          settings["modality"], project=project)
+            except (ValueError, OSError) as exc:
+                st.warning(str(exc))
+                compatible = False
             sample = None
             if settings["modality"] != "text":
                 from chameleon.models.multimodal import provider_capabilities
                 capability = provider_capabilities(provider)[settings["modality"]]
-                compatible = capability["supported"]
-                (st.info if compatible else st.warning)(capability["note"])
+                compatible = compatible and capability["supported"]
+                (st.info if capability["supported"] else st.warning)(capability["note"])
                 try:
                     from chameleon.core.datasets import load_project_questions
                     source = load_project_questions(project).iloc[0]

@@ -159,18 +159,27 @@ def cmd_init(args):
             prepared.provider, prepared.base_url = apply_local_preset(args.provider, args.base_url, args.local_server)
         else:
             prepared.provider = provider_name(prompt("Provider (" + ", ".join(supported_providers) + ")", args.provider, "openai"))
-        prepared.model = validate_model_name(prompt("Exact model ID", args.model))
+        media_server = getattr(args, "local_server", None) == "media"
+        if media_server:
+            from chameleon.preflight import media_preset_model
+            prepared.model = media_preset_model(prepared.modality, args.model)
+            print(f"Using {prepared.model} at {prepared.base_url}")
+        else:
+            prepared.model = validate_model_name(prompt("Exact model ID", args.model))
         if prepared.provider == "openai-compatible":
             prepared.base_url = prompt("OpenAI-compatible server URL", prepared.base_url, "http://localhost:1234/v1")
         default_levels, default_variants = distortion_preset(args.preset or "full")
         prepared.miu = prompt("μ levels (list, range, or random:COUNT)", args.miu, ",".join(map(str, default_levels)))
         prepared.distortions_per_question = validate_integer(prompt("N: variants per question per nonzero μ", args.distortions_per_question, str(default_variants)), min_val=1)
-        prepared.axis = prompt("Distortion axis (question, media, joint)", args.axis, "question") if prepared.modality != "text" else "question"
+        prepared.axis = prompt("Distortion axis (question, media, joint)", args.axis, "media" if media_server else "question") if prepared.modality != "text" else "question"
         if prepared.axis not in {"question", "media", "joint"}:
             raise ValidationError("Choose question, media, or joint for the distortion axis.")
         prepared.evaluation_mode = "direct"
         prepared.yes = True
-        print("The generator initially uses the target connection. Use settings to choose a separate generator, transform, or seed.")
+        if prepared.axis == "media":
+            print("Asset transformations run locally without calling a generator.")
+        else:
+            print("Use settings to choose a separate generator, transform, or seed.")
         if not get_yes_no("Create this project?", default=True):
             return 0
         return cmd_init_noninteractive(prepared)
@@ -1446,6 +1455,8 @@ def _cmd_evaluate_direct(args, project_path, target):
         resume = getattr(args, "resume", None)
         from chameleon.models.pricing import estimate_project, validate_estimate
         connection_overrides = {"target": {"provider": provider, "model": model, "base_url": base_url}}
+        from chameleon.preflight import validate_media_connection
+        validate_media_connection(connection_overrides["target"], project.config.modality, project=project)
         estimate_file = getattr(args, "estimate_file", None)
         if estimate_file is not None:
             quote = json.loads(Path(estimate_file).expanduser().read_text(encoding="utf-8"))
@@ -2072,12 +2083,14 @@ def main(argv: Optional[List[str]] = None):
     init_parser = add_command("init", "Create a project interactively or from local data")
     init_parser.add_argument("--name", "-n", help="Project name")
     init_parser.add_argument("--modality", "-m", choices=[m.value for m in Modality], help="Input modality")
-    init_parser.add_argument("--model", help="Model name")
+    init_parser.add_argument("--model", help="Exact model ID. The media preset selects the model for the chosen modality.")
     init_parser.add_argument("--provider", choices=providers, type=provider_name, help="Target provider for direct evaluation (default: openai, grok aliases xai)")
     init_parser.add_argument("--evaluation-mode", choices=("direct", "batch"), help="Evaluation mode for --yes (default: direct)")
     from chameleon.preflight import LOCAL_SERVER_PRESETS
-    init_parser.add_argument("--local-server", choices=list(LOCAL_SERVER_PRESETS), help="Use an existing local OpenAI-compatible server; supply its loaded model ID")
-    init_parser.add_argument("--generator-local-server", choices=list(LOCAL_SERVER_PRESETS))
+    generator_presets = [key for key in LOCAL_SERVER_PRESETS if key != "media"]
+    init_parser.add_argument("--local-server", choices=list(LOCAL_SERVER_PRESETS),
+                             help="Use a running compatible server. The media preset selects a local image, audio or video multiple-choice model and defaults to asset-only transformations.")
+    init_parser.add_argument("--generator-local-server", choices=generator_presets)
     init_parser.add_argument("--base-url", help="OpenAI-compatible API URL for direct evaluation with --yes")
     init_parser.add_argument("--api-key-env", metavar="ENV_NAME", help="Save the name of the target key variable for direct evaluation")
     init_parser.add_argument("--backend", "-b", choices=[b.value for b in BackendType], help="Backend type")
@@ -2098,7 +2111,7 @@ def main(argv: Optional[List[str]] = None):
     )
     init_parser.add_argument(
         "--yes", "-y", action="store_true",
-        help="Create the project offline without prompts. Requires --name, --model, and --data.",
+        help="Create the project offline without prompts. Supply --name, --data and either --model or --local-server media.",
     )
     init_parser.add_argument("--axis", choices=("question", "media", "joint"), help="What to distort; joint applies the same μ to question and media")
     init_parser.add_argument("--transform", help="Modality transform name (see modules and settings)")
@@ -2280,7 +2293,7 @@ def main(argv: Optional[List[str]] = None):
     for role in ("generator", "target"):
         settings_parser.add_argument(f"--{role}-provider", choices=(generator_providers if role == "generator" else providers), type=(distortion_provider_id if role == "generator" else provider_name))
         settings_parser.add_argument(f"--{role}-model")
-        settings_parser.add_argument(f"--{role}-local-server", choices=list(LOCAL_SERVER_PRESETS))
+        settings_parser.add_argument(f"--{role}-local-server", choices=generator_presets if role == "generator" else list(LOCAL_SERVER_PRESETS))
         settings_parser.add_argument(f"--{role}-base-url")
         settings_parser.add_argument(f"--{role}-api-key-env", help="Environment variable name, never a secret value")
     settings_parser.add_argument("--json", action="store_true")

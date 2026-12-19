@@ -24,6 +24,7 @@ import re
 import time
 import wave
 
+from chameleon.media.local import PROTOCOL, VIDEO_SAMPLING, local_modality, settings_for
 from chameleon.models.providers import (
     PROMPT_VERSION, answer_prompt, create_target_adapter, get_provider_api_key,
     normalize_provider, provider_name,
@@ -231,13 +232,33 @@ class MultimodalAdapter:
             self.metadata["video_sampling"] = "Complete source file; no local frame sampling. The provider controls internal sampling and may miss brief events."
             self.metadata["video_fps"] = settings.get("video_fps")
 
+        self.local = local_modality(provider, model, self.metadata.get("endpoint"))
+        if self.local:
+            if self.local != modality:
+                raise ValueError(f"Select the local {modality} model for this project.")
+            self.metadata.update(prompt_version=PROTOCOL, generation_settings=settings_for(modality))
+            if modality == "video":
+                self.metadata["video_sampling"] = VIDEO_SAMPLING
+
+    def _asset(self, assets):
+        limit = self.settings["max_asset_bytes"]
+        if self.local:
+            from chameleon.media.decoding import MAX_BYTES
+            limit = min(limit, MAX_BYTES)
+        path, data, mime = _read_asset(assets, self.modality, limit)
+        if self.local == "audio":
+            with wave.open(io.BytesIO(data), "rb") as audio:
+                if audio.getnframes() > 10 * audio.getframerate() or audio.getframerate() > 192000:
+                    raise ValueError("Local CLAP accepts up to 10 seconds of WAV at up to 192 kHz.")
+        return path, data, mime
+
     def validate_assets(self, assets):
         """Check an asset before beginning a batch of potentially paid requests."""
         if self.modality == "text":
             if assets:
                 raise ValueError("Text questions cannot include media assets.")
             return []
-        path, data, _ = _read_asset(assets, self.modality, self.settings["max_asset_bytes"])
+        path, data, _ = self._asset(assets)
         if self.modality in ("time_series", "sensor"):
             _table_text(data, self.settings)
         return [path]
@@ -272,7 +293,7 @@ class MultimodalAdapter:
             if assets:
                 raise ValueError("Text questions cannot include media assets.")
             return self.answer_fn(question, dict(choices), []) if self.answer_fn else self.delegate(question, choices)
-        path, data, mime = _read_asset(assets, self.modality, self.settings["max_asset_bytes"])
+        path, data, mime = self._asset(assets)
         table = _table_text(data, self.settings) if self.modality in ("time_series", "sensor") else None
         if self.answer_fn is not None:
             return self.answer_fn(question, dict(choices), [path])
@@ -280,6 +301,12 @@ class MultimodalAdapter:
         if self.modality in ("time_series", "sensor"):
             prompt += "\n\n" + table
             return self.delegate.complete([{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+        if self.local:
+            if not choices:
+                raise ValueError("The local contrastive model requires multiple-choice questions.")
+            # A line in a question or an option can itself look like a label.
+            # Preserve the exact text and order, including embedded newlines.
+            prompt = json.dumps({"question": question, "choices": choices}, ensure_ascii=False)
         encoded = base64.b64encode(data).decode("ascii")
         data_url = f"data:{mime};base64,{encoded}"
         if self.client is not None:

@@ -18,6 +18,7 @@ REQUIRED = {
         "test_manual_reference_launch_pause_continue",
     },
     "recovery": {"test_recover_10100_responses"},
+    "media-browser": {"test_media_benchmark_inference"},
 }
 
 
