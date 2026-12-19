@@ -99,9 +99,12 @@ def _paths(project, operation_id=None):
 
 
 @contextmanager
-def _state_lock(project):
+def _state_lock(project, *, deadline=None):
     lock = _RunLock(_paths(project) / ".state.lock")
-    lock.acquire_with_timeout(2)
+    # Standalone polls stay short. A blocking wait shares one deadline across
+    # all reads, including the recheck under the writer lock during recovery.
+    timeout = 2 if deadline is None else max(0, deadline - time.monotonic())
+    lock.acquire_with_timeout(timeout)
     try:
         yield
     finally:
@@ -174,14 +177,14 @@ def _latest_id(project):
     return max(path.parent.name for path in candidates)
 
 
-def operation_status(project, operation_id=None):
+def operation_status(project, operation_id=None, *, lock_deadline=None):
     operation_id = operation_id or _latest_id(project)
     if operation_id is None:
         return None
     # Atomic replacement can unlink the old inode between open and fstat.
     # Read under the same lock as publication so a legitimate snapshot always
     # has exactly one link, and its matching event is already durable.
-    with _state_lock(project):
+    with _state_lock(project, deadline=lock_deadline):
         manifest = _read(project, operation_id)
         directory = _paths(project) / operation_id
     lock = _RunLock(_paths(project) / ".writer.lock")
@@ -195,7 +198,7 @@ def operation_status(project, operation_id=None):
         active = False
         try:
             if manifest["status"] in ACTIVE:
-                with _state_lock(project):
+                with _state_lock(project, deadline=lock_deadline):
                     manifest = _read(project, operation_id)
                     if manifest["status"] in ACTIVE:
                         progress, recovered = manifest["progress"], "paused"
@@ -506,7 +509,13 @@ def wait_operation(project, operation_id, timeout=None):
     """CLI convenience; dashboards should poll operation_status instead."""
     deadline = None if timeout is None else time.monotonic() + timeout
     while True:
-        status = operation_status(project, operation_id)
-        if not status["active_lock"] or (deadline is not None and time.monotonic() >= deadline):
+        status = operation_status(project, operation_id, lock_deadline=deadline)
+        if not status["active_lock"]:
             return status
-        time.sleep(.05)
+        delay = .05
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return status
+            delay = min(delay, remaining)
+        time.sleep(delay)
