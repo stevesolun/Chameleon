@@ -33,6 +33,38 @@ class OperationTests(unittest.TestCase):
         self.assertFalse(state["active_lock"], state)
         return state
 
+    def hold_state_lock(self):
+        publisher = _RunLock(self.project.results_dir / "operations" / ".state.lock")
+        publisher.path.parent.mkdir(parents=True, exist_ok=True)
+        publisher.acquire()
+        self.addCleanup(publisher.close)
+        return publisher
+
+    def test_wait_operation_outlasts_short_status_lock_timeout(self):
+        # A slow publication can hold the state lock past a dashboard poll's
+        # two-second limit. Exercise the real OS lock without slowing down CI.
+        publisher = self.hold_state_lock()
+        with patch("chameleon.operations.time") as clock, patch("chameleon.runs.time", clock):
+            clock.monotonic.return_value = 0
+
+            def advance(seconds):
+                clock.monotonic.return_value += seconds
+                if clock.monotonic.return_value >= 3:
+                    publisher.close()
+
+            clock.sleep.side_effect = advance
+            with patch("chameleon.operations._read", return_value={"status": "completed"}) as read:
+                status = wait_operation(self.project, "slow", timeout=5)
+            read.assert_called_once_with(self.project, "slow")
+            self.assertEqual(status["status"], "completed")
+            self.assertFalse(status["active_lock"])
+
+    def test_wait_operation_with_expired_deadline_does_not_wait_on_busy_state(self):
+        self.hold_state_lock()
+        with patch("chameleon.runs.time.sleep", side_effect=AssertionError("Exceeded wait budget")):
+            with self.assertRaises(RunBusyError):
+                wait_operation(self.project, "busy", timeout=0)
+
     def test_polling_during_manifest_replacement_waits_for_matching_event(self):
         from concurrent.futures import ThreadPoolExecutor
         from chameleon.runs import _atomic_json
